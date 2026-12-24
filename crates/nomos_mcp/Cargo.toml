@@ -10,7 +10,13 @@ description = "Nomos 4-in-1 3D-SoM & UI-SoM spatial visual grounding MCP server 
 workspace = true
 
 [dependencies]
+blake3.workspace = true
+glam.workspace = true
 nomos_core.workspace = true
 nomos_ecs.workspace = true
+nomos_rhi.workspace = true
 nomos_ui.workspace = true
+nomos_world_ir.workspace = true
+png.workspace = true
 serde.workspace = true
+thiserror.workspace = true

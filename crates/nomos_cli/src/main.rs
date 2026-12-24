@@ -16,7 +16,11 @@ use nomos_core::{
     math::DetMath, Tick, WorldPos, CELL_SIZE_MICROMETERS, ENGINE_ARCH_VERSION,
     MICROMETERS_PER_METER,
 };
-use nomos_ecs::{PresentationWorld, SimTransform, SimWorld};
+use nomos_ecs::{ComponentSchemaId, EntityId, PresentationWorld, SimTransform, SimWorld};
+use nomos_mcp::{
+    analyze_spatial_anomalies, inspect_scene, inspect_ui, project_world_pos_to_pixel,
+    raycast_select_entity, SpatialAnomalyKind, UiWidgetProbe, WorldAabbUm,
+};
 use nomos_net::{NetMode, WorldPatchTransaction, DEFAULT_PATCH_LOOKAHEAD_TICKS};
 use nomos_physics::{
     BodyCreateDesc, BodyMotionKind, ColliderShape, DeterministicPhysicsBackend, JoltPhysicsWorld,
@@ -30,11 +34,14 @@ use nomos_rhi::{
     WgpuBackend,
 };
 use nomos_save::CellPhysicsReadinessState;
-use nomos_wasm_host::{CartridgeExecutionTier, WasmParityRunner};
+use nomos_wasm_host::{
+    migrate_soa_column, plan_schema_migration, CartridgeExecutionTier, ComponentSchemaManifest,
+    EpochInterruptionPolicy, HotReloadCartridgeHost, PodFieldDescriptor, WasmParityRunner,
+};
 use nomos_world_ir::{
-    resolve_scene_directory, write_resolved_lockfile, BoundsUm, CardinalDirection,
-    EntityIrNode, FacingTarget, IrValue, PlacementExpr, PrefabCatalog, PrefabDefinition,
-    PrefabRef, ResolvedSceneLockfile, SceneIrDocument, SemanticSocket,
+    resolve_scene_directory, write_resolved_lockfile, BoundsUm, CardinalDirection, EntityIrNode,
+    FacingTarget, IrValue, PlacementExpr, PrefabCatalog, PrefabColliderSpec, PrefabDefinition,
+    PrefabRef, ResolvedEntityRecord, ResolvedSceneLockfile, SceneIrDocument, SemanticSocket,
 };
 
 const KERNEL_CRATES: [&str; 17] = [
@@ -59,6 +66,10 @@ const KERNEL_CRATES: [&str; 17] = [
 
 const DEFAULT_PARITY_WASM_PATH: &str =
     "target/wasm32-unknown-unknown/debug/wasm_parity_guest.wasm";
+const DEFAULT_INSPECT_SCENE_DIR: &str = "cartridges/tactical_stealth/scenes/m01_qinghe_relay";
+const DEFAULT_INSPECT_OUT_DIR: &str = "target/nomos_preview/som";
+const DEFAULT_INSPECT_WIDTH: u32 = 640;
+const DEFAULT_INSPECT_HEIGHT: u32 = 360;
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -72,6 +83,7 @@ fn main() -> ExitCode {
         }
         "resolve" => run_resolve(&args[1..]),
         "parity" => run_parity(&args[1..]),
+        "inspect" => run_inspect(&args[1..]),
         "dev" => dev::run_dev(&args[1..]),
         "cook" => {
             println!("[nomos cook] WebGPU <25MB 同源蒸馏管线 scheduled for Phase 2 (M4-M6).");
@@ -96,10 +108,12 @@ fn print_help() {
     println!("  nomos <SUBCOMMAND> [OPTIONS]");
     println!();
     println!("SUBCOMMANDS:");
-    println!("  doctor                       Run spatial, firewall, World IR, physics rollback & L1 self-checks");
+    println!("  doctor                       Run 8 spatial, firewall, World IR, physics, RHI, WASM & SoM checks");
     println!("  info                         Print architecture version, coordinate laws & 17-crate topology");
     println!("  resolve <scene_dir>          Resolve directory-based .ron scene into scene.resolved.ron");
     println!("  parity [--wasm <p>] [--seed <n>]  Verify 1,000-tick Native ARM64 vs WASM32 BLAKE3 parity");
+    println!("  inspect [--scene <dir>] [--out <dir>] [--size <WxH>]");
+    println!("                               Render 4-in-1 3D-SoM diagnostic panels & spatial_hypergraph.json");
     println!("  dev [--once|--smoke-hot-reload]  Live <500ms Slang/RON hot-reload Metal & WebGPU loop");
     println!("  cook                         Distill flagship scene assets into <25MB WebGPU bundle (Phase 2 stub)");
     println!("  help                         Print this usage summary");
@@ -329,6 +343,172 @@ fn run_parity(args: &[String]) -> ExitCode {
     }
 }
 
+fn parse_size_arg(raw: &str) -> Result<(u32, u32), String> {
+    let (w_str, h_str) = raw
+        .split_once('x')
+        .or_else(|| raw.split_once('X'))
+        .ok_or_else(|| format!("expected <W>x<H>, got '{raw}'"))?;
+    let w: u32 = w_str
+        .parse()
+        .map_err(|e| format!("invalid width '{w_str}': {e}"))?;
+    let h: u32 = h_str
+        .parse()
+        .map_err(|e| format!("invalid height '{h_str}': {e}"))?;
+    if w < 128 || h < 96 {
+        return Err(format!("size must be at least 128x96, got {w}x{h}"));
+    }
+    Ok((w, h))
+}
+
+fn resolve_default_shader_path() -> std::path::PathBuf {
+    let cwd_path = Path::new("shaders/pbr_basic.slang");
+    if cwd_path.exists() {
+        cwd_path.to_path_buf()
+    } else {
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../shaders/pbr_basic.slang")
+    }
+}
+
+fn run_inspect(args: &[String]) -> ExitCode {
+    let mut scene_dir = DEFAULT_INSPECT_SCENE_DIR.to_owned();
+    let mut out_dir = DEFAULT_INSPECT_OUT_DIR.to_owned();
+    let mut width = DEFAULT_INSPECT_WIDTH;
+    let mut height = DEFAULT_INSPECT_HEIGHT;
+
+    let mut idx = 0;
+    while idx < args.len() {
+        match args[idx].as_str() {
+            "--scene" => {
+                let Some(val) = args.get(idx + 1) else {
+                    eprintln!("Missing value for --scene");
+                    return ExitCode::from(2);
+                };
+                scene_dir = val.clone();
+                idx += 2;
+            }
+            "--out" => {
+                let Some(val) = args.get(idx + 1) else {
+                    eprintln!("Missing value for --out");
+                    return ExitCode::from(2);
+                };
+                out_dir = val.clone();
+                idx += 2;
+            }
+            "--size" => {
+                let Some(val) = args.get(idx + 1) else {
+                    eprintln!("Missing value for --size");
+                    return ExitCode::from(2);
+                };
+                match parse_size_arg(val) {
+                    Ok((w, h)) => {
+                        width = w;
+                        height = h;
+                    }
+                    Err(err) => {
+                        eprintln!("Invalid --size: {err}");
+                        return ExitCode::from(2);
+                    }
+                }
+                idx += 2;
+            }
+            other => {
+                eprintln!("Unknown option '{other}' for `nomos inspect`.");
+                eprintln!("Usage: nomos inspect [--scene <dir>] [--out <dir>] [--size <WxH>]");
+                return ExitCode::from(2);
+            }
+        }
+    }
+
+    let lockfile = match resolve_scene_directory(Path::new(&scene_dir)) {
+        Ok(lock) => lock,
+        Err(err) => {
+            eprintln!("[nomos inspect] Failed to resolve scene '{scene_dir}': {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let shader_path = resolve_default_shader_path();
+    let shaders = match SlangCompiler::compile_pbr_dual_track_with_fallback(&shader_path) {
+        Ok(s) => s,
+        Err(err) => {
+            eprintln!("[nomos inspect] Shader compile failed: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let snapshot = SceneRenderSnapshot::from_resolved_scene(&lockfile, width, height);
+    #[cfg(target_os = "macos")]
+    let rendered = MetalBackend::new_headless().and_then(|m| m.render_scene(&shaders, &snapshot));
+    #[cfg(not(target_os = "macos"))]
+    let rendered = WgpuBackend::new_headless().and_then(|w| w.render_scene(&shaders, &snapshot));
+
+    let frame = match rendered {
+        Ok(f) => f,
+        Err(err) => {
+            eprintln!("[nomos inspect] Perspective render failed: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let bundle = match inspect_scene(
+        &lockfile,
+        Tick::GENESIS,
+        Path::new(&out_dir),
+        width,
+        height,
+        Some(&frame),
+    ) {
+        Ok(b) => b,
+        Err(err) => {
+            eprintln!("[nomos inspect] 3D-SoM generation failed: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let mut pen_count = 0_usize;
+    let mut flt_count = 0_usize;
+    let mut blk_count = 0_usize;
+    for node in &bundle.spatial_hypergraph {
+        if node
+            .anomalies
+            .contains(&SpatialAnomalyKind::CollisionPenetrationRed)
+        {
+            pen_count += 1;
+        }
+        if node
+            .anomalies
+            .contains(&SpatialAnomalyKind::FloatingGapOrange)
+        {
+            flt_count += 1;
+        }
+        if node
+            .anomalies
+            .contains(&SpatialAnomalyKind::BlockedWalkwayPurple)
+        {
+            blk_count += 1;
+        }
+    }
+    let total_anomalies = pen_count + flt_count + blk_count;
+
+    println!("================================================================");
+    println!(" Nomos 3D-SoM — 4-in-1 Spatial Diagnostic Bundle Generated");
+    println!("================================================================");
+    println!("  Scene ID        : {}", lockfile.scene_id);
+    println!("  Panel Size      : {}x{} (composite {}x{})", width, height, width * 2, height * 2);
+    println!("  Entities        : {}", bundle.spatial_hypergraph.len());
+    println!(
+        "  Anomalies       : {} total (Penetration={}, Floating={}, BlockedWalkway={})",
+        total_anomalies, pen_count, flt_count, blk_count
+    );
+    println!("  1. Ortho Grid   : {}", bundle.ortho_topdown_grid_image_path);
+    println!("  2. Persp SoM    : {}", bundle.perspective_som_badge_image_path);
+    println!("  3. Anomaly Map  : {}", bundle.anomaly_heatmap_image_path);
+    println!("  4. Side Ruler   : {}", bundle.side_elevation_ruler_image_path);
+    println!("  5. 4-in-1 Panel : {}", bundle.som_4in1_composite_image_path);
+    println!("  6. Hypergraph   : {}", bundle.spatial_hypergraph_json_path);
+    ExitCode::SUCCESS
+}
+
 struct CheckOutcome {
     name: &'static str,
     passed: bool,
@@ -347,6 +527,8 @@ fn run_doctor() -> ExitCode {
         check_deterministic_math_and_net_contracts(),
         check_oxijolt_physics_and_rollback(),
         check_slang_render_graph_dual_track(),
+        check_wasm_inverted_soa_and_schema_diff(),
+        check_som_ui_and_raycast_bridge(),
     ];
 
     let mut all_passed = true;
@@ -716,14 +898,7 @@ fn check_slang_render_graph_dual_track() -> CheckOutcome {
     let barrier_ok = compiled_rg.barriers_before_pass[1].after_write
         && compiled_rg.barriers_before_pass[1].before_read;
 
-    let shader_path = {
-        let cwd_path = Path::new("shaders/pbr_basic.slang");
-        if cwd_path.exists() {
-            cwd_path.to_path_buf()
-        } else {
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../shaders/pbr_basic.slang")
-        }
-    };
+    let shader_path = resolve_default_shader_path();
     let shaders = match SlangCompiler::compile_pbr_dual_track_with_fallback(&shader_path) {
         Ok(s) => s,
         Err(err) => {
@@ -813,6 +988,240 @@ fn check_slang_render_graph_dual_track() -> CheckOutcome {
     }
 }
 
+/// Minimal 36-byte WASM 1.0 module importing `("nomos_host", "soa_memory")` (min 1 page).
+fn minimal_host_soa_wasm_module() -> Vec<u8> {
+    let mut bytes = vec![
+        0x00, 0x61, 0x73, 0x6D, // \0asm
+        0x01, 0x00, 0x00, 0x00, // version 1
+        0x02, // Import section ID
+        0x1A, // Section payload size (26 bytes)
+        0x01, // 1 import
+        0x0A, // module len = 10 ("nomos_host")
+    ];
+    bytes.extend_from_slice(b"nomos_host");
+    bytes.push(0x0A); // field len = 10 ("soa_memory")
+    bytes.extend_from_slice(b"soa_memory");
+    bytes.push(0x02); // import kind: memory
+    bytes.push(0x00); // limits: min only
+    bytes.push(0x01); // min = 1 page
+    bytes
+}
+
+fn check_wasm_inverted_soa_and_schema_diff() -> CheckOutcome {
+    let winch_cfg_ok =
+        WasmParityRunner::build_config(CartridgeExecutionTier::WasmWinchHotReload).is_ok();
+
+    let probe_wasm = minimal_host_soa_wasm_module();
+    let host_ok = HotReloadCartridgeHost::new(
+        &probe_wasm,
+        1,
+        2,
+        EpochInterruptionPolicy::default(),
+    )
+    .and_then(|mut host| {
+        host.register_column::<SimTransform>(4, SimTransform::FIELD_DESCRIPTORS)?;
+        let expected = SimTransform {
+            position: WorldPos::from_micrometers(1_250_000, 0, -4_500_000),
+            yaw_micro_rad: 1_570_796,
+            pitch_micro_rad: 0,
+        };
+        host.write_slot(0, &expected)?;
+        let roundtrip = host.read_slot::<SimTransform>(0)?;
+        let digest = host.arena_blake3_digest();
+        Ok((roundtrip == expected, digest))
+    });
+
+    let old_schema = ComponentSchemaManifest {
+        schema_id: ComponentSchemaId(1),
+        component_name: "doctor::UnitStats".to_owned(),
+        total_size_bytes: 8,
+        align_bytes: 8,
+        fields: vec![
+            PodFieldDescriptor {
+                field_name: "hp".to_owned(),
+                offset_bytes: 0,
+                size_bytes: 4,
+            },
+            PodFieldDescriptor {
+                field_name: "armor".to_owned(),
+                offset_bytes: 4,
+                size_bytes: 4,
+            },
+        ],
+    };
+    let new_schema = ComponentSchemaManifest {
+        schema_id: ComponentSchemaId(2),
+        component_name: "doctor::UnitStats".to_owned(),
+        total_size_bytes: 16,
+        align_bytes: 8,
+        fields: vec![
+            PodFieldDescriptor {
+                field_name: "armor".to_owned(),
+                offset_bytes: 0,
+                size_bytes: 4,
+            },
+            PodFieldDescriptor {
+                field_name: "stamina".to_owned(),
+                offset_bytes: 4,
+                size_bytes: 4,
+            },
+            PodFieldDescriptor {
+                field_name: "hp".to_owned(),
+                offset_bytes: 8,
+                size_bytes: 4,
+            },
+        ],
+    };
+
+    let migration_ok = plan_schema_migration(&old_schema, &new_schema).and_then(|plan| {
+        let mut old_col = Vec::with_capacity(16);
+        old_col.extend_from_slice(&100_u32.to_le_bytes());
+        old_col.extend_from_slice(&45_u32.to_le_bytes());
+        old_col.extend_from_slice(&80_u32.to_le_bytes());
+        old_col.extend_from_slice(&20_u32.to_le_bytes());
+        let migrated = migrate_soa_column(&old_col, 2, &plan)?;
+        let slot0_armor = u32::from_le_bytes([migrated[0], migrated[1], migrated[2], migrated[3]]);
+        let slot0_stamina =
+            u32::from_le_bytes([migrated[4], migrated[5], migrated[6], migrated[7]]);
+        let slot0_hp = u32::from_le_bytes([migrated[8], migrated[9], migrated[10], migrated[11]]);
+        let slot1_hp =
+            u32::from_le_bytes([migrated[24], migrated[25], migrated[26], migrated[27]]);
+        Ok(plan.copy_ops.len() == 2
+            && plan.added_fields.len() == 1
+            && slot0_armor == 45
+            && slot0_stamina == 0
+            && slot0_hp == 100
+            && slot1_hp == 80)
+    });
+
+    let (arena_rt_ok, digest_prefix) = match host_ok {
+        Ok((rt_ok, digest)) => (
+            rt_ok && digest != [0u8; 32],
+            format!("{:02x}{:02x}{:02x}{:02x}..", digest[0], digest[1], digest[2], digest[3]),
+        ),
+        Err(err) => (false, format!("err={err}")),
+    };
+    let mig_passed = migration_ok.unwrap_or(false);
+    let passed = winch_cfg_ok && arena_rt_ok && mig_passed;
+
+    CheckOutcome {
+        name: "InvertedSoaArena + SchemaDiff + Winch/Epoch",
+        passed,
+        detail: format!(
+            "winch_cfg={winch_cfg_ok}, soa_rt={arena_rt_ok}, schema_diff={mig_passed}, digest={digest_prefix}"
+        ),
+    }
+}
+
+fn check_som_ui_and_raycast_bridge() -> CheckOutcome {
+    let grounded = ResolvedEntityRecord {
+        id: "probe_grounded_crate".to_owned(),
+        prefab: PrefabRef("cas://nomos_probe/crate_v1".to_owned()),
+        world_pos: WorldPos::from_micrometers(0, 500_000, -6 * MICROMETERS_PER_METER),
+        cell_id: WorldPos::from_micrometers(0, 500_000, -6 * MICROMETERS_PER_METER).cell_id(),
+        yaw_micro_rad: 0,
+        bounds_um: BoundsUm {
+            min_um: [-500_000, -500_000, -500_000],
+            max_um: [500_000, 500_000, 500_000],
+        },
+        merged_fields: BTreeMap::new(),
+        collider: Some(PrefabColliderSpec::Box {
+            half_extents_um: [500_000, 500_000, 500_000],
+        }),
+    };
+    let floating = ResolvedEntityRecord {
+        id: "probe_floating_crate".to_owned(),
+        prefab: PrefabRef("cas://nomos_probe/crate_v1".to_owned()),
+        world_pos: WorldPos::from_micrometers(
+            4 * MICROMETERS_PER_METER,
+            3_500_000,
+            -6 * MICROMETERS_PER_METER,
+        ),
+        cell_id: WorldPos::from_micrometers(
+            4 * MICROMETERS_PER_METER,
+            3_500_000,
+            -6 * MICROMETERS_PER_METER,
+        )
+        .cell_id(),
+        yaw_micro_rad: 0,
+        bounds_um: BoundsUm {
+            min_um: [-500_000, -500_000, -500_000],
+            max_um: [500_000, 500_000, 500_000],
+        },
+        merged_fields: BTreeMap::new(),
+        collider: Some(PrefabColliderSpec::Box {
+            half_extents_um: [500_000, 500_000, 500_000],
+        }),
+    };
+    let entities = vec![grounded, floating];
+    let resolved_blake3 = ResolvedSceneLockfile::compute_resolved_blake3(&entities);
+    let lockfile = ResolvedSceneLockfile {
+        format_version: ResolvedSceneLockfile::FORMAT_VERSION,
+        scene_id: "doctor_som_probe".to_owned(),
+        anchor_cell: nomos_core::CellId::ZERO,
+        source_blake3: "0".repeat(64),
+        resolved_blake3,
+        entities,
+    };
+
+    let nodes = analyze_spatial_anomalies(&lockfile);
+    let anomaly_ok = nodes.len() == 2
+        && nodes[0].anomalies.is_empty()
+        && nodes[1].anomalies == vec![SpatialAnomalyKind::FloatingGapOrange];
+
+    let cam_origin = WorldPos::from_micrometers(0, 2 * MICROMETERS_PER_METER, 2 * MICROMETERS_PER_METER);
+    let cam_target = WorldPos::from_micrometers(0, 500_000, -6 * MICROMETERS_PER_METER);
+    let crate_aabb = WorldAabbUm::from_record(&lockfile.entities[0]);
+    let raycast_ok = project_world_pos_to_pixel(
+        crate_aabb.center_world_pos(),
+        cam_origin,
+        cam_target,
+        0.85,
+        320,
+        180,
+    )
+    .and_then(|(px, py, _)| {
+        raycast_select_entity(
+            &lockfile,
+            cam_origin,
+            cam_target,
+            0.85,
+            320,
+            180,
+            px,
+            py,
+            Tick(10),
+            "doctor probe",
+        )
+    })
+    .is_some_and(|anchor| {
+        anchor.selected_som_badge_id == 1
+            && anchor.selected_entity == EntityId::new(0, 1)
+            && crate_aabb.contains_world_pos(anchor.hit_world_pos)
+    });
+
+    let ui_diags = inspect_ui(&[UiWidgetProbe {
+        som_badge_id: 1,
+        widget_key: "doctor.cjk_overflow_probe".to_owned(),
+        rect_x_px: 0,
+        rect_y_px: 0,
+        rect_width_px: 80,
+        rect_height_px: 24,
+        text_width_px: 144,
+        text_height_px: 18,
+        focusable: false,
+        focus_reachable: false,
+    }]);
+    let ui_ok = ui_diags.len() == 1 && ui_diags[0].text_overflow_px == 64;
+
+    let passed = anomaly_ok && raycast_ok && ui_ok;
+    CheckOutcome {
+        name: "3D-SoM + UI-SoM + Raycast Selection Bridge",
+        passed,
+        detail: format!("anomaly={anomaly_ok}, raycast={raycast_ok}, ui_overflow={ui_ok}"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -825,5 +1234,15 @@ mod tests {
         assert!(check_deterministic_math_and_net_contracts().passed);
         assert!(check_oxijolt_physics_and_rollback().passed);
         assert!(check_slang_render_graph_dual_track().passed);
+        assert!(check_wasm_inverted_soa_and_schema_diff().passed);
+        assert!(check_som_ui_and_raycast_bridge().passed);
+    }
+
+    #[test]
+    fn parse_size_arg_validates_dimensions() {
+        assert_eq!(parse_size_arg("640x360"), Ok((640, 360)));
+        assert_eq!(parse_size_arg("800X450"), Ok((800, 450)));
+        assert!(parse_size_arg("64x64").is_err());
+        assert!(parse_size_arg("bad").is_err());
     }
 }

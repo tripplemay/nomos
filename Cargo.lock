@@ -1158,10 +1158,16 @@ dependencies = [
 name = "nomos_mcp"
 version = "0.1.0"
 dependencies = [
+ "blake3",
+ "glam",
  "nomos_core",
  "nomos_ecs",
+ "nomos_rhi",
  "nomos_ui",
+ "nomos_world_ir",
+ "png",
  "serde",
+ "thiserror",
 ]
 
 [[package]]
@@ -1245,6 +1251,8 @@ dependencies = [
 name = "nomos_wasm_host"
 version = "0.1.0"
 dependencies = [
+ "blake3",
+ "bytemuck",
  "nomos_core",
  "nomos_ecs",
  "serde",

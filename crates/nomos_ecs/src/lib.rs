@@ -67,6 +67,10 @@ pub trait PodComponent: Pod + Zeroable + Send + Sync + 'static {
     /// Monotonic schema version for hot-reload column projection.
     const SCHEMA_VERSION: u32 = 1;
 
+    /// Deterministic `(field_name, offset_bytes, size_bytes)` layout descriptors for
+    /// columnar Schema Diff hot-reload migration (auto-populated by [`define_pod_component!`]).
+    const FIELD_DESCRIPTORS: &'static [(&'static str, u32, u32)] = &[];
+
     /// Compile-time 8-byte maximum alignment guard.
     const LAYOUT_ASSERT: () = const {
         assert!(
@@ -104,8 +108,159 @@ pub struct SimTransform {
     pub pitch_micro_rad: i32,
 }
 
+impl SimTransform {
+    /// Deterministic `(field_name, offset_bytes, size_bytes)` field descriptors for
+    /// columnar Schema Diff hot-reload migration.
+    pub const FIELD_DESCRIPTORS: &'static [(&'static str, u32, u32)] = &[
+        (
+            "position",
+            core::mem::offset_of!(SimTransform, position) as u32,
+            core::mem::size_of::<WorldPos>() as u32,
+        ),
+        (
+            "yaw_micro_rad",
+            core::mem::offset_of!(SimTransform, yaw_micro_rad) as u32,
+            core::mem::size_of::<i32>() as u32,
+        ),
+        (
+            "pitch_micro_rad",
+            core::mem::offset_of!(SimTransform, pitch_micro_rad) as u32,
+            core::mem::size_of::<i32>() as u32,
+        ),
+    ];
+}
+
 impl PodComponent for SimTransform {
     const NAME: &'static str = "nomos_ecs::SimTransform";
+    const FIELD_DESCRIPTORS: &'static [(&'static str, u32, u32)] = Self::FIELD_DESCRIPTORS;
+}
+
+/// Declares a cross-WASM ABI-locked [`PodComponent`] struct (`#[repr(C, align(8))]`,
+/// `Copy + Clone + Debug + Default + PartialEq + Eq + bytemuck::Pod + bytemuck::Zeroable`),
+/// enforces `align_of::<Self>() <= 8` at compile time, implements [`PodComponent`], and emits
+/// `pub const FIELD_DESCRIPTORS: &'static [(&'static str, u32, u32)]` (`(name, offset, size)`)
+/// so `nomos_wasm_host` can construct `ComponentSchemaManifest` directly from any POD component.
+///
+/// # Example
+///
+/// ```rust
+/// use nomos_ecs::{define_pod_component, PodComponent};
+///
+/// define_pod_component! {
+///     /// Authoritative ammunition counter component.
+///     pub struct DemoAmmo (name = "demo::Ammo", version = 1) {
+///         pub current_rounds: u32,
+///         pub max_rounds: u32,
+///     }
+/// }
+///
+/// assert_eq!(DemoAmmo::NAME, "demo::Ammo");
+/// assert_eq!(DemoAmmo::FIELD_DESCRIPTORS, &[("current_rounds", 0, 4), ("max_rounds", 4, 4)]);
+/// ```
+#[macro_export]
+macro_rules! define_pod_component {
+    (
+        $(#[$meta:meta])*
+        $vis:vis struct $name:ident (name = $schema_name:expr, version = $schema_version:expr $(,)?) {
+            $(
+                $(#[$field_meta:meta])*
+                $field_vis:vis $field_name:ident : $field_ty:ty
+            ),* $(,)?
+        }
+    ) => {
+        $(#[$meta])*
+        #[repr(C, align(8))]
+        #[derive(
+            ::core::marker::Copy,
+            ::core::clone::Clone,
+            ::core::fmt::Debug,
+            ::core::default::Default,
+            ::core::cmp::PartialEq,
+            ::core::cmp::Eq,
+            ::bytemuck::Pod,
+            ::bytemuck::Zeroable,
+        )]
+        $vis struct $name {
+            $(
+                $(#[$field_meta])*
+                $field_vis $field_name : $field_ty,
+            )*
+        }
+
+        const _: () = {
+            ::core::assert!(
+                ::core::mem::align_of::<$name>() <= 8,
+                "define_pod_component!: alignment must be <= 8 bytes for WASM32/Native SoA layout parity"
+            );
+            ::core::assert!(
+                ::core::mem::size_of::<$name>() <= u32::MAX as usize,
+                "define_pod_component!: component size must fit in u32"
+            );
+        };
+
+        impl $name {
+            /// Deterministic `(field_name, offset_bytes, size_bytes)` field descriptors for
+            /// columnar Schema Diff hot-reload migration.
+            pub const FIELD_DESCRIPTORS: &'static [(&'static str, u32, u32)] = &[
+                $(
+                    (
+                        ::core::stringify!($field_name),
+                        ::core::mem::offset_of!($name, $field_name) as u32,
+                        ::core::mem::size_of::<$field_ty>() as u32,
+                    ),
+                )*
+            ];
+        }
+
+        impl $crate::PodComponent for $name {
+            const NAME: &'static str = $schema_name;
+            const SCHEMA_VERSION: u32 = $schema_version;
+            const FIELD_DESCRIPTORS: &'static [(&'static str, u32, u32)] = Self::FIELD_DESCRIPTORS;
+        }
+    };
+
+    (
+        $(#[$meta:meta])*
+        $vis:vis struct $name:ident (name = $schema_name:expr $(,)?) {
+            $(
+                $(#[$field_meta:meta])*
+                $field_vis:vis $field_name:ident : $field_ty:ty
+            ),* $(,)?
+        }
+    ) => {
+        $crate::define_pod_component! {
+            $(#[$meta])*
+            $vis struct $name (name = $schema_name, version = 1) {
+                $(
+                    $(#[$field_meta])*
+                    $field_vis $field_name : $field_ty,
+                )*
+            }
+        }
+    };
+
+    (
+        $(#[$meta:meta])*
+        $vis:vis struct $name:ident {
+            $(
+                $(#[$field_meta:meta])*
+                $field_vis:vis $field_name:ident : $field_ty:ty
+            ),* $(,)?
+        }
+    ) => {
+        $crate::define_pod_component! {
+            $(#[$meta])*
+            $vis struct $name (
+                name = ::core::concat!(::core::module_path!(), "::", ::core::stringify!($name)),
+                version = 1
+            ) {
+                $(
+                    $(#[$field_meta])*
+                    $field_vis $field_name : $field_ty,
+                )*
+            }
+        }
+    };
 }
 
 /// Word-packed bitset tracking per-slot incremental mutations for 0-delay Staging push.
@@ -795,5 +950,56 @@ mod tests {
         };
 
         assert_eq!(build_world(), build_world());
+    }
+
+    define_pod_component! {
+        /// Macro-defined tactical sentry stats component for ABI & descriptor testing.
+        struct MacroSentryStats (name = "test::MacroSentryStats", version = 2) {
+            hp: i32,
+            ammo: u32,
+            alert_ticks: u64,
+        }
+    }
+
+    define_pod_component! {
+        struct MacroDefaultNamePod {
+            tag: u64,
+        }
+    }
+
+    #[test]
+    fn define_pod_component_macro_enforces_abi_and_field_descriptors() {
+        assert_eq!(core::mem::align_of::<MacroSentryStats>(), 8);
+        assert_eq!(core::mem::size_of::<MacroSentryStats>(), 16);
+        assert_eq!(MacroSentryStats::NAME, "test::MacroSentryStats");
+        assert_eq!(MacroSentryStats::SCHEMA_VERSION, 2);
+        assert_eq!(
+            MacroSentryStats::FIELD_DESCRIPTORS,
+            &[("hp", 0, 4), ("ammo", 4, 4), ("alert_ticks", 8, 8)]
+        );
+        assert_eq!(
+            <MacroSentryStats as PodComponent>::FIELD_DESCRIPTORS,
+            MacroSentryStats::FIELD_DESCRIPTORS
+        );
+
+        let stats = MacroSentryStats {
+            hp: 100,
+            ammo: 12,
+            alert_ticks: 42,
+        };
+        assert_eq!(bytemuck::bytes_of(&stats).len(), 16);
+        assert_eq!(MacroSentryStats::default(), MacroSentryStats::zeroed());
+
+        let mut sim = SimWorld::new();
+        let e = sim.spawn();
+        sim.insert_component(e, stats)
+            .expect("insert macro pod component");
+        assert_eq!(sim.get_component::<MacroSentryStats>(e), Some(stats));
+
+        // Verify concise form without explicit (name = ...) works too.
+        assert_eq!(core::mem::align_of::<MacroDefaultNamePod>(), 8);
+        assert_eq!(MacroDefaultNamePod::SCHEMA_VERSION, 1);
+        assert!(MacroDefaultNamePod::NAME.ends_with("::MacroDefaultNamePod"));
+        assert_eq!(MacroDefaultNamePod::FIELD_DESCRIPTORS, &[("tag", 0, 8)]);
     }
 }
