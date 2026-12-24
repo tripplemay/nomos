@@ -65,3 +65,10 @@ thiserror = "2.0"
 oxijolt = { version = "2.0.1", features = ["cross-platform-deterministic", "double-precision"] }
 wasmtime = { version = "42.0.0", default-features = false, features = ["cranelift", "winch", "runtime", "std"] }
 proptest = "1.8"
+wgpu = "31.0.1"
+pollster = "1.0.3"
+png = "0.18.1"
+notify = "9.0.1"
+objc2 = "0.6"
+objc2-metal = "0.3.2"
+objc2-foundation = "0.3.2"

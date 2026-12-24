@@ -1,15 +1,37 @@
-#![forbid(unsafe_code)]
-//! `nomos_rhi` — Ultra-Thin Global-Barrier Render Hardware Interface Contract.
+//! `nomos_rhi` — Ultra-Thin Global-Barrier Render Hardware Interface.
 //!
 //! Architectural Laws Enforced:
 //! 1. **Compute + Inline RayQuery Only**: Dynamic Shader Binding Tables (SBT) are prohibited.
 //! 2. **Separated Texture2D & Static SamplerState[8]**: Compile-time `IMaterialFetch` routing
-//!    between Desktop True Bindless (Metal 4 `MTLResidencySet` / Vulkan 1.4) and WebGPU Atlas.
+//!    between Desktop True Bindless (Metal 4/3) and WebGPU Virtual Atlas.
 //! 3. **Roof Cutaway Zero Light-Leak**: Dual visibility mask (`PRIMARY_HIDDEN | GI_SHADOW_VISIBLE`).
-//! 4. **Global Pass Barriers**: Deterministic `RenderResourceState` state machine ready for L0 Kani.
+//! 4. **Global Pass Barriers**: Deterministic [`graph::RenderGraphBuilder`] state machine with
+//!    L0 pure-FSM `#[cfg(kani)]` proofs.
+//! 5. **Isolated FFI Unsafe**: All `unsafe` Metal calls live strictly inside `backend_metal.rs`.
+
+#[cfg(target_os = "macos")]
+pub mod backend_metal;
+pub mod backend_wgpu;
+pub mod graph;
+pub mod scene_renderer;
+pub mod shader;
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+
+#[cfg(target_os = "macos")]
+pub use backend_metal::MetalBackend;
+pub use backend_wgpu::WgpuBackend;
+pub use graph::{
+    CompiledRenderGraph, GlobalBarrierScope, PassId, RenderGraphBuilder, RenderGraphError,
+    RenderPassDecl, ResourceAccess, ResourceId, ResourceKind,
+};
+pub use scene_renderer::{
+    look_at_rh_deterministic, perspective_rh_zero_to_one, procedural_song_timber_albedo_64x64,
+    unit_cube_vertices, DrawUniforms, FrameUniforms, RenderedFrame, SceneDrawItem,
+    SceneRenderSnapshot, VertexData, CLEAR_COLOR_RGBA,
+};
+pub use shader::{CompiledShaderPair, ShaderCompileError, ShaderCompilerOrigin, SlangCompiler};
 
 /// Number of engine-wide immutable static samplers (`SamplerState[8]`).
 pub const STATIC_SAMPLER_COUNT: usize = 8;
@@ -80,6 +102,15 @@ pub enum RenderGraphBarrierError {
     ReadBeforeWrite(RenderResourceState),
 }
 
+/// High-level runtime error returned by Metal/WebGPU RHI backends.
+#[derive(Debug, Error)]
+pub enum RhiError {
+    #[error("RHI backend error: {0}")]
+    Backend(String),
+    #[error("I/O error: {0}")]
+    Io(String),
+}
+
 /// Validates a Global-Pass-Barrier state transition before emitting Metal/Vulkan barriers.
 pub const fn validate_barrier_transition(
     from: RenderResourceState,
@@ -99,6 +130,8 @@ pub const fn validate_barrier_transition(
 
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
+
     use super::*;
 
     #[test]
@@ -118,6 +151,49 @@ mod tests {
                 RenderResourceState::ComputeShaderReadWrite
             ),
             Ok(RenderResourceState::ComputeShaderReadWrite)
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn dual_track_metal_and_wgpu_render_qinghe_first_frame_with_visual_parity() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let slang_path = root.join("shaders/pbr_basic.slang");
+        let scene_dir = root.join("cartridges/tactical_stealth/scenes/m01_qinghe_relay");
+
+        let shaders = SlangCompiler::compile_pbr_dual_track_with_fallback(&slang_path)
+            .expect("compile Slang shaders");
+        let lockfile =
+            nomos_world_ir::resolve_scene_directory(&scene_dir).expect("resolve Qinghe scene");
+        let snapshot = SceneRenderSnapshot::from_resolved_scene(&lockfile, 320, 180);
+
+        let metal = MetalBackend::new_headless().expect("init Metal backend");
+        let wgpu = WgpuBackend::new_headless().expect("init wgpu backend");
+
+        let metal_frame = metal.render_scene(&shaders, &snapshot).expect("Metal render");
+        let wgpu_frame = wgpu.render_scene(&shaders, &snapshot).expect("wgpu render");
+
+        assert!(
+            metal_frame.non_background_pixels > 5_000,
+            "expected shaded geometry on Metal, got {} pixels",
+            metal_frame.non_background_pixels
+        );
+        assert!(
+            wgpu_frame.non_background_pixels > 5_000,
+            "expected shaded geometry on wgpu, got {} pixels",
+            wgpu_frame.non_background_pixels
+        );
+        assert_eq!(
+            metal_frame.render_graph_blake3,
+            wgpu_frame.render_graph_blake3
+        );
+
+        let mad = metal_frame.mean_abs_rgb_diff(&wgpu_frame);
+        assert!(
+            mad < (5.0 / 255.0),
+            "Metal vs wgpu MAD too high: {:.6} ({:.2}/255)",
+            mad,
+            mad * 255.0
         );
     }
 }

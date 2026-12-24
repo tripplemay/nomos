@@ -1,0 +1,451 @@
+//! Safe cross-platform `wgpu 31` WebGPU distilled track (`#![forbid(unsafe_code)]` compatible).
+
+use std::sync::Mutex;
+
+use wgpu::util::DeviceExt;
+
+use crate::scene_renderer::{RenderedFrame, SceneRenderSnapshot, CLEAR_COLOR_RGBA};
+use crate::shader::CompiledShaderPair;
+use crate::{RhiBackendTrack, RhiError};
+
+struct CachedWgpuPipeline {
+    shader_blake3: String,
+    bind_group_layout: wgpu::BindGroupLayout,
+    pipeline: wgpu::RenderPipeline,
+}
+
+/// Persistent headless `wgpu` rendering backend matching the WebGPU binding contract.
+pub struct WgpuBackend {
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+    adapter_name: String,
+    backend_name: String,
+    pipeline_cache: Mutex<Option<CachedWgpuPipeline>>,
+}
+
+impl std::fmt::Debug for WgpuBackend {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WgpuBackend")
+            .field("adapter", &self.adapter_name)
+            .field("backend", &self.backend_name)
+            .finish()
+    }
+}
+
+impl WgpuBackend {
+    /// Opens a persistent headless GPU device via `wgpu`.
+    pub fn new_headless() -> Result<Self, RhiError> {
+        let instance = wgpu::Instance::default();
+        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            compatible_surface: None,
+            force_fallback_adapter: false,
+            apply_limit_buckets: false,
+        }))
+        .map_err(|e| RhiError::Backend(format!("wgpu request_adapter failed: {e}")))?;
+
+        let info = adapter.get_info();
+        let (device, queue) =
+            pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
+                .map_err(|e| RhiError::Backend(format!("wgpu request_device failed: {e}")))?;
+
+        Ok(Self {
+            device,
+            queue,
+            adapter_name: info.name,
+            backend_name: format!("{:?}", info.backend),
+            pipeline_cache: Mutex::new(None),
+        })
+    }
+
+    /// Adapter description reported by `wgpu`.
+    pub fn adapter_name(&self) -> &str {
+        &self.adapter_name
+    }
+
+    /// Underlying graphics backend selected by `wgpu`.
+    pub fn backend_name(&self) -> &str {
+        &self.backend_name
+    }
+
+    /// Compiles (or reuses cached) `shaders.wgsl_source` pipeline and renders `snapshot`.
+    pub fn render_scene(
+        &self,
+        shaders: &CompiledShaderPair,
+        snapshot: &SceneRenderSnapshot,
+    ) -> Result<RenderedFrame, RhiError> {
+        let mut cache_guard = self
+            .pipeline_cache
+            .lock()
+            .map_err(|_| RhiError::Backend("wgpu pipeline cache mutex poisoned".to_owned()))?;
+        let needs_rebuild = cache_guard
+            .as_ref()
+            .is_none_or(|c| c.shader_blake3 != shaders.source_blake3);
+
+        if needs_rebuild {
+            let shader = self
+                .device
+                .create_shader_module(wgpu::ShaderModuleDescriptor {
+                    label: Some("nomos_pbr_basic_wgsl"),
+                    source: wgpu::ShaderSource::Wgsl(shaders.wgsl_source.as_str().into()),
+                });
+
+            // Exact @group(0) @binding(N) layout emitted by `slangc -target wgsl`:
+            // 0: g_frame (uniform), 1: g_draw (uniform), 2: g_vertices (storage read),
+            // 3: g_albedo_tex (texture_2d), 4: g_linear_sampler (sampler).
+            let bind_group_layout =
+                self.device
+                    .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                        label: Some("nomos_pbr_bgl"),
+                        entries: &[
+                            wgpu::BindGroupLayoutEntry {
+                                binding: 0,
+                                visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                                ty: wgpu::BindingType::Buffer {
+                                    ty: wgpu::BufferBindingType::Uniform,
+                                    has_dynamic_offset: false,
+                                    min_binding_size: None,
+                                },
+                                count: None,
+                            },
+                            wgpu::BindGroupLayoutEntry {
+                                binding: 1,
+                                visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                                ty: wgpu::BindingType::Buffer {
+                                    ty: wgpu::BufferBindingType::Uniform,
+                                    has_dynamic_offset: false,
+                                    min_binding_size: None,
+                                },
+                                count: None,
+                            },
+                            wgpu::BindGroupLayoutEntry {
+                                binding: 2,
+                                visibility: wgpu::ShaderStages::VERTEX,
+                                ty: wgpu::BindingType::Buffer {
+                                    ty: wgpu::BufferBindingType::Storage { read_only: true },
+                                    has_dynamic_offset: false,
+                                    min_binding_size: None,
+                                },
+                                count: None,
+                            },
+                            wgpu::BindGroupLayoutEntry {
+                                binding: 3,
+                                visibility: wgpu::ShaderStages::FRAGMENT,
+                                ty: wgpu::BindingType::Texture {
+                                    sample_type: wgpu::TextureSampleType::Float {
+                                        filterable: true,
+                                    },
+                                    view_dimension: wgpu::TextureViewDimension::D2,
+                                    multisampled: false,
+                                },
+                                count: None,
+                            },
+                            wgpu::BindGroupLayoutEntry {
+                                binding: 4,
+                                visibility: wgpu::ShaderStages::FRAGMENT,
+                                ty: wgpu::BindingType::Sampler(
+                                    wgpu::SamplerBindingType::Filtering,
+                                ),
+                                count: None,
+                            },
+                        ],
+                    });
+
+            let pipeline_layout =
+                self.device
+                    .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                        label: Some("nomos_pbr_pipeline_layout"),
+                        bind_group_layouts: &[Some(&bind_group_layout)],
+                        immediate_size: 0,
+                    });
+
+            let pipeline = self
+                .device
+                .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                    label: Some("nomos_pbr_wgpu_pipeline"),
+                    layout: Some(&pipeline_layout),
+                    vertex: wgpu::VertexState {
+                        module: &shader,
+                        entry_point: Some("vs_main"),
+                        buffers: &[],
+                        compilation_options: wgpu::PipelineCompilationOptions::default(),
+                    },
+                    primitive: wgpu::PrimitiveState {
+                        topology: wgpu::PrimitiveTopology::TriangleList,
+                        strip_index_format: None,
+                        front_face: wgpu::FrontFace::Ccw,
+                        cull_mode: Some(wgpu::Face::Back),
+                        unclipped_depth: false,
+                        polygon_mode: wgpu::PolygonMode::Fill,
+                        conservative: false,
+                    },
+                    depth_stencil: Some(wgpu::DepthStencilState {
+                        format: wgpu::TextureFormat::Depth32Float,
+                        depth_write_enabled: Some(true),
+                        depth_compare: Some(wgpu::CompareFunction::Less),
+                        stencil: wgpu::StencilState::default(),
+                        bias: wgpu::DepthBiasState::default(),
+                    }),
+                    multisample: wgpu::MultisampleState::default(),
+                    fragment: Some(wgpu::FragmentState {
+                        module: &shader,
+                        entry_point: Some("fs_main"),
+                        targets: &[Some(wgpu::ColorTargetState {
+                            format: wgpu::TextureFormat::Rgba8Unorm,
+                            blend: None,
+                            write_mask: wgpu::ColorWrites::ALL,
+                        })],
+                        compilation_options: wgpu::PipelineCompilationOptions::default(),
+                    }),
+                    multiview_mask: None,
+                    cache: None,
+                });
+
+            *cache_guard = Some(CachedWgpuPipeline {
+                shader_blake3: shaders.source_blake3.clone(),
+                bind_group_layout,
+                pipeline,
+            });
+        }
+        let cached = cache_guard.as_ref().expect("pipeline cached");
+        let bind_group_layout = &cached.bind_group_layout;
+        let pipeline = &cached.pipeline;
+
+        let vertex_buf = self
+            .device
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("nomos_cube_vertices"),
+                contents: bytemuck::cast_slice(&snapshot.vertices),
+                usage: wgpu::BufferUsages::STORAGE,
+            });
+        let frame_buf = self
+            .device
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("nomos_frame_uniforms"),
+                contents: bytemuck::bytes_of(&snapshot.frame_uniforms),
+                usage: wgpu::BufferUsages::UNIFORM,
+            });
+
+        let albedo_tex = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("nomos_albedo_tex"),
+            size: wgpu::Extent3d {
+                width: snapshot.albedo_size,
+                height: snapshot.albedo_size,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        });
+        self.queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &albedo_tex,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            &snapshot.albedo_rgba8,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(snapshot.albedo_size * 4),
+                rows_per_image: Some(snapshot.albedo_size),
+            },
+            wgpu::Extent3d {
+                width: snapshot.albedo_size,
+                height: snapshot.albedo_size,
+                depth_or_array_layers: 1,
+            },
+        );
+        let albedo_view = albedo_tex.create_view(&wgpu::TextureViewDescriptor::default());
+        let sampler = self.device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("nomos_linear_sampler"),
+            address_mode_u: wgpu::AddressMode::Repeat,
+            address_mode_v: wgpu::AddressMode::Repeat,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
+
+        let color_tex = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("nomos_color_rt"),
+            size: wgpu::Extent3d {
+                width: snapshot.width,
+                height: snapshot.height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        });
+        let color_view = color_tex.create_view(&wgpu::TextureViewDescriptor::default());
+
+        let depth_tex = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("nomos_depth_rt"),
+            size: wgpu::Extent3d {
+                width: snapshot.width,
+                height: snapshot.height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Depth32Float,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        });
+        let depth_view = depth_tex.create_view(&wgpu::TextureViewDescriptor::default());
+
+        // Dedicated DrawUniforms buffer + BindGroup per draw avoids overwrite hazards inside one pass.
+        let mut draw_bind_groups = Vec::with_capacity(snapshot.draws.len());
+        for draw in &snapshot.draws {
+            let draw_buf = self
+                .device
+                .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("nomos_draw_uniforms"),
+                    contents: bytemuck::bytes_of(&draw.uniforms),
+                    usage: wgpu::BufferUsages::UNIFORM,
+                });
+            let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("nomos_draw_bg"),
+                layout: bind_group_layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: frame_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: draw_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: vertex_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: wgpu::BindingResource::TextureView(&albedo_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 4,
+                        resource: wgpu::BindingResource::Sampler(&sampler),
+                    },
+                ],
+            });
+            draw_bind_groups.push(bg);
+        }
+
+        let unpadded_bytes_per_row = snapshot.width * 4;
+        let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+        let padded_bytes_per_row = unpadded_bytes_per_row.div_ceil(align) * align;
+        let readback_size = u64::from(padded_bytes_per_row) * u64::from(snapshot.height);
+        let readback_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("nomos_readback_buf"),
+            size: readback_size,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("nomos_wgpu_encoder"),
+            });
+        {
+            let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("pbr_whitebox_forward"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &color_view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color {
+                            r: CLEAR_COLOR_RGBA[0],
+                            g: CLEAR_COLOR_RGBA[1],
+                            b: CLEAR_COLOR_RGBA[2],
+                            a: CLEAR_COLOR_RGBA[3],
+                        }),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &depth_view,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(1.0),
+                        store: wgpu::StoreOp::Store,
+                    }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            rpass.set_pipeline(pipeline);
+            let vertex_count = snapshot.vertices.len() as u32;
+            for bg in &draw_bind_groups {
+                rpass.set_bind_group(0, bg, &[]);
+                rpass.draw(0..vertex_count, 0..1);
+            }
+        }
+
+        encoder.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture: &color_tex,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &readback_buf,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(padded_bytes_per_row),
+                    rows_per_image: Some(snapshot.height),
+                },
+            },
+            wgpu::Extent3d {
+                width: snapshot.width,
+                height: snapshot.height,
+                depth_or_array_layers: 1,
+            },
+        );
+        self.queue.submit(std::iter::once(encoder.finish()));
+
+        let slice = readback_buf.slice(..);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |res| {
+            let _ = tx.send(res);
+        });
+        let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
+        rx.recv()
+            .map_err(|e| RhiError::Backend(format!("wgpu readback channel error: {e}")))?
+            .map_err(|e| RhiError::Backend(format!("wgpu map_async failed: {e}")))?;
+
+        let mapped = slice
+            .get_mapped_range()
+            .map_err(|e| RhiError::Backend(format!("wgpu get_mapped_range failed: {e}")))?;
+        let mut rgba8 = Vec::with_capacity((unpadded_bytes_per_row * snapshot.height) as usize);
+        for row in 0..snapshot.height {
+            let start = (row * padded_bytes_per_row) as usize;
+            rgba8.extend_from_slice(&mapped[start..start + unpadded_bytes_per_row as usize]);
+        }
+        drop(mapped);
+        readback_buf.unmap();
+
+        Ok(RenderedFrame::from_rgba8(
+            RhiBackendTrack::WebGpuDistilled,
+            snapshot.width,
+            snapshot.height,
+            rgba8,
+            snapshot.render_graph.graph_blake3,
+        ))
+    }
+}

@@ -4,6 +4,8 @@
 //! Zero reverse dependency on `cartridges/*` or `tools/*`: `nomos_cli` verifies and drives
 //! universal `nomos_*` microkernel subsystems only.
 
+mod dev;
+
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
@@ -20,13 +22,19 @@ use nomos_physics::{
     BodyCreateDesc, BodyMotionKind, ColliderShape, DeterministicPhysicsBackend, JoltPhysicsWorld,
     PhysicsStepConfig,
 };
-use nomos_rhi::{GeometryVisibilityMask, RayQueryParadigm};
+#[cfg(target_os = "macos")]
+use nomos_rhi::MetalBackend;
+use nomos_rhi::{
+    GeometryVisibilityMask, RayQueryParadigm, RenderGraphBuilder, RenderPassDecl,
+    RenderResourceState, ResourceAccess, ResourceKind, SceneRenderSnapshot, SlangCompiler,
+    WgpuBackend,
+};
 use nomos_save::CellPhysicsReadinessState;
 use nomos_wasm_host::{CartridgeExecutionTier, WasmParityRunner};
 use nomos_world_ir::{
-    resolve_scene_directory, write_resolved_lockfile, BoundsUm, CardinalDirection, EntityIrNode,
-    FacingTarget, IrValue, PlacementExpr, PrefabCatalog, PrefabDefinition, PrefabRef,
-    SceneIrDocument, SemanticSocket,
+    resolve_scene_directory, write_resolved_lockfile, BoundsUm, CardinalDirection,
+    EntityIrNode, FacingTarget, IrValue, PlacementExpr, PrefabCatalog, PrefabDefinition,
+    PrefabRef, ResolvedSceneLockfile, SceneIrDocument, SemanticSocket,
 };
 
 const KERNEL_CRATES: [&str; 17] = [
@@ -64,13 +72,7 @@ fn main() -> ExitCode {
         }
         "resolve" => run_resolve(&args[1..]),
         "parity" => run_parity(&args[1..]),
-        "dev" => {
-            println!(
-                "[nomos dev] Phase 0 microkernel ready (tier={:?}). Metal/WebGPU live viewport unlocks in Week 1 Day 4-7.",
-                CartridgeExecutionTier::WasmWinchHotReload
-            );
-            ExitCode::SUCCESS
-        }
+        "dev" => dev::run_dev(&args[1..]),
         "cook" => {
             println!("[nomos cook] WebGPU <25MB 同源蒸馏管线 scheduled for Phase 2 (M4-M6).");
             ExitCode::SUCCESS
@@ -98,7 +100,7 @@ fn print_help() {
     println!("  info                         Print architecture version, coordinate laws & 17-crate topology");
     println!("  resolve <scene_dir>          Resolve directory-based .ron scene into scene.resolved.ron");
     println!("  parity [--wasm <p>] [--seed <n>]  Verify 1,000-tick Native ARM64 vs WASM32 BLAKE3 parity");
-    println!("  dev                          Launch hot-reload development loop (Winch + Epoch stub)");
+    println!("  dev [--once|--smoke-hot-reload]  Live <500ms Slang/RON hot-reload Metal & WebGPU loop");
     println!("  cook                         Distill flagship scene assets into <25MB WebGPU bundle (Phase 2 stub)");
     println!("  help                         Print this usage summary");
 }
@@ -344,6 +346,7 @@ fn run_doctor() -> ExitCode {
         check_world_ir_relational_solver(),
         check_deterministic_math_and_net_contracts(),
         check_oxijolt_physics_and_rollback(),
+        check_slang_render_graph_dual_track(),
     ];
 
     let mut all_passed = true;
@@ -677,6 +680,139 @@ fn check_oxijolt_physics_and_rollback() -> CheckOutcome {
     }
 }
 
+fn check_slang_render_graph_dual_track() -> CheckOutcome {
+    let mut rg = RenderGraphBuilder::new();
+    let rt = rg.add_resource(
+        "probe_color",
+        ResourceKind::ColorTexture2D {
+            width: 160,
+            height: 90,
+        },
+        RenderResourceState::Undefined,
+    );
+    rg.add_pass(RenderPassDecl {
+        name: "probe_forward".to_owned(),
+        reads: vec![],
+        writes: vec![ResourceAccess {
+            resource: rt,
+            state: RenderResourceState::RasterColorAttachment,
+        }],
+    });
+    rg.add_pass(RenderPassDecl {
+        name: "probe_present".to_owned(),
+        reads: vec![ResourceAccess {
+            resource: rt,
+            state: RenderResourceState::PresentSrc,
+        }],
+        writes: vec![],
+    });
+    let Ok(compiled_rg) = rg.compile() else {
+        return CheckOutcome {
+            name: "Slang + RenderGraph + Metal/WebGPU Track",
+            passed: false,
+            detail: "RenderGraph v0.1 compilation failed".to_owned(),
+        };
+    };
+    let barrier_ok = compiled_rg.barriers_before_pass[1].after_write
+        && compiled_rg.barriers_before_pass[1].before_read;
+
+    let shader_path = {
+        let cwd_path = Path::new("shaders/pbr_basic.slang");
+        if cwd_path.exists() {
+            cwd_path.to_path_buf()
+        } else {
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../shaders/pbr_basic.slang")
+        }
+    };
+    let shaders = match SlangCompiler::compile_pbr_dual_track_with_fallback(&shader_path) {
+        Ok(s) => s,
+        Err(err) => {
+            return CheckOutcome {
+                name: "Slang + RenderGraph + Metal/WebGPU Track",
+                passed: false,
+                detail: format!("Slang compile failed: {err}"),
+            };
+        }
+    };
+
+    let probe_lock = ResolvedSceneLockfile {
+        format_version: ResolvedSceneLockfile::FORMAT_VERSION,
+        scene_id: "doctor_rhi_probe".to_owned(),
+        anchor_cell: nomos_core::CellId::ZERO,
+        source_blake3: "0".repeat(64),
+        resolved_blake3: "0".repeat(64),
+        entities: vec![nomos_world_ir::ResolvedEntityRecord {
+            id: "probe_tower".to_owned(),
+            prefab: PrefabRef("cas://nomos_probe/watchtower".to_owned()),
+            world_pos: WorldPos::from_meters_i64(0, 0, -10).expect("probe pos"),
+            cell_id: nomos_core::CellId::new(0, 0, -1),
+            yaw_micro_rad: 500_000,
+            bounds_um: BoundsUm {
+                min_um: [-2_000_000, 0, -2_000_000],
+                max_um: [2_000_000, 6_000_000, 2_000_000],
+            },
+            merged_fields: BTreeMap::new(),
+            collider: None,
+        }],
+    };
+    let snapshot = SceneRenderSnapshot::from_resolved_scene(&probe_lock, 160, 90);
+
+    let wgpu_res = WgpuBackend::new_headless().and_then(|w| w.render_scene(&shaders, &snapshot));
+    let Ok(wgpu_frame) = wgpu_res else {
+        return CheckOutcome {
+            name: "Slang + RenderGraph + Metal/WebGPU Track",
+            passed: false,
+            detail: format!("wgpu render failed: {:?}", wgpu_res.err()),
+        };
+    };
+
+    #[cfg(target_os = "macos")]
+    {
+        let metal_res =
+            MetalBackend::new_headless().and_then(|m| m.render_scene(&shaders, &snapshot));
+        let Ok(metal_frame) = metal_res else {
+            return CheckOutcome {
+                name: "Slang + RenderGraph + Metal/WebGPU Track",
+                passed: false,
+                detail: format!("Metal render failed: {:?}", metal_res.err()),
+            };
+        };
+        let mad = metal_frame.mean_abs_rgb_diff(&wgpu_frame);
+        let passed = barrier_ok
+            && metal_frame.non_background_pixels > 1_000
+            && wgpu_frame.non_background_pixels > 1_000
+            && mad < (5.0 / 255.0);
+        CheckOutcome {
+            name: "Slang + RenderGraph + Metal/WebGPU Track",
+            passed,
+            detail: format!(
+                "slang={:?}, barrier={}, MAD={:.3}/255, px={}/{}",
+                match shaders.compiler_origin {
+                    nomos_rhi::ShaderCompilerOrigin::SlangCli { .. } => "cli",
+                    nomos_rhi::ShaderCompilerOrigin::EmbeddedFallback => "embedded",
+                },
+                barrier_ok,
+                mad * 255.0,
+                metal_frame.non_background_pixels,
+                wgpu_frame.non_background_pixels
+            ),
+        }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        let passed = barrier_ok && wgpu_frame.non_background_pixels > 1_000;
+        CheckOutcome {
+            name: "Slang + RenderGraph + Metal/WebGPU Track",
+            passed,
+            detail: format!(
+                "barrier={}, wgpu px={}",
+                barrier_ok, wgpu_frame.non_background_pixels
+            ),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -688,5 +824,6 @@ mod tests {
         assert!(check_world_ir_relational_solver().passed);
         assert!(check_deterministic_math_and_net_contracts().passed);
         assert!(check_oxijolt_physics_and_rollback().passed);
+        assert!(check_slang_render_graph_dual_track().passed);
     }
 }

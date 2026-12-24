@@ -4,11 +4,30 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "Nomos <8k-line Global-Barrier RHI contract: Slang IMaterialFetch, Compute+Inline RayQuery, and TemporalReconstructionBridge."
+description = "Nomos <8k-line Global-Barrier RHI: Slang IMaterialFetch, RenderGraph v0.1, Metal 4/3 & wgpu dual-track."
 
-[lints]
-workspace = true
+[lints.rust]
+unsafe_code = "deny"
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }
+
+[lints.clippy]
+disallowed_types = "deny"
+disallowed_methods = "deny"
+suboptimal_flops = "allow"
 
 [dependencies]
+blake3.workspace = true
+bytemuck.workspace = true
+glam.workspace = true
+nomos_core.workspace = true
+nomos_world_ir.workspace = true
+png.workspace = true
+pollster.workspace = true
 serde.workspace = true
 thiserror.workspace = true
+wgpu.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2.workspace = true
+objc2-foundation.workspace = true
+objc2-metal.workspace = true
