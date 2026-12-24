@@ -1,0 +1,20 @@
+[package]
+name = "wasm_parity_guest"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Isolated WASM32 guest running nomos_physics 1,000-tick parity scenario for Native vs WASM BLAKE3 verification."
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[lints.rust]
+unsafe_code = "deny"
+
+[lints.clippy]
+disallowed_types = "deny"
+disallowed_methods = "deny"
+
+[dependencies]
+nomos_physics.workspace = true

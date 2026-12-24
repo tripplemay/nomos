@@ -1,0 +1,48 @@
+(
+    layer_name: "01_architecture",
+    entities: [
+        (
+            id: "relay_gatehouse",
+            prefab: ("cas://qinghe_1122/song_relay_gatehouse_v1"),
+            placement: Facing(
+                base: BevGrid(
+                    cell_x: 0,
+                    cell_z: -10,
+                    grid_step_um: 2000000,
+                    elevation_um: 0,
+                ),
+                target: Cardinal(SouthPosZ),
+            ),
+            overrides: {},
+        ),
+        (
+            id: "watchtower_east",
+            prefab: ("cas://qinghe_1122/song_watchtower_v1"),
+            placement: Facing(
+                base: BevGrid(
+                    cell_x: 5,
+                    cell_z: -6,
+                    grid_step_um: 2000000,
+                    elevation_um: 0,
+                ),
+                target: Cardinal(WestNegX),
+            ),
+            overrides: {
+                "torch_lit": Bool(true),
+            },
+        ),
+        (
+            id: "perimeter_wall_west",
+            prefab: ("cas://qinghe_1122/rammed_earth_wall_v1"),
+            placement: Facing(
+                base: OnFloor(
+                    x_um: -8000000,
+                    z_um: -12000000,
+                    floor_elevation_um: 0,
+                ),
+                target: Cardinal(EastPosX),
+            ),
+            overrides: {},
+        ),
+    ],
+)

@@ -1,0 +1,83 @@
+(
+    layer_name: "02_actors_and_props",
+    entities: [
+        (
+            id: "watchtower_lantern",
+            prefab: ("cas://qinghe_1122/oil_lantern_v1"),
+            placement: SnapToSocket(
+                target_entity: "watchtower_east",
+                target_socket: "torch_socket",
+                self_socket: "mount_base",
+            ),
+            overrides: {
+                "lit": Bool(true),
+            },
+        ),
+        (
+            id: "watchtower_archer",
+            prefab: ("cas://qinghe_1122/jin_heavy_sentry_v1"),
+            placement: SnapToSocket(
+                target_entity: "watchtower_east",
+                target_socket: "roof_sentry_socket",
+                self_socket: "boots_base",
+            ),
+            overrides: {
+                "lantern_lit": Bool(true),
+            },
+        ),
+        (
+            id: "supply_crate_01",
+            prefab: ("cas://qinghe_1122/supply_crate_v1"),
+            placement: FlushAgainst(
+                wall_entity: "perimeter_wall_west",
+                lateral_offset_um: 0,
+                clearance_um: 50000,
+            ),
+            overrides: {},
+        ),
+        (
+            id: "ammo_chest_01",
+            prefab: ("cas://qinghe_1122/supply_crate_v1"),
+            placement: OnTopOf(
+                support_entity: "supply_crate_01",
+                offset_x_um: 0,
+                offset_z_um: 0,
+            ),
+            overrides: {
+                "contents": Symbol("crossbow_bolts"),
+                "mass_kg": Int(18),
+            },
+        ),
+        (
+            id: "jin_gate_sentry",
+            prefab: ("cas://qinghe_1122/jin_heavy_sentry_v1"),
+            placement: KeepClearWalkway(
+                base: Facing(
+                    base: OnFloor(
+                        x_um: 2000000,
+                        z_um: -15000000,
+                        floor_elevation_um: 0,
+                    ),
+                    target: Cardinal(SouthPosZ),
+                ),
+                min_clearance_um: 1000000,
+            ),
+            overrides: {
+                "lantern_lit": Bool(true),
+            },
+        ),
+        (
+            id: "vanguard_scout",
+            prefab: ("cas://qinghe_1122/operative_scout_v1"),
+            placement: Facing(
+                base: OnFloor(
+                    x_um: 0,
+                    z_um: 0,
+                    floor_elevation_um: 0,
+                ),
+                target: LookAtEntity("jin_gate_sentry"),
+            ),
+            overrides: {},
+        ),
+    ],
+)

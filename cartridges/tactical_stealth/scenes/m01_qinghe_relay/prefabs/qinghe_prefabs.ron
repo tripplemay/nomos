@@ -1,0 +1,117 @@
+(
+    prefabs: [
+        (
+            uri: ("cas://qinghe_1122/song_relay_gatehouse_v1"),
+            bounds_um: (
+                min_um: (-5000000, 0, -2000000),
+                max_um: (5000000, 6000000, 2000000),
+            ),
+            sockets: {},
+            default_fields: {
+                "architecture_style": Symbol("northern_song_timber"),
+                "cutaway_layer": Int(1),
+            },
+            collider: Some(Box(half_extents_um: (5000000, 3000000, 2000000))),
+        ),
+        (
+            uri: ("cas://qinghe_1122/song_watchtower_v1"),
+            bounds_um: (
+                min_um: (-1500000, 0, -1500000),
+                max_um: (1500000, 6500000, 1500000),
+            ),
+            sockets: {
+                "torch_socket": (
+                    name: "torch_socket",
+                    local_offset_um: (1200000, 3200000, -1500000),
+                    local_yaw_micro_rad: 0,
+                ),
+                "roof_sentry_socket": (
+                    name: "roof_sentry_socket",
+                    local_offset_um: (0, 6500000, 0),
+                    local_yaw_micro_rad: 0,
+                ),
+            },
+            default_fields: {
+                "timber_species": Symbol("camphor"),
+                "torch_lit": Bool(false),
+            },
+            collider: Some(Box(half_extents_um: (1500000, 3250000, 1500000))),
+        ),
+        (
+            uri: ("cas://qinghe_1122/rammed_earth_wall_v1"),
+            bounds_um: (
+                min_um: (-4000000, 0, -500000),
+                max_um: (4000000, 3000000, 500000),
+            ),
+            sockets: {},
+            default_fields: {
+                "material": Symbol("rammed_earth_lime"),
+            },
+            collider: Some(Box(half_extents_um: (4000000, 1500000, 500000))),
+        ),
+        (
+            uri: ("cas://qinghe_1122/supply_crate_v1"),
+            bounds_um: (
+                min_um: (-500000, -500000, -500000),
+                max_um: (500000, 500000, 500000),
+            ),
+            sockets: {},
+            default_fields: {
+                "contents": Symbol("grain_rations"),
+                "mass_kg": Int(35),
+            },
+            collider: Some(Box(half_extents_um: (500000, 500000, 500000))),
+        ),
+        (
+            uri: ("cas://qinghe_1122/oil_lantern_v1"),
+            bounds_um: (
+                min_um: (-150000, -250000, -150000),
+                max_um: (150000, 250000, 150000),
+            ),
+            sockets: {
+                "mount_base": (
+                    name: "mount_base",
+                    local_offset_um: (0, -250000, 0),
+                    local_yaw_micro_rad: 0,
+                ),
+            },
+            default_fields: {
+                "lit": Bool(false),
+                "fuel_permille": FixedPermille(800),
+            },
+            collider: None,
+        ),
+        (
+            uri: ("cas://qinghe_1122/jin_heavy_sentry_v1"),
+            bounds_um: (
+                min_um: (-350000, 0, -350000),
+                max_um: (350000, 1800000, 350000),
+            ),
+            sockets: {
+                "boots_base": (
+                    name: "boots_base",
+                    local_offset_um: (0, 0, 0),
+                    local_yaw_micro_rad: 0,
+                ),
+            },
+            default_fields: {
+                "faction": Symbol("jin_garrison"),
+                "lantern_lit": Bool(false),
+            },
+            collider: Some(Capsule(half_cylinder_height_um: 550000, radius_um: 350000)),
+        ),
+        (
+            uri: ("cas://qinghe_1122/operative_scout_v1"),
+            bounds_um: (
+                min_um: (-350000, 0, -350000),
+                max_um: (350000, 1800000, 350000),
+            ),
+            sockets: {},
+            default_fields: {
+                "faction": Symbol("qinghe_vanguard"),
+                "modern_rifle_rounds": Int(30),
+            },
+            collider: Some(Capsule(half_cylinder_height_um: 550000, radius_um: 350000)),
+        ),
+    ],
+)

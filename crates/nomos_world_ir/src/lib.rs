@@ -7,13 +7,30 @@
 //! 2. **Zero Raw Quaternions**: [`PlacementExpr`] expresses all placement and orientation via
 //!    semantic relational spatial constraints (`BevGrid`, `SnapToSocket`, `OnFloor`, `OnTopOf`,
 //!    `FlushAgainst`, `Facing`, `KeepClearWalkway`) in Right-Handed `Y-Up, -Z Forward` space.
+//! 3. **Two-Stage Topological Solver**: Deterministic Kahn sort + `KeepClearWalkway` AABB checks.
+
+pub mod loader;
+pub mod prefab;
+pub mod solver;
 
 use std::collections::BTreeMap;
 
-use glam::I64Vec3;
-use nomos_core::{WorldPos, MICROMETERS_PER_METER};
+use nomos_core::WorldPos;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+
+pub use loader::{
+    load_scene_directory, resolve_scene_directory, write_resolved_lockfile, EntityLayerDocument,
+    ResolvedSceneLockfile, SceneManifest, SceneVirtualDirectory,
+};
+pub use prefab::{
+    BoundsUm, PrefabCatalog, PrefabCatalogFile, PrefabColliderSpec, PrefabDefinition,
+    SemanticSocket,
+};
+pub use solver::{
+    normalize_yaw_micro_rad, resolve_entities_with_catalog, resolve_entities_without_catalog,
+    rotate_xz_um_by_yaw, ResolvedEntityRecord, PI_MICRO_RAD, TAU_MICRO_RAD,
+};
 
 /// Content-addressed prefab URI (`cas://<namespace>/<asset_id>`).
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -150,7 +167,7 @@ pub struct SceneIrDocument {
     pub entities: Vec<EntityIrNode>,
 }
 
-/// Resolved deterministic lockfile record (`.resolved.ron` target).
+/// Resolved deterministic lockfile record (lightweight mode without prefab metadata).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ResolvedPlacement {
     pub id: String,
@@ -158,7 +175,7 @@ pub struct ResolvedPlacement {
     pub yaw_micro_rad: i32,
 }
 
-/// Errors produced during World IR validation or resolution.
+/// Errors produced during World IR validation, catalog loading, or topological resolution.
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum WorldIrError {
     #[error("prefab URI must start with 'cas://': got '{0}'")]
@@ -173,6 +190,28 @@ pub enum WorldIrError {
     CoordinateOverflow(String),
     #[error("RON parse/serialize error: {0}")]
     Ron(String),
+    #[error("unknown prefab '{0}' in PrefabCatalog")]
+    UnknownPrefab(String),
+    #[error("duplicate prefab URI '{0}' in PrefabCatalog")]
+    DuplicatePrefabUri(String),
+    #[error("invalid prefab bounds: {0}")]
+    InvalidBounds(String),
+    #[error("unknown socket '{socket}' on prefab '{prefab}' for entity '{entity_id}'")]
+    UnknownSocket {
+        entity_id: String,
+        prefab: String,
+        socket: String,
+    },
+    #[error("cyclic placement dependency detected among entities: {0:?}")]
+    CyclicPlacementDependency(Vec<String>),
+    #[error("walkway clearance violation on '{entity_id}': obstructed by '{obstructing_entity_id}' (min_clearance_um={min_clearance_um})")]
+    WalkwayClearanceViolation {
+        entity_id: String,
+        obstructing_entity_id: String,
+        min_clearance_um: i64,
+    },
+    #[error("I/O error: {0}")]
+    Io(String),
 }
 
 impl SceneIrDocument {
@@ -204,123 +243,118 @@ impl SceneIrDocument {
         Ok(())
     }
 
-    /// Day 1 deterministic stage-1 resolver for foundational grid/floor/socket/facing constraints.
+    /// Lightweight deterministic topological resolver (no prefab catalog required).
     pub fn resolve_deterministic(&self) -> Result<Vec<ResolvedPlacement>, WorldIrError> {
-        self.validate()?;
-        let mut resolved_map: BTreeMap<String, ResolvedPlacement> = BTreeMap::new();
-        let mut out = Vec::with_capacity(self.entities.len());
-
-        for node in &self.entities {
-            let (world_pos, yaw_micro_rad) =
-                resolve_expr(&node.id, &node.placement, &resolved_map)?;
-            let record = ResolvedPlacement {
-                id: node.id.clone(),
-                world_pos,
-                yaw_micro_rad,
-            };
-            resolved_map.insert(node.id.clone(), record.clone());
-            out.push(record);
-        }
-        Ok(out)
+        resolve_entities_without_catalog(&self.entities)
     }
-}
 
-fn resolve_expr(
-    entity_id: &str,
-    expr: &PlacementExpr,
-    resolved: &BTreeMap<String, ResolvedPlacement>,
-) -> Result<(WorldPos, i32), WorldIrError> {
-    match expr {
-        PlacementExpr::BevGrid {
-            cell_x,
-            cell_z,
-            grid_step_um,
-            elevation_um,
-        } => {
-            if *grid_step_um <= 0 {
-                return Err(WorldIrError::InvalidGridStep(*grid_step_um));
-            }
-            let x = i64::from(*cell_x)
-                .checked_mul(*grid_step_um)
-                .ok_or_else(|| WorldIrError::CoordinateOverflow(entity_id.to_owned()))?;
-            let z = i64::from(*cell_z)
-                .checked_mul(*grid_step_um)
-                .ok_or_else(|| WorldIrError::CoordinateOverflow(entity_id.to_owned()))?;
-            Ok((WorldPos::from_micrometers(x, *elevation_um, z), 0))
-        }
-        PlacementExpr::OnFloor {
-            x_um,
-            z_um,
-            floor_elevation_um,
-        } => Ok((
-            WorldPos::from_micrometers(*x_um, *floor_elevation_um, *z_um),
-            0,
-        )),
-        PlacementExpr::SnapToSocket { target_entity, .. } => {
-            let target = resolved
-                .get(target_entity)
-                .ok_or_else(|| WorldIrError::UnknownTargetEntity(target_entity.clone()))?;
-            Ok((target.world_pos, target.yaw_micro_rad))
-        }
-        PlacementExpr::OnTopOf {
-            support_entity,
-            offset_x_um,
-            offset_z_um,
-        } => {
-            let support = resolved
-                .get(support_entity)
-                .ok_or_else(|| WorldIrError::UnknownTargetEntity(support_entity.clone()))?;
-            let pos = support
-                .world_pos
-                .checked_translate(I64Vec3::new(
-                    *offset_x_um,
-                    MICROMETERS_PER_METER,
-                    *offset_z_um,
-                ))
-                .ok_or_else(|| WorldIrError::CoordinateOverflow(entity_id.to_owned()))?;
-            Ok((pos, support.yaw_micro_rad))
-        }
-        PlacementExpr::FlushAgainst {
-            wall_entity,
-            lateral_offset_um,
-            clearance_um,
-        } => {
-            let wall = resolved
-                .get(wall_entity)
-                .ok_or_else(|| WorldIrError::UnknownTargetEntity(wall_entity.clone()))?;
-            let pos = wall
-                .world_pos
-                .checked_translate(I64Vec3::new(*lateral_offset_um, 0, *clearance_um))
-                .ok_or_else(|| WorldIrError::CoordinateOverflow(entity_id.to_owned()))?;
-            Ok((pos, wall.yaw_micro_rad))
-        }
-        PlacementExpr::Facing { base, target } => {
-            let (base_pos, _) = resolve_expr(entity_id, base, resolved)?;
-            let yaw = match target {
-                FacingTarget::Cardinal(dir) => dir.to_yaw_micro_rad(),
-                FacingTarget::YawMillidegrees(mdeg) => {
-                    // 1 degree = 17,453.2925 μrad -> deterministic integer approximation (mdeg * 17_453 / 1000)
-                    ((i64::from(*mdeg) * 17_453) / 1_000) as i32
-                }
-                FacingTarget::LookAtEntity(other_id) => {
-                    let other = resolved
-                        .get(other_id)
-                        .ok_or_else(|| WorldIrError::UnknownTargetEntity(other_id.clone()))?;
-                    let [dx, _, dz] = other.world_pos.delta_um_i128(base_pos);
-                    // Right-Handed Y-Up -Z Forward: forward is (dx=0, dz=-1) -> atan2(-dx, -dz)
-                    let rad = nomos_core::math::DetMath::atan2_f64(-(dx as f64), -(dz as f64));
-                    (rad * 1_000_000.0) as i32
-                }
-            };
-            Ok((base_pos, yaw))
-        }
-        PlacementExpr::KeepClearWalkway { base, .. } => resolve_expr(entity_id, base, resolved),
+    /// Full two-stage deterministic topological resolver backed by a [`PrefabCatalog`].
+    pub fn resolve_with_catalog(
+        &self,
+        catalog: &PrefabCatalog,
+    ) -> Result<Vec<ResolvedEntityRecord>, WorldIrError> {
+        resolve_entities_with_catalog(&self.entities, catalog)
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use nomos_core::{CellId, MICROMETERS_PER_METER};
+
     use super::*;
+
+    fn test_catalog() -> PrefabCatalog {
+        let mut cat = PrefabCatalog::new();
+        let mut tower_sockets = BTreeMap::new();
+        tower_sockets.insert(
+            "torch_socket".to_owned(),
+            SemanticSocket {
+                name: "torch_socket".to_owned(),
+                local_offset_um: [1_000_000, 3_500_000, -1_500_000],
+                local_yaw_micro_rad: 0,
+            },
+        );
+        let mut tower_defaults = BTreeMap::new();
+        tower_defaults.insert("material".to_owned(), IrValue::Symbol("cedar".to_owned()));
+        tower_defaults.insert("torch_lit".to_owned(), IrValue::Bool(false));
+
+        cat.register(PrefabDefinition {
+            uri: PrefabRef::try_new("cas://test/tower").unwrap(),
+            bounds_um: BoundsUm {
+                min_um: [-1_500_000, 0, -1_500_000],
+                max_um: [1_500_000, 6_000_000, 1_500_000],
+            },
+            sockets: tower_sockets,
+            default_fields: tower_defaults,
+            collider: Some(PrefabColliderSpec::Box {
+                half_extents_um: [1_500_000, 3_000_000, 1_500_000],
+            }),
+        })
+        .unwrap();
+
+        let mut lantern_sockets = BTreeMap::new();
+        lantern_sockets.insert(
+            "mount_base".to_owned(),
+            SemanticSocket {
+                name: "mount_base".to_owned(),
+                local_offset_um: [0, -250_000, 0],
+                local_yaw_micro_rad: 0,
+            },
+        );
+        cat.register(PrefabDefinition {
+            uri: PrefabRef::try_new("cas://test/lantern").unwrap(),
+            bounds_um: BoundsUm {
+                min_um: [-150_000, -250_000, -150_000],
+                max_um: [150_000, 250_000, 150_000],
+            },
+            sockets: lantern_sockets,
+            default_fields: BTreeMap::new(),
+            collider: None,
+        })
+        .unwrap();
+
+        cat.register(PrefabDefinition {
+            uri: PrefabRef::try_new("cas://test/wall").unwrap(),
+            bounds_um: BoundsUm {
+                min_um: [-2_000_000, 0, -500_000],
+                max_um: [2_000_000, 3_000_000, 500_000],
+            },
+            sockets: BTreeMap::new(),
+            default_fields: BTreeMap::new(),
+            collider: None,
+        })
+        .unwrap();
+
+        cat.register(PrefabDefinition {
+            uri: PrefabRef::try_new("cas://test/crate").unwrap(),
+            bounds_um: BoundsUm {
+                min_um: [-500_000, -500_000, -500_000],
+                max_um: [500_000, 500_000, 500_000],
+            },
+            sockets: BTreeMap::new(),
+            default_fields: BTreeMap::new(),
+            collider: Some(PrefabColliderSpec::Box {
+                half_extents_um: [500_000, 500_000, 500_000],
+            }),
+        })
+        .unwrap();
+
+        cat.register(PrefabDefinition {
+            uri: PrefabRef::try_new("cas://test/scout").unwrap(),
+            bounds_um: BoundsUm {
+                min_um: [-350_000, 0, -350_000],
+                max_um: [350_000, 1_800_000, 350_000],
+            },
+            sockets: BTreeMap::new(),
+            default_fields: BTreeMap::new(),
+            collider: Some(PrefabColliderSpec::Capsule {
+                half_cylinder_height_um: 550_000,
+                radius_um: 350_000,
+            }),
+        })
+        .unwrap();
+        cat
+    }
 
     #[test]
     fn scene_ir_ron_roundtrip_and_relational_resolution() {
@@ -387,5 +421,281 @@ mod tests {
                 "file:///tmp/bad.glb".to_owned()
             ))
         );
+    }
+
+    #[test]
+    fn out_of_order_snap_to_socket_with_rotation_and_override_merge() {
+        let cat = test_catalog();
+        let mut tower_overrides = BTreeMap::new();
+        tower_overrides.insert("torch_lit".to_owned(), IrValue::Bool(true));
+
+        let doc = SceneIrDocument {
+            scene_id: "out_of_order_socket".to_owned(),
+            entities: vec![
+                // Lantern appears BEFORE tower!
+                EntityIrNode {
+                    id: "lantern_01".to_owned(),
+                    prefab: PrefabRef::try_new("cas://test/lantern").unwrap(),
+                    placement: PlacementExpr::SnapToSocket {
+                        target_entity: "tower_01".to_owned(),
+                        target_socket: "torch_socket".to_owned(),
+                        self_socket: "mount_base".to_owned(),
+                    },
+                    overrides: BTreeMap::new(),
+                },
+                EntityIrNode {
+                    id: "tower_01".to_owned(),
+                    prefab: PrefabRef::try_new("cas://test/tower").unwrap(),
+                    placement: PlacementExpr::Facing {
+                        base: Box::new(PlacementExpr::OnFloor {
+                            x_um: 10_000_000,
+                            z_um: -4_000_000,
+                            floor_elevation_um: 0,
+                        }),
+                        target: FacingTarget::Cardinal(CardinalDirection::WestNegX),
+                    },
+                    overrides: tower_overrides,
+                },
+            ],
+        };
+
+        let resolved = doc.resolve_with_catalog(&cat).unwrap();
+        // Original order preserved: [lantern_01, tower_01]
+        assert_eq!(resolved[0].id, "lantern_01");
+        assert_eq!(resolved[1].id, "tower_01");
+
+        // Tower yaw = +pi/2 (West -X): torch_socket (1.0, 3.5, -1.5) rotates to (-1.5, 3.5, -1.0)
+        let tower_pos = resolved[1].world_pos;
+        let expected_socket_x = tower_pos.0.x - 1_500_000;
+        let expected_socket_y = tower_pos.0.y + 3_500_000;
+        let expected_socket_z = tower_pos.0.z - 1_000_000;
+
+        // Lantern mount_base is (0, -0.25, 0), so lantern origin sits 0.25m ABOVE socket.
+        let lantern_pos = resolved[0].world_pos;
+        assert!((lantern_pos.0.x - expected_socket_x).abs() <= 1);
+        assert!((lantern_pos.0.y - (expected_socket_y + 250_000)).abs() <= 1);
+        assert!((lantern_pos.0.z - expected_socket_z).abs() <= 1);
+
+        // Differential field override merge kept default `material` and flipped `torch_lit`
+        assert_eq!(
+            resolved[1].merged_fields.get("material"),
+            Some(&IrValue::Symbol("cedar".to_owned()))
+        );
+        assert_eq!(
+            resolved[1].merged_fields.get("torch_lit"),
+            Some(&IrValue::Bool(true))
+        );
+    }
+
+    #[test]
+    fn cycle_detection_returns_error() {
+        let cat = test_catalog();
+        let doc = SceneIrDocument {
+            scene_id: "cycle_test".to_owned(),
+            entities: vec![
+                EntityIrNode {
+                    id: "a".to_owned(),
+                    prefab: PrefabRef::try_new("cas://test/lantern").unwrap(),
+                    placement: PlacementExpr::SnapToSocket {
+                        target_entity: "b".to_owned(),
+                        target_socket: "mount_base".to_owned(),
+                        self_socket: "mount_base".to_owned(),
+                    },
+                    overrides: BTreeMap::new(),
+                },
+                EntityIrNode {
+                    id: "b".to_owned(),
+                    prefab: PrefabRef::try_new("cas://test/lantern").unwrap(),
+                    placement: PlacementExpr::SnapToSocket {
+                        target_entity: "a".to_owned(),
+                        target_socket: "mount_base".to_owned(),
+                        self_socket: "mount_base".to_owned(),
+                    },
+                    overrides: BTreeMap::new(),
+                },
+            ],
+        };
+        assert_eq!(
+            doc.resolve_with_catalog(&cat),
+            Err(WorldIrError::CyclicPlacementDependency(vec![
+                "a".to_owned(),
+                "b".to_owned()
+            ]))
+        );
+    }
+
+    #[test]
+    fn on_top_of_and_flush_against_exact_bounds() {
+        let cat = test_catalog();
+        let doc = SceneIrDocument {
+            scene_id: "bounds_stack".to_owned(),
+            entities: vec![
+                EntityIrNode {
+                    id: "wall".to_owned(),
+                    prefab: PrefabRef::try_new("cas://test/wall").unwrap(),
+                    placement: PlacementExpr::OnFloor {
+                        x_um: 0,
+                        z_um: 0,
+                        floor_elevation_um: 0,
+                    },
+                    overrides: BTreeMap::new(),
+                },
+                EntityIrNode {
+                    id: "crate_bottom".to_owned(),
+                    prefab: PrefabRef::try_new("cas://test/crate").unwrap(),
+                    placement: PlacementExpr::FlushAgainst {
+                        wall_entity: "wall".to_owned(),
+                        lateral_offset_um: 500_000,
+                        clearance_um: 50_000,
+                    },
+                    overrides: BTreeMap::new(),
+                },
+                EntityIrNode {
+                    id: "crate_top".to_owned(),
+                    prefab: PrefabRef::try_new("cas://test/crate").unwrap(),
+                    placement: PlacementExpr::OnTopOf {
+                        support_entity: "crate_bottom".to_owned(),
+                        offset_x_um: 0,
+                        offset_z_um: 0,
+                    },
+                    overrides: BTreeMap::new(),
+                },
+            ],
+        };
+        let r = doc.resolve_with_catalog(&cat).unwrap();
+        // wall z max = +0.5m, crate half z = 0.5m, clearance = 0.05m -> crate center z = 1.05m, y = 0.5m
+        assert_eq!(
+            r[1].world_pos,
+            WorldPos::from_micrometers(500_000, 500_000, 1_050_000)
+        );
+        // top crate sits flush on bottom crate top (y = 1.0m) -> center y = 1.5m
+        assert_eq!(
+            r[2].world_pos,
+            WorldPos::from_micrometers(500_000, 1_500_000, 1_050_000)
+        );
+    }
+
+    #[test]
+    fn keep_clear_walkway_validates_corridor() {
+        let cat = test_catalog();
+        let make_doc = |crate_x_um: i64| SceneIrDocument {
+            scene_id: "walkway".to_owned(),
+            entities: vec![
+                EntityIrNode {
+                    id: "scout".to_owned(),
+                    prefab: PrefabRef::try_new("cas://test/scout").unwrap(),
+                    placement: PlacementExpr::KeepClearWalkway {
+                        base: Box::new(PlacementExpr::OnFloor {
+                            x_um: 0,
+                            z_um: 0,
+                            floor_elevation_um: 0,
+                        }),
+                        min_clearance_um: 1_000_000,
+                    },
+                    overrides: BTreeMap::new(),
+                },
+                EntityIrNode {
+                    id: "crate".to_owned(),
+                    prefab: PrefabRef::try_new("cas://test/crate").unwrap(),
+                    placement: PlacementExpr::OnFloor {
+                        x_um: crate_x_um,
+                        z_um: 0,
+                        floor_elevation_um: 0,
+                    },
+                    overrides: BTreeMap::new(),
+                },
+            ],
+        };
+
+        // Far away: passes
+        assert!(make_doc(3_000_000).resolve_with_catalog(&cat).is_ok());
+        // Within clearance corridor (scout x_max=0.35 + 1.0 = 1.35; crate x_min=1.2-0.5=0.7 < 1.35): fails!
+        assert_eq!(
+            make_doc(1_200_000).resolve_with_catalog(&cat),
+            Err(WorldIrError::WalkwayClearanceViolation {
+                entity_id: "scout".to_owned(),
+                obstructing_entity_id: "crate".to_owned(),
+                min_clearance_um: 1_000_000,
+            })
+        );
+    }
+
+    #[test]
+    fn virtual_directory_resolve_and_lockfile_integrity_roundtrip() {
+        let scene_ron = r#"(
+            scene_id: "virt_test",
+            default_grid_step_um: 2000000,
+            anchor_cell: ((0, 0, 0)),
+        )"#
+        .to_owned();
+
+        let prefab_ron = r#"(
+            prefabs: [
+                (
+                    uri: ("cas://test/crate"),
+                    bounds_um: (
+                        min_um: (-500000, -500000, -500000),
+                        max_um: (500000, 500000, 500000),
+                    ),
+                    sockets: {},
+                    default_fields: {
+                        "weight_kg": Int(25),
+                    },
+                    collider: Some(Box(half_extents_um: (500000, 500000, 500000))),
+                ),
+            ],
+        )"#
+        .to_owned();
+
+        let layer_ron = r#"(
+            layer_name: "props",
+            entities: [
+                (
+                    id: "c1",
+                    prefab: ("cas://test/crate"),
+                    placement: BevGrid(
+                        cell_x: 1,
+                        cell_z: -2,
+                        grid_step_um: 2000000,
+                        elevation_um: 0,
+                    ),
+                    overrides: {
+                        "weight_kg": Int(40),
+                    },
+                ),
+            ],
+        )"#
+        .to_owned();
+
+        let mut prefab_files = BTreeMap::new();
+        prefab_files.insert("01_props.ron".to_owned(), prefab_ron);
+        let mut layer_files = BTreeMap::new();
+        layer_files.insert("01_layer.ron".to_owned(), layer_ron);
+
+        let vdir = SceneVirtualDirectory {
+            scene_ron,
+            prefab_files,
+            layer_files,
+        };
+        let lock = vdir.resolve().expect("resolve virtual directory");
+        assert!(lock.verify_integrity());
+        assert_eq!(lock.anchor_cell, CellId::ZERO);
+        assert_eq!(
+            lock.entities[0].world_pos,
+            WorldPos::from_micrometers(2_000_000, 500_000, -4_000_000)
+        );
+        assert_eq!(
+            lock.entities[0].merged_fields.get("weight_kg"),
+            Some(&IrValue::Int(40))
+        );
+
+        let serialized = lock.to_ron_pretty().unwrap();
+        let reparsed = ResolvedSceneLockfile::from_ron_str(&serialized).unwrap();
+        assert_eq!(reparsed, lock);
+        assert!(reparsed.verify_integrity());
+
+        let mut tampered = reparsed;
+        tampered.entities[0].yaw_micro_rad = 999;
+        assert!(!tampered.verify_integrity());
     }
 }

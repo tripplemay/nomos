@@ -1,24 +1,32 @@
 #![forbid(unsafe_code)]
 //! `nomos` — Unified Command-Line Interface for the Nomos (矩度) Engine v2.0.
 //!
-//! Zero reverse dependency on `cartridges/*`: `nomos_cli` verifies and drives universal
-//! `nomos_*` microkernel subsystems only.
+//! Zero reverse dependency on `cartridges/*` or `tools/*`: `nomos_cli` verifies and drives
+//! universal `nomos_*` microkernel subsystems only.
 
 use std::collections::BTreeMap;
+use std::fs;
+use std::path::Path;
 use std::process::ExitCode;
 
-use glam::Vec3;
+use glam::{I64Vec3, Vec3};
 use nomos_core::{
     math::DetMath, Tick, WorldPos, CELL_SIZE_MICROMETERS, ENGINE_ARCH_VERSION,
     MICROMETERS_PER_METER,
 };
 use nomos_ecs::{PresentationWorld, SimTransform, SimWorld};
 use nomos_net::{NetMode, WorldPatchTransaction, DEFAULT_PATCH_LOOKAHEAD_TICKS};
+use nomos_physics::{
+    BodyCreateDesc, BodyMotionKind, ColliderShape, DeterministicPhysicsBackend, JoltPhysicsWorld,
+    PhysicsStepConfig,
+};
 use nomos_rhi::{GeometryVisibilityMask, RayQueryParadigm};
 use nomos_save::CellPhysicsReadinessState;
-use nomos_wasm_host::CartridgeExecutionTier;
+use nomos_wasm_host::{CartridgeExecutionTier, WasmParityRunner};
 use nomos_world_ir::{
-    CardinalDirection, EntityIrNode, FacingTarget, PlacementExpr, PrefabRef, SceneIrDocument,
+    resolve_scene_directory, write_resolved_lockfile, BoundsUm, CardinalDirection, EntityIrNode,
+    FacingTarget, IrValue, PlacementExpr, PrefabCatalog, PrefabDefinition, PrefabRef,
+    SceneIrDocument, SemanticSocket,
 };
 
 const KERNEL_CRATES: [&str; 17] = [
@@ -41,6 +49,9 @@ const KERNEL_CRATES: [&str; 17] = [
     "nomos_cli",
 ];
 
+const DEFAULT_PARITY_WASM_PATH: &str =
+    "target/wasm32-unknown-unknown/debug/wasm_parity_guest.wasm";
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let subcommand = args.first().map_or("info", String::as_str);
@@ -51,15 +62,17 @@ fn main() -> ExitCode {
             print_info();
             ExitCode::SUCCESS
         }
+        "resolve" => run_resolve(&args[1..]),
+        "parity" => run_parity(&args[1..]),
         "dev" => {
             println!(
-                "[nomos dev] Phase 0 Day 1 microkernel ready (tier={:?}). Metal/WebGPU live viewport unlocks in Week 1 Day 4-7.",
+                "[nomos dev] Phase 0 microkernel ready (tier={:?}). Metal/WebGPU live viewport unlocks in Week 1 Day 4-7.",
                 CartridgeExecutionTier::WasmWinchHotReload
             );
             ExitCode::SUCCESS
         }
         "cook" => {
-            println!("[nomos cook] WebGPU <25MB同源蒸馏管线 scheduled for Phase 2 (M4-M6).");
+            println!("[nomos cook] WebGPU <25MB 同源蒸馏管线 scheduled for Phase 2 (M4-M6).");
             ExitCode::SUCCESS
         }
         "--help" | "-h" | "help" => {
@@ -78,14 +91,16 @@ fn print_help() {
     println!("Nomos (矩度引擎) CLI — Architecture v{ENGINE_ARCH_VERSION}");
     println!();
     println!("USAGE:");
-    println!("  nomos <SUBCOMMAND>");
+    println!("  nomos <SUBCOMMAND> [OPTIONS]");
     println!();
     println!("SUBCOMMANDS:");
-    println!("  doctor    Run live spatial, dual-domain firewall, World IR, and L1 determinism self-checks");
-    println!("  info      Print engine architecture version, coordinate laws, and 17-crate kernel topology");
-    println!("  dev       Launch hot-reload development loop (Winch + Epoch Interruption stub)");
-    println!("  cook      Distill flagship scene assets into <25MB WebGPU bundle (Phase 2 stub)");
-    println!("  help      Print this usage summary");
+    println!("  doctor                       Run spatial, firewall, World IR, physics rollback & L1 self-checks");
+    println!("  info                         Print architecture version, coordinate laws & 17-crate topology");
+    println!("  resolve <scene_dir>          Resolve directory-based .ron scene into scene.resolved.ron");
+    println!("  parity [--wasm <p>] [--seed <n>]  Verify 1,000-tick Native ARM64 vs WASM32 BLAKE3 parity");
+    println!("  dev                          Launch hot-reload development loop (Winch + Epoch stub)");
+    println!("  cook                         Distill flagship scene assets into <25MB WebGPU bundle (Phase 2 stub)");
+    println!("  help                         Print this usage summary");
 }
 
 fn print_info() {
@@ -125,6 +140,193 @@ fn print_info() {
     }
 }
 
+fn run_resolve(args: &[String]) -> ExitCode {
+    let Some(scene_dir_str) = args.first() else {
+        eprintln!("Usage: nomos resolve <scene_dir>");
+        return ExitCode::from(2);
+    };
+    let scene_dir = Path::new(scene_dir_str);
+    let lockfile = match resolve_scene_directory(scene_dir) {
+        Ok(lock) => lock,
+        Err(err) => {
+            eprintln!("[nomos resolve] FAILED: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let out_path = match write_resolved_lockfile(scene_dir, &lockfile) {
+        Ok(path) => path,
+        Err(err) => {
+            eprintln!("[nomos resolve] WRITE FAILED: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    println!("================================================================");
+    println!(" Nomos World IR — Deterministic Lockfile Resolved");
+    println!("================================================================");
+    println!("  Scene ID        : {}", lockfile.scene_id);
+    println!("  Anchor Cell     : {:?}", lockfile.anchor_cell.0);
+    println!("  Entities Solved : {}", lockfile.entities.len());
+    println!("  Source BLAKE3   : {}", lockfile.source_blake3);
+    println!("  Resolved BLAKE3 : {}", lockfile.resolved_blake3);
+    println!("  Output Lockfile : {}", out_path.display());
+    ExitCode::SUCCESS
+}
+
+fn hex32(bytes: &[u8; 32]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn run_parity(args: &[String]) -> ExitCode {
+    let mut wasm_path = DEFAULT_PARITY_WASM_PATH.to_owned();
+    let mut seed_offset_m: i32 = 0;
+
+    let mut idx = 0;
+    while idx < args.len() {
+        match args[idx].as_str() {
+            "--wasm" => {
+                let Some(val) = args.get(idx + 1) else {
+                    eprintln!("Missing value for --wasm");
+                    return ExitCode::from(2);
+                };
+                wasm_path = val.clone();
+                idx += 2;
+            }
+            "--seed" => {
+                let Some(val) = args.get(idx + 1) else {
+                    eprintln!("Missing value for --seed");
+                    return ExitCode::from(2);
+                };
+                match val.parse::<i32>() {
+                    Ok(v) => seed_offset_m = v,
+                    Err(err) => {
+                        eprintln!("Invalid --seed '{val}': {err}");
+                        return ExitCode::from(2);
+                    }
+                }
+                idx += 2;
+            }
+            other => {
+                eprintln!("Unknown option '{other}' for `nomos parity`.");
+                return ExitCode::from(2);
+            }
+        }
+    }
+
+    let path = Path::new(&wasm_path);
+    if !path.exists() {
+        eprintln!(
+            "[nomos parity] WASM guest binary not found at '{}'.\nBuild it first with:\n  cargo build -p wasm_parity_guest --target wasm32-unknown-unknown",
+            path.display()
+        );
+        return ExitCode::FAILURE;
+    }
+
+    let wasm_bytes = match fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(err) => {
+            eprintln!("[nomos parity] Failed reading '{}': {err}", path.display());
+            return ExitCode::FAILURE;
+        }
+    };
+
+    println!("================================================================");
+    println!(" Nomos L1 Parity — 1,000-Tick Native vs WASM32 BLAKE3 Gate");
+    println!("================================================================");
+    println!(
+        "  Native Target : {}-{}",
+        std::env::consts::ARCH,
+        std::env::consts::OS
+    );
+    println!("  WASM Guest    : {} ({} bytes)", path.display(), wasm_bytes.len());
+    println!("  Seed Offset   : {} m", seed_offset_m);
+
+    let native = match nomos_physics::parity::run_1000_tick_parity_scenario(seed_offset_m) {
+        Ok(report) => report,
+        Err(err) => {
+            eprintln!("[nomos parity] Native run failed: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let wasm = match WasmParityRunner::run_wasm_bytes(
+        &wasm_bytes,
+        CartridgeExecutionTier::WasmCraneliftOptimized,
+        seed_offset_m,
+    ) {
+        Ok(report) => report,
+        Err(err) => {
+            eprintln!("[nomos parity] WASM32 Wasmtime run failed: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let checks = [
+        (
+            "ticks_simulated",
+            native.ticks_simulated == wasm.ticks_simulated,
+            native.ticks_simulated.to_string(),
+            wasm.ticks_simulated.to_string(),
+        ),
+        (
+            "sim_world_blake3",
+            native.sim_world_blake3 == wasm.sim_world_blake3,
+            hex32(&native.sim_world_blake3),
+            hex32(&wasm.sim_world_blake3),
+        ),
+        (
+            "physics_world_blake3",
+            native.physics_world_blake3 == wasm.physics_world_blake3,
+            hex32(&native.physics_world_blake3),
+            hex32(&wasm.physics_world_blake3),
+        ),
+        (
+            "combined_trajectory_blake3",
+            native.combined_trajectory_blake3 == wasm.combined_trajectory_blake3,
+            hex32(&native.combined_trajectory_blake3),
+            hex32(&wasm.combined_trajectory_blake3),
+        ),
+        (
+            "capsule_final_pos (um)",
+            native.capsule_final_pos == wasm.capsule_final_pos,
+            format!("{:?}", native.capsule_final_pos.0),
+            format!("{:?}", wasm.capsule_final_pos.0),
+        ),
+        (
+            "crate_final_pos (um)",
+            native.crate_final_pos == wasm.crate_final_pos,
+            format!("{:?}", native.crate_final_pos.0),
+            format!("{:?}", wasm.crate_final_pos.0),
+        ),
+        (
+            "raycast_hits_total",
+            native.raycast_hits_total == wasm.raycast_hits_total,
+            native.raycast_hits_total.to_string(),
+            wasm.raycast_hits_total.to_string(),
+        ),
+    ];
+
+    let mut all_match = true;
+    println!("----------------------------------------------------------------");
+    for (name, ok, n_val, w_val) in &checks {
+        let badge = if *ok { "[MATCH]" } else { "[DIFF!]" };
+        if !ok {
+            all_match = false;
+        }
+        println!("  {badge} {name}");
+        println!("          native : {n_val}");
+        println!("          wasm32 : {w_val}");
+    }
+    println!("----------------------------------------------------------------");
+    if all_match {
+        println!("  VERDICT: 100% BIT-EXACT PARITY VERIFIED ACROSS {} TICKS.", native.ticks_simulated);
+        ExitCode::SUCCESS
+    } else {
+        eprintln!("  VERDICT: PARITY DIVERGENCE DETECTED.");
+        ExitCode::FAILURE
+    }
+}
+
 struct CheckOutcome {
     name: &'static str,
     passed: bool,
@@ -141,6 +343,7 @@ fn run_doctor() -> ExitCode {
         check_dual_domain_firewall_and_blake3(),
         check_world_ir_relational_solver(),
         check_deterministic_math_and_net_contracts(),
+        check_oxijolt_physics_and_rollback(),
     ];
 
     let mut all_passed = true;
@@ -175,7 +378,10 @@ fn check_world_pos_and_lwc() -> CheckOutcome {
     let cell = neg.cell_id();
     let reconstructed = cell.origin_world_pos().0 + neg.cell_local_offset_um();
 
-    let passed = (rel - Vec3::new(0.001, 0.0, -1.0)).length() < 1e-6 && reconstructed == neg.0;
+    let mat = target.camera_relative_transform_f32(cam, 0, 0);
+    let passed = (rel - Vec3::new(0.001, 0.0, -1.0)).length() < 1e-6
+        && reconstructed == neg.0
+        && (mat.w_axis.truncate() - rel).length() < 1e-6;
     CheckOutcome {
         name: "WorldPos(I64Vec3) & i128 LWC Projection",
         passed,
@@ -231,33 +437,102 @@ fn check_dual_domain_firewall_and_blake3() -> CheckOutcome {
 }
 
 fn check_world_ir_relational_solver() -> CheckOutcome {
+    let mut catalog = PrefabCatalog::new();
+    let mut beacon_sockets = BTreeMap::new();
+    beacon_sockets.insert(
+        "top_socket".to_owned(),
+        SemanticSocket {
+            name: "top_socket".to_owned(),
+            local_offset_um: [0, 2_000_000, 0],
+            local_yaw_micro_rad: 0,
+        },
+    );
+    let mut beacon_defaults = BTreeMap::new();
+    beacon_defaults.insert("lit".to_owned(), IrValue::Bool(false));
+
+    let reg_a = catalog
+        .register(PrefabDefinition {
+            uri: PrefabRef("cas://nomos_probe/beacon_v1".to_owned()),
+            bounds_um: BoundsUm {
+                min_um: [-500_000, 0, -500_000],
+                max_um: [500_000, 2_000_000, 500_000],
+            },
+            sockets: beacon_sockets,
+            default_fields: beacon_defaults,
+            collider: None,
+        })
+        .is_ok();
+
+    let mut lamp_sockets = BTreeMap::new();
+    lamp_sockets.insert(
+        "base".to_owned(),
+        SemanticSocket {
+            name: "base".to_owned(),
+            local_offset_um: [0, -250_000, 0],
+            local_yaw_micro_rad: 0,
+        },
+    );
+    let reg_b = catalog
+        .register(PrefabDefinition {
+            uri: PrefabRef("cas://nomos_probe/lamp_v1".to_owned()),
+            bounds_um: BoundsUm {
+                min_um: [-100_000, -250_000, -100_000],
+                max_um: [100_000, 250_000, 100_000],
+            },
+            sockets: lamp_sockets,
+            default_fields: BTreeMap::new(),
+            collider: None,
+        })
+        .is_ok();
+
+    let mut overrides = BTreeMap::new();
+    overrides.insert("lit".to_owned(), IrValue::Bool(true));
+
     let doc = SceneIrDocument {
         scene_id: "doctor_probe".to_owned(),
-        entities: vec![EntityIrNode {
-            id: "probe_beacon".to_owned(),
-            prefab: PrefabRef("cas://nomos_probe/beacon_v1".to_owned()),
-            placement: PlacementExpr::Facing {
-                base: Box::new(PlacementExpr::BevGrid {
-                    cell_x: 1,
-                    cell_z: -2,
-                    grid_step_um: MICROMETERS_PER_METER,
-                    elevation_um: 0,
-                }),
-                target: FacingTarget::Cardinal(CardinalDirection::NorthNegZ),
+        entities: vec![
+            EntityIrNode {
+                id: "probe_lamp".to_owned(),
+                prefab: PrefabRef("cas://nomos_probe/lamp_v1".to_owned()),
+                placement: PlacementExpr::SnapToSocket {
+                    target_entity: "probe_beacon".to_owned(),
+                    target_socket: "top_socket".to_owned(),
+                    self_socket: "base".to_owned(),
+                },
+                overrides: BTreeMap::new(),
             },
-            overrides: BTreeMap::new(),
-        }],
+            EntityIrNode {
+                id: "probe_beacon".to_owned(),
+                prefab: PrefabRef("cas://nomos_probe/beacon_v1".to_owned()),
+                placement: PlacementExpr::KeepClearWalkway {
+                    base: Box::new(PlacementExpr::Facing {
+                        base: Box::new(PlacementExpr::BevGrid {
+                            cell_x: 1,
+                            cell_z: -2,
+                            grid_step_um: MICROMETERS_PER_METER,
+                            elevation_um: 0,
+                        }),
+                        target: FacingTarget::Cardinal(CardinalDirection::NorthNegZ),
+                    }),
+                    min_clearance_um: 500_000,
+                },
+                overrides,
+            },
+        ],
     };
-    let resolved = doc.resolve_deterministic();
-    let passed = resolved.as_ref().is_ok_and(|items| {
-        items.len() == 1
-            && items[0].world_pos == WorldPos::from_micrometers(1_000_000, 0, -2_000_000)
-            && items[0].yaw_micro_rad == 0
-    });
+    let resolved = doc.resolve_with_catalog(&catalog);
+    let passed = reg_a
+        && reg_b
+        && resolved.as_ref().is_ok_and(|items| {
+            items.len() == 2
+                && items[0].world_pos == WorldPos::from_micrometers(1_000_000, 2_250_000, -2_000_000)
+                && items[1].world_pos == WorldPos::from_micrometers(1_000_000, 0, -2_000_000)
+                && items[1].merged_fields.get("lit") == Some(&IrValue::Bool(true))
+        });
     CheckOutcome {
-        name: "WorldIR PrefabRef & Quaternion-Free Solver",
+        name: "WorldIR Catalog, Socket & Walkway Solver",
         passed,
-        detail: "cas:// URI validated, BevGrid + Facing(NorthNegZ) resolved".to_owned(),
+        detail: "out-of-order SnapToSocket + override merge + walkway ok".to_owned(),
     }
 }
 
@@ -308,6 +583,100 @@ fn check_deterministic_math_and_net_contracts() -> CheckOutcome {
     }
 }
 
+fn check_oxijolt_physics_and_rollback() -> CheckOutcome {
+    let run = || -> Option<(i64, i64, bool, [u8; 32])> {
+        let mut phys = JoltPhysicsWorld::new(PhysicsStepConfig::default()).ok()?;
+        phys.add_body(&BodyCreateDesc {
+            motion: BodyMotionKind::Static,
+            shape: ColliderShape::Box {
+                half_extents_um: I64Vec3::new(20_000_000, 500_000, 20_000_000),
+            },
+            position: WorldPos::from_micrometers(0, -500_000, 0),
+            yaw_micro_rad: 0,
+            linear_velocity_mps: [0.0; 3],
+            friction: 0.6,
+            restitution: 0.0,
+            allow_sleeping: true,
+        })
+        .ok()?;
+        let cap = phys
+            .add_body(&BodyCreateDesc {
+                motion: BodyMotionKind::Dynamic,
+                shape: ColliderShape::Capsule {
+                    half_cylinder_height_um: 550_000,
+                    radius_um: 350_000,
+                },
+                position: WorldPos::from_micrometers(-2_000_000, 4_000_000, 0),
+                yaw_micro_rad: 0,
+                linear_velocity_mps: [0.0; 3],
+                friction: 0.5,
+                restitution: 0.0,
+                allow_sleeping: true,
+            })
+            .ok()?;
+        let bx = phys
+            .add_body(&BodyCreateDesc {
+                motion: BodyMotionKind::Dynamic,
+                shape: ColliderShape::Box {
+                    half_extents_um: I64Vec3::splat(500_000),
+                },
+                position: WorldPos::from_micrometers(2_000_000, 3_500_000, 0),
+                yaw_micro_rad: 0,
+                linear_velocity_mps: [0.0; 3],
+                friction: 0.5,
+                restitution: 0.0,
+                allow_sleeping: true,
+            })
+            .ok()?;
+        phys.optimize_broad_phase();
+
+        for _ in 0..30 {
+            phys.step_fixed().ok()?;
+        }
+        let snap = phys.save_rollback_state().ok()?;
+        for _ in 0..180 {
+            phys.step_fixed().ok()?;
+        }
+        let d1 = phys.state_recorder_digest();
+
+        phys.restore_rollback_state(&snap).ok()?;
+        for _ in 0..180 {
+            phys.step_fixed().ok()?;
+        }
+        let d2 = phys.state_recorder_digest();
+
+        let cap_y = phys.body_pose(cap).ok()?.world_pos.0.y;
+        let box_y = phys.body_pose(bx).ok()?.world_pos.0.y;
+        Some((cap_y, box_y, d1 == d2, d2))
+    };
+
+    match run() {
+        Some((cap_y, box_y, rollback_ok, digest)) => {
+            let passed =
+                (cap_y - 900_000).abs() <= 35_000 && (box_y - 500_000).abs() <= 35_000 && rollback_ok;
+            CheckOutcome {
+                name: "oxijolt Deterministic Physics & Rollback",
+                passed,
+                detail: format!(
+                    "cap_y={:.3}m, box_y={:.3}m, rollback={}, digest={:02x}{:02x}{:02x}{:02x}..",
+                    cap_y as f64 / 1e6,
+                    box_y as f64 / 1e6,
+                    rollback_ok,
+                    digest[0],
+                    digest[1],
+                    digest[2],
+                    digest[3]
+                ),
+            }
+        }
+        None => CheckOutcome {
+            name: "oxijolt Deterministic Physics & Rollback",
+            passed: false,
+            detail: "failed to initialize or step oxijolt world".to_owned(),
+        },
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -318,5 +687,6 @@ mod tests {
         assert!(check_dual_domain_firewall_and_blake3().passed);
         assert!(check_world_ir_relational_solver().passed);
         assert!(check_deterministic_math_and_net_contracts().passed);
+        assert!(check_oxijolt_physics_and_rollback().passed);
     }
 }

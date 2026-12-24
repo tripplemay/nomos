@@ -19,12 +19,13 @@ members = [
     "crates/nomos_mcp",
     "crates/nomos_cli",
     "cartridges/tactical_stealth",
+    "tools/wasm_parity_guest",
 ]
 
 [workspace.package]
 version = "0.1.0"
 edition = "2021"
-rust-version = "1.80"
+rust-version = "1.91"
 license = "Apache-2.0 OR MIT"
 
 [workspace.lints.rust]
@@ -61,3 +62,6 @@ serde = { version = "1.0", features = ["derive"] }
 ron = "0.8"
 blake3 = "1.5"
 thiserror = "2.0"
+oxijolt = { version = "2.0.1", features = ["cross-platform-deterministic", "double-precision"] }
+wasmtime = { version = "42.0.0", default-features = false, features = ["cranelift", "winch", "runtime", "std"] }
+proptest = "1.8"

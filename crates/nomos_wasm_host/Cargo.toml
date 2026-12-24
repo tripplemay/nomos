@@ -10,5 +10,8 @@ description = "Nomos inverted-memory WASM hot-reload host contract: 32-bit guard
 workspace = true
 
 [dependencies]
+nomos_core.workspace = true
 nomos_ecs.workspace = true
 serde.workspace = true
+thiserror.workspace = true
+wasmtime.workspace = true

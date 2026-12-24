@@ -348,4 +348,68 @@ mod tests {
         assert_eq!(tick_b, Tick(3));
         assert_eq!(hash_a, hash_b);
     }
+
+    #[test]
+    fn qinghe_m01_scene_directory_resolves_deterministically_with_overrides() {
+        use nomos_world_ir::SceneVirtualDirectory;
+
+        let mut prefab_files = BTreeMap::new();
+        prefab_files.insert(
+            "qinghe_prefabs.ron".to_owned(),
+            include_str!("../scenes/m01_qinghe_relay/prefabs/qinghe_prefabs.ron").to_owned(),
+        );
+        let mut layer_files = BTreeMap::new();
+        layer_files.insert(
+            "01_architecture.ron".to_owned(),
+            include_str!("../scenes/m01_qinghe_relay/layers/01_architecture.ron").to_owned(),
+        );
+        layer_files.insert(
+            "02_actors_and_props.ron".to_owned(),
+            include_str!("../scenes/m01_qinghe_relay/layers/02_actors_and_props.ron").to_owned(),
+        );
+
+        let vdir = SceneVirtualDirectory {
+            scene_ron: include_str!("../scenes/m01_qinghe_relay/scene.ron").to_owned(),
+            prefab_files,
+            layer_files,
+        };
+        let lock = vdir.resolve().expect("resolve m01_qinghe_relay scene");
+        assert!(lock.verify_integrity());
+        assert_eq!(lock.scene_id, "qinghe_1122_m01_relay_night_raid");
+        assert_eq!(lock.entities.len(), 9);
+
+        let by_id: BTreeMap<&str, _> = lock
+            .entities
+            .iter()
+            .map(|e| (e.id.as_str(), e))
+            .collect();
+
+        // Rooftop archer snapped to watchtower_east roof socket at y = 6.5m
+        assert_eq!(by_id["watchtower_archer"].world_pos.0.y, 6_500_000);
+        // Lantern snapped at torch_socket y = 3.2m with mount_base at -0.25m -> center y = 3.45m
+        assert_eq!(by_id["watchtower_lantern"].world_pos.0.y, 3_450_000);
+        assert_eq!(
+            by_id["watchtower_lantern"].merged_fields.get("lit"),
+            Some(&IrValue::Bool(true))
+        );
+        // Differential override kept prefab default `mass_kg` on supply_crate_01, replaced on ammo_chest_01
+        assert_eq!(
+            by_id["supply_crate_01"].merged_fields.get("mass_kg"),
+            Some(&IrValue::Int(35))
+        );
+        assert_eq!(
+            by_id["ammo_chest_01"].merged_fields.get("mass_kg"),
+            Some(&IrValue::Int(18))
+        );
+        assert_eq!(
+            by_id["ammo_chest_01"].merged_fields.get("contents"),
+            Some(&IrValue::Symbol("crossbow_bolts".to_owned()))
+        );
+        // Ammo chest stacked on top of supply crate (bottom y = 0.5, top y = 1.0 -> chest center y = 1.5)
+        assert_eq!(by_id["ammo_chest_01"].world_pos.0.y, 1_500_000);
+        // Zero raw quaternions anywhere in source layers
+        for src in vdir.layer_files.values() {
+            assert!(!src.contains("Quat"));
+        }
+    }
 }

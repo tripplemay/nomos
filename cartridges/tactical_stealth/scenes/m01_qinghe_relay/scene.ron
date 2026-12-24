@@ -1,0 +1,5 @@
+(
+    scene_id: "qinghe_1122_m01_relay_night_raid",
+    default_grid_step_um: 2000000,
+    anchor_cell: ((0, 0, 0)),
+)
