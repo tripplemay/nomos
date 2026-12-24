@@ -1,0 +1,18 @@
+[package]
+name = "nomos_ecs"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Nomos dual-domain ECS: deterministic POD SoA SimWorld and type-enforced read-only PresentationWorld firewall."
+
+[lints]
+workspace = true
+
+[dependencies]
+blake3.workspace = true
+bytemuck.workspace = true
+glam.workspace = true
+nomos_core.workspace = true
+serde.workspace = true
+thiserror.workspace = true

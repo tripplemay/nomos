@@ -1,0 +1,14 @@
+[package]
+name = "nomos_rhi"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Nomos <8k-line Global-Barrier RHI contract: Slang IMaterialFetch, Compute+Inline RayQuery, and TemporalReconstructionBridge."
+
+[lints]
+workspace = true
+
+[dependencies]
+serde.workspace = true
+thiserror.workspace = true

@@ -1,0 +1,16 @@
+[package]
+name = "nomos_mcp"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Nomos 4-in-1 3D-SoM & UI-SoM spatial visual grounding MCP server contract and Spacebar-pause raycast anchor bridge."
+
+[lints]
+workspace = true
+
+[dependencies]
+nomos_core.workspace = true
+nomos_ecs.workspace = true
+nomos_ui.workspace = true
+serde.workspace = true

@@ -1,0 +1,14 @@
+[package]
+name = "nomos_anim"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Nomos deterministic CPU animation contract: ozz-animation-rs blending, Motion Matching (.animgraph.ron), and 52-blendshape facial rig."
+
+[lints]
+workspace = true
+
+[dependencies]
+nomos_core.workspace = true
+serde.workspace = true

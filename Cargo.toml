@@ -1,0 +1,63 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/nomos_core",
+    "crates/nomos_ecs",
+    "crates/nomos_world_ir",
+    "crates/nomos_physics",
+    "crates/nomos_character",
+    "crates/nomos_net",
+    "crates/nomos_rhi",
+    "crates/nomos_wasm_host",
+    "crates/nomos_anim",
+    "crates/nomos_sequencer",
+    "crates/nomos_ui",
+    "crates/nomos_audio",
+    "crates/nomos_input",
+    "crates/nomos_nav",
+    "crates/nomos_save",
+    "crates/nomos_mcp",
+    "crates/nomos_cli",
+    "cartridges/tactical_stealth",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.80"
+license = "Apache-2.0 OR MIT"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }
+
+[workspace.lints.clippy]
+disallowed_types = "deny"
+disallowed_methods = "deny"
+suboptimal_flops = "allow"
+
+[workspace.dependencies]
+nomos_core = { path = "crates/nomos_core" }
+nomos_ecs = { path = "crates/nomos_ecs" }
+nomos_world_ir = { path = "crates/nomos_world_ir" }
+nomos_physics = { path = "crates/nomos_physics" }
+nomos_character = { path = "crates/nomos_character" }
+nomos_net = { path = "crates/nomos_net" }
+nomos_rhi = { path = "crates/nomos_rhi" }
+nomos_wasm_host = { path = "crates/nomos_wasm_host" }
+nomos_anim = { path = "crates/nomos_anim" }
+nomos_sequencer = { path = "crates/nomos_sequencer" }
+nomos_ui = { path = "crates/nomos_ui" }
+nomos_audio = { path = "crates/nomos_audio" }
+nomos_input = { path = "crates/nomos_input" }
+nomos_nav = { path = "crates/nomos_nav" }
+nomos_save = { path = "crates/nomos_save" }
+nomos_mcp = { path = "crates/nomos_mcp" }
+
+glam = { version = "0.29", features = ["serde", "bytemuck"] }
+bytemuck = { version = "1.21", features = ["derive", "min_const_generics"] }
+libm = "0.2"
+serde = { version = "1.0", features = ["derive"] }
+ron = "0.8"
+blake3 = "1.5"
+thiserror = "2.0"

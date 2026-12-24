@@ -1,0 +1,17 @@
+[package]
+name = "nomos_net"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Nomos dual-mode authoritative networking: ServerAuthoritative rollback, DeterministicReplay, AOI anti-wallhack, and T+30 WorldPatchTransaction."
+
+[lints]
+workspace = true
+
+[dependencies]
+blake3.workspace = true
+nomos_core.workspace = true
+nomos_ecs.workspace = true
+serde.workspace = true
+thiserror.workspace = true

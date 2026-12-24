@@ -1,0 +1,14 @@
+[package]
+name = "nomos_nav"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Nomos deterministic navigation & <15ms runtime Curtain-Buffer poison-check contract (rerecast / navmesh-rs / landmass)."
+
+[lints]
+workspace = true
+
+[dependencies]
+nomos_core.workspace = true
+serde.workspace = true

@@ -1,0 +1,8 @@
+# Nomos Engine v2.0 — L1 Cross-Platform Bit-Determinism Compiler Configuration
+#
+# Forces LLVM to disable implicit floating-point FMA contraction (`a * b + c` -> `fma`)
+# across Apple Silicon (aarch64), x86_64, and WebAssembly (wasm32-unknown-unknown),
+# guaranteeing identical IEEE-754 rounding behavior across Native and Web builds.
+
+[target.'cfg(all())']
+rustflags = ["-C", "llvm-args=-fp-contract=off"]

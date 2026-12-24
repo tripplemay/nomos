@@ -1,0 +1,43 @@
+# Nomos Engine v2.0 — L1 Static Determinism Gate (Clippy Configuration)
+#
+# Blocks non-deterministic hash seeds, wall-clock system timers, and platform-dependent
+# transcendental / FMA float intrinsics in controlled engine & cartridge crates.
+# Host-only tooling (e.g. `nomos_cli`, `nomos_mcp`) must use explicit local `#[allow(...)]`
+# if wall-clock profiling is genuinely required.
+
+disallowed-types = [
+    { path = "std::collections::HashMap", reason = "RandomState HashMap breaks cross-platform bit-determinism; use std::collections::BTreeMap or a fixed-seed deterministic map" },
+    { path = "std::collections::HashSet", reason = "RandomState HashSet breaks cross-platform bit-determinism; use std::collections::BTreeSet or a fixed-seed deterministic set" },
+    { path = "std::collections::hash_map::RandomState", reason = "OS-seeded RandomState is non-deterministic across runs and platforms" },
+    { path = "std::time::Instant", reason = "wall-clock Instant is forbidden in deterministic logic; use nomos_core::Tick (allow locally only in host CLI/MCP diagnostics)" },
+    { path = "std::time::SystemTime", reason = "wall-clock SystemTime is forbidden in deterministic logic; use nomos_core::Tick (allow locally only in host CLI/MCP diagnostics)" },
+]
+
+disallowed-methods = [
+    { path = "std::time::Instant::now", reason = "wall-clock Instant::now is non-deterministic; advance simulation via nomos_core::Tick" },
+    { path = "std::time::SystemTime::now", reason = "wall-clock SystemTime::now is non-deterministic; advance simulation via nomos_core::Tick" },
+    { path = "f32::sin", reason = "platform transcendental drift; use nomos_core::math::DetMath::sin_f32 (software libm)" },
+    { path = "f32::cos", reason = "platform transcendental drift; use nomos_core::math::DetMath::cos_f32 (software libm)" },
+    { path = "f32::tan", reason = "platform transcendental drift; use nomos_core::math::DetMath::tan_f32 (software libm)" },
+    { path = "f32::sin_cos", reason = "platform transcendental drift; use nomos_core::math::DetMath::sin_cos_f32 (software libm)" },
+    { path = "f32::asin", reason = "platform transcendental drift; use nomos_core::math::DetMath::asin_f32 (software libm)" },
+    { path = "f32::acos", reason = "platform transcendental drift; use nomos_core::math::DetMath::acos_f32 (software libm)" },
+    { path = "f32::atan", reason = "platform transcendental drift; use nomos_core::math::DetMath::atan_f32 (software libm)" },
+    { path = "f32::atan2", reason = "platform transcendental drift; use nomos_core::math::DetMath::atan2_f32 (software libm)" },
+    { path = "f32::exp", reason = "platform transcendental drift; use nomos_core::math::DetMath::exp_f32 (software libm)" },
+    { path = "f32::ln", reason = "platform transcendental drift; use nomos_core::math::DetMath::ln_f32 (software libm)" },
+    { path = "f32::powf", reason = "platform transcendental drift; use nomos_core::math::DetMath::pow_f32 (software libm)" },
+    { path = "f32::mul_add", reason = "fused multiply-add semantics differ across targets without hardware FMA; keep split IEEE-754 operations" },
+    { path = "f64::sin", reason = "platform transcendental drift; use nomos_core::math::DetMath::sin_f64 (software libm)" },
+    { path = "f64::cos", reason = "platform transcendental drift; use nomos_core::math::DetMath::cos_f64 (software libm)" },
+    { path = "f64::tan", reason = "platform transcendental drift; use nomos_core::math::DetMath::tan_f64 (software libm)" },
+    { path = "f64::sin_cos", reason = "platform transcendental drift; use nomos_core::math::DetMath::sin_cos_f64 (software libm)" },
+    { path = "f64::asin", reason = "platform transcendental drift; use nomos_core::math::DetMath::asin_f64 (software libm)" },
+    { path = "f64::acos", reason = "platform transcendental drift; use nomos_core::math::DetMath::acos_f64 (software libm)" },
+    { path = "f64::atan", reason = "platform transcendental drift; use nomos_core::math::DetMath::atan_f64 (software libm)" },
+    { path = "f64::atan2", reason = "platform transcendental drift; use nomos_core::math::DetMath::atan2_f64 (software libm)" },
+    { path = "f64::exp", reason = "platform transcendental drift; use nomos_core::math::DetMath::exp_f64 (software libm)" },
+    { path = "f64::ln", reason = "platform transcendental drift; use nomos_core::math::DetMath::ln_f64 (software libm)" },
+    { path = "f64::powf", reason = "platform transcendental drift; use nomos_core::math::DetMath::pow_f64 (software libm)" },
+    { path = "f64::mul_add", reason = "fused multiply-add semantics differ across targets without hardware FMA; keep split IEEE-754 operations" },
+]

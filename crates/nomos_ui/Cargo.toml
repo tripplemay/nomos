@@ -1,0 +1,13 @@
+[package]
+name = "nomos_ui"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Nomos formal game UI contract: taffy Flexbox/Grid (.ui.ron), incremental CJK SDF glyph atlas, and UI-SoM overflow diagnostics."
+
+[lints]
+workspace = true
+
+[dependencies]
+serde.workspace = true

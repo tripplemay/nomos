@@ -1,0 +1,22 @@
+# Cargo build artifacts
+/target/
+target/
+
+# macOS Finder & external volume AppleDouble metadata (exFAT/FAT/USB protection)
+.DS_Store
+**/.DS_Store
+._*
+**/._*
+.Spotlight-V100
+.Trashes
+
+# Nomos World IR atomic solver scratch locks
+*.resolved.ron.tmp
+**/*.resolved.ron.tmp
+
+# Editor & temporary files
+*.swp
+*.swo
+*~
+.idea/
+.vscode/

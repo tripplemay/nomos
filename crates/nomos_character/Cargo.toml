@@ -1,0 +1,15 @@
+[package]
+name = "nomos_character"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Nomos universal character controller (KCC) and multi-perspective camera rig contracts."
+
+[lints]
+workspace = true
+
+[dependencies]
+nomos_core.workspace = true
+nomos_physics.workspace = true
+serde.workspace = true

@@ -1,0 +1,14 @@
+[package]
+name = "nomos_wasm_host"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Nomos inverted-memory WASM hot-reload host contract: 32-bit guarded SoA pages, Schema Diff migration, and Winch/Epoch interruption."
+
+[lints]
+workspace = true
+
+[dependencies]
+nomos_ecs.workspace = true
+serde.workspace = true

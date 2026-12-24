@@ -1,0 +1,16 @@
+[package]
+name = "nomos_core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Nomos microkernel foundation: 64-bit micrometer WorldPos(I64Vec3), CellId, Tick, and deterministic software math."
+
+[lints]
+workspace = true
+
+[dependencies]
+bytemuck.workspace = true
+glam.workspace = true
+libm.workspace = true
+serde.workspace = true

@@ -1,0 +1,18 @@
+[package]
+name = "cartridge_tactical_stealth"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Nomos First-Party Dogfooding Cartridge #1: 《清河寨：1122》 (Qinghe Stronghold: 1122) tactical stealth & armory conservation."
+
+[lints]
+workspace = true
+
+[dependencies]
+bytemuck.workspace = true
+nomos_core.workspace = true
+nomos_ecs.workspace = true
+nomos_world_ir.workspace = true
+serde.workspace = true
+thiserror.workspace = true

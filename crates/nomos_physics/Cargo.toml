@@ -1,0 +1,15 @@
+[package]
+name = "nomos_physics"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Nomos deterministic double-precision physics contract (oxijolt / Jolt RVec3 bridge & deterministic hit sorting)."
+
+[lints]
+workspace = true
+
+[dependencies]
+glam.workspace = true
+nomos_core.workspace = true
+serde.workspace = true

@@ -1,0 +1,31 @@
+# Nomos (矩度引擎) — Engine Workspace & Project Manifest (v2.0)
+
+[engine]
+name = "Nomos"
+codename = "矩度 (JuDu)"
+architecture_version = "2.0.0"
+coordinate_system = "right_handed_y_up_neg_z_forward"
+world_unit_micrometers = 1
+cell_size_micrometers = 64_000_000
+
+[simulation]
+tick_rate_hz = 60
+dual_domain_firewall = "strict_readonly_presentation"
+fp_contract = "off"
+transcendental_backend = "software_libm"
+pod_max_alignment_bytes = 8
+
+[network]
+default_mode = "server_authoritative"
+replay_mode = "deterministic_replay"
+world_patch_lookahead_ticks = 30
+
+[targets]
+primary_desktop = ["macos-metal", "windows-vulkan"]
+distilled_web = "wasm32-webgpu"
+web_bundle_budget_mb = 25
+
+[cartridge]
+active = "cartridges/tactical_stealth"
+package = "cartridge_tactical_stealth"
+title = "清河寨：1122 (Qinghe Stronghold: 1122)"

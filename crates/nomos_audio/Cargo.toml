@@ -1,0 +1,14 @@
+[package]
+name = "nomos_audio"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Nomos spatial audio contract: firewheel mixing graph (.audio_bus.ron) and Steam Audio (audionimbus) Jolt BVH occlusion/diffraction."
+
+[lints]
+workspace = true
+
+[dependencies]
+nomos_core.workspace = true
+serde.workspace = true
