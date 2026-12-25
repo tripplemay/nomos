@@ -827,9 +827,10 @@ mod vulkan_probe {
             canvas.stroke_rect(ox as i32, oy as i32, pw as i32, ph as i32, 1, cyan);
             canvas.fill_rect(ox as i32, oy as i32, pw as i32, 22, bar_bg);
             let title = format!(
-                "{} | P1={:.2}ms W={:.1}ms | MAD={:.2}",
+                "{} | P1={:.2} T={:.2} W={:.1}ms | MAD={:.2}",
                 row.mode.as_str().to_ascii_uppercase(),
                 row.avg_gpu_pass1_ms,
+                row.avg_gpu_total_ms,
                 row.avg_frame_ms,
                 row.mad_vs_ref_u8
             );
