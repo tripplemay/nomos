@@ -912,7 +912,7 @@ mod vulkan_probe {
         let mut rows: Vec<ModeBenchmarkRow> = Vec::with_capacity(modes.len());
         let mut ref_frame: Option<RenderedFrame> = None;
 
-        for mode in modes {
+        for &mode in &modes {
             rt.reset_temporal_history();
             let t0 = std::time::Instant::now();
             let mut sum_gpu_p1 = 0.0_f64;
@@ -1065,7 +1065,7 @@ mod vulkan_probe {
         let mut stress_ref: Option<RenderedFrame> = None;
         let mut rq_p1_ms = 0.0_f64;
 
-        for mode in modes {
+        for &mode in &modes {
             rt.reset_temporal_history();
             let mut sum_p1 = 0.0_f64;
             let mut sum_tot = 0.0_f64;
