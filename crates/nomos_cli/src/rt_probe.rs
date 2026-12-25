@@ -692,10 +692,13 @@ mod vulkan_probe {
     use std::path::Path;
     use std::process::ExitCode;
 
+    use glam::{Mat4, Vec3};
+    use nomos_core::WorldPos;
     use nomos_mcp::{Rgba8, RgbaCanvas};
     use nomos_rhi::{
-        CompiledVulkanFrontierShaders, GeometryVisibilityMask, MetalRtCutawayRoof, RenderedFrame,
-        RhiBackendTrack, SceneRenderSnapshot, ShaderCompilerOrigin, SlangCompiler,
+        generate_subdivided_grid_mesh, CompiledVulkanFrontierShaders, DrawUniforms,
+        GeometryVisibilityMask, MetalRtCutawayRoof, RenderedFrame, RhiBackendTrack,
+        SceneCameraView, SceneRenderSnapshot, ShaderCompilerOrigin, SlangCompiler,
         VulkanRayTracingBackend, VulkanRtFrameConfig, VulkanRtPipelineMode,
         VulkanRtRenderedFrame,
     };
@@ -711,6 +714,8 @@ mod vulkan_probe {
         mode: VulkanRtPipelineMode,
         frame: RenderedFrame,
         avg_frame_ms: f64,
+        avg_gpu_pass1_ms: f64,
+        avg_gpu_total_ms: f64,
         variance_reduction_pct: f32,
         mad_vs_ref_u8: f32,
         cutaway_ratio_pct: f32,
@@ -719,6 +724,78 @@ mod vulkan_probe {
         ser_passes: u32,
         zero_leak_ok: bool,
         parity_ok: bool,
+    }
+
+    fn build_dense_multimaterial_stress_snapshot(width: u32, height: u32) -> SceneRenderSnapshot {
+        let cam = SceneCameraView {
+            origin: WorldPos::from_micrometers(0, 14_000_000, 18_000_000),
+            target: WorldPos::from_micrometers(0, 1_500_000, 0),
+            fov_y_rad: 0.80,
+            z_near: 0.1,
+            z_far: 180.0,
+        };
+        let mut snap = SceneRenderSnapshot::build_empty_with_camera(cam, width, height);
+        snap.frame_uniforms.sun_dir_intensity = [0.42, 0.78, 0.46, 4.2];
+        snap.frame_uniforms.sun_color = [1.0, 0.94, 0.84, 0.36];
+
+        // 1) Custom 16x16 subdivided terrain mesh expanded to 512 unindexed triangles (1,536 verts)
+        //    -> 25 multi-chunk CLAS clusters & 25 meshlets!
+        let (grid_verts, grid_indices) = generate_subdivided_grid_mesh(16, 16, 1.4);
+        let mut unindexed = Vec::with_capacity(grid_indices.len());
+        for &idx in &grid_indices {
+            unindexed.push(grid_verts[idx as usize]);
+        }
+        let grid_model = (WorldPos::ZERO.camera_relative_transform_f32(cam.origin, 0, 0)
+            * Mat4::from_translation(Vec3::new(-11.2, 0.0, 11.2)))
+        .to_cols_array_2d();
+        snap.append_custom_mesh(
+            &unindexed,
+            DrawUniforms {
+                model: grid_model,
+                base_color: [0.58, 0.56, 0.50, 1.0],
+                metallic_roughness_mat_id: [0.05, 0.82, 0.55, 1.0],
+            },
+        );
+
+        // 2) 64 varied-roughness / 12-material pillars & emissive lanterns in an 8x8 courtyard
+        //    maximizing ray & shader material divergence for hardware SER benchmarking.
+        let palette: [[f32; 4]; 12] = [
+            [0.82, 0.28, 0.22, 1.0],
+            [0.24, 0.56, 0.86, 1.0],
+            [0.88, 0.68, 0.22, 1.0],
+            [0.22, 0.72, 0.48, 1.0],
+            [0.72, 0.34, 0.78, 1.0],
+            [0.85, 0.85, 0.88, 1.0],
+            [0.32, 0.30, 0.28, 1.0],
+            [0.92, 0.46, 0.16, 1.0],
+            [0.18, 0.68, 0.72, 1.0],
+            [0.64, 0.44, 0.28, 1.0],
+            [1.65, 1.15, 0.42, 1.0],
+            [0.42, 1.35, 1.55, 1.0],
+        ];
+        for r in 0..8_u32 {
+            for c in 0..8_u32 {
+                let idx = (r * 8 + c) as usize;
+                let mat_id = (idx % 12) as f32 + 2.0;
+                let x = (c as f32 - 3.5) * 2.4;
+                let z = (r as f32 - 3.5) * 2.4;
+                let h = 1.1 + ((idx * 7) % 5) as f32 * 0.65;
+                let metallic = if idx % 3 == 0 { 0.88 } else if idx % 3 == 1 { 0.42 } else { 0.04 };
+                let roughness = 0.08 + ((idx * 13) % 10) as f32 * 0.085;
+                let col = palette[idx % 12];
+                let sx = if idx % 12 >= 10 { 0.72 } else { 1.05 };
+                snap.append_world_box(
+                    cam.origin,
+                    WorldPos::ZERO,
+                    0,
+                    Vec3::new(sx, h, sx),
+                    Vec3::new(x, h * 0.5, z),
+                    col,
+                    [metallic, roughness, 0.35, mat_id],
+                );
+            }
+        }
+        snap
     }
 
     fn compose_frontier_compare_grid(rows: &[ModeBenchmarkRow]) -> RenderedFrame {
@@ -750,8 +827,9 @@ mod vulkan_probe {
             canvas.stroke_rect(ox as i32, oy as i32, pw as i32, ph as i32, 1, cyan);
             canvas.fill_rect(ox as i32, oy as i32, pw as i32, 22, bar_bg);
             let title = format!(
-                "{} | {:.1}ms | MAD={:.2}/255",
+                "{} | P1={:.2}ms W={:.1}ms | MAD={:.2}",
                 row.mode.as_str().to_ascii_uppercase(),
+                row.avg_gpu_pass1_ms,
                 row.avg_frame_ms,
                 row.mad_vs_ref_u8
             );
@@ -837,6 +915,8 @@ mod vulkan_probe {
         for mode in modes {
             rt.reset_temporal_history();
             let t0 = std::time::Instant::now();
+            let mut sum_gpu_p1 = 0.0_f64;
+            let mut sum_gpu_tot = 0.0_f64;
             let mut last_out: Option<VulkanRtRenderedFrame> = None;
             for frame_idx in 0..opts.frames {
                 let cfg = VulkanRtFrameConfig {
@@ -851,6 +931,8 @@ mod vulkan_probe {
                 };
                 match rt.render_scene(shader, snapshot, &cfg) {
                     Ok(out) => {
+                        sum_gpu_p1 += f64::from(out.gpu_pass1_ms);
+                        sum_gpu_tot += f64::from(out.gpu_total_ms);
                         if frame_idx + 1 == opts.frames {
                             last_out = Some(out);
                         }
@@ -862,7 +944,10 @@ mod vulkan_probe {
                 }
             }
             let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
-            let avg_frame_ms = elapsed_ms / f64::from(opts.frames.max(1));
+            let denom = f64::from(opts.frames.max(1));
+            let avg_frame_ms = elapsed_ms / denom;
+            let avg_gpu_pass1_ms = sum_gpu_p1 / denom;
+            let avg_gpu_total_ms = sum_gpu_tot / denom;
             let Some(out) = last_out else {
                 eprintln!("[nomos rt-probe] Mode '{}' produced no frame.", mode.as_str());
                 return ExitCode::FAILURE;
@@ -932,8 +1017,10 @@ mod vulkan_probe {
                 return ExitCode::FAILURE;
             }
             println!(
-                "  [{:<11}] {:>6.2}ms/f | var {:>+6.1}% | MAD={:>4.2}/255 | cut={:>5.2}% | clas={} mesh={} ser={} | {}",
+                "  [{:<11}] gpu_p1={:>6.3}ms gpu_tot={:>6.3}ms wall={:>6.2}ms | var {:>+6.1}% | MAD={:>4.2}/255 | cut={:>5.2}% | clas={} mesh={} ser={} | {}",
                 mode.as_str(),
+                avg_gpu_pass1_ms,
+                avg_gpu_total_ms,
                 avg_frame_ms,
                 var_red,
                 mad_vs_ref_u8,
@@ -947,6 +1034,8 @@ mod vulkan_probe {
                 mode,
                 frame: out.frame,
                 avg_frame_ms,
+                avg_gpu_pass1_ms,
+                avg_gpu_total_ms,
                 variance_reduction_pct: var_red,
                 mad_vs_ref_u8,
                 cutaway_ratio_pct,
@@ -964,15 +1053,133 @@ mod vulkan_probe {
             eprintln!("[nomos rt-probe] Failed writing '{}': {err}", compare_path.display());
             return ExitCode::FAILURE;
         }
-        let all_ok = rows.iter().all(|r| r.zero_leak_ok && r.parity_ok);
+        let qinghe_ok = rows.iter().all(|r| r.zero_leak_ok && r.parity_ok);
+
+        // Suite B: Dense Multi-Material Incoherent-GI Stress Benchmark
+        // (512-tri terrain grid = 25 CLAS clusters + 64 varied-material pillars = 89+ meshlets)
+        println!("----------------------------------------------------------------");
+        println!("  Suite B — Dense Multi-Material Stress (512t terrain + 64 pillars / 12 materials)");
+        println!("----------------------------------------------------------------");
+        let stress_snap = build_dense_multimaterial_stress_snapshot(opts.width, opts.height);
+        let mut stress_rows: Vec<ModeBenchmarkRow> = Vec::with_capacity(modes.len());
+        let mut stress_ref: Option<RenderedFrame> = None;
+        let mut rq_p1_ms = 0.0_f64;
+
+        for mode in modes {
+            rt.reset_temporal_history();
+            let mut sum_p1 = 0.0_f64;
+            let mut sum_tot = 0.0_f64;
+            let mut wall_ms = 0.0_f64;
+            let mut last_out: Option<VulkanRtRenderedFrame> = None;
+            for frame_idx in 0..12_u32 {
+                let t0 = std::time::Instant::now();
+                let cfg = VulkanRtFrameConfig {
+                    frame_index: frame_idx,
+                    reset_history: frame_idx == 0,
+                    enable_denoiser: true,
+                    capture_noisy_comparison: frame_idx == 11,
+                    sun_softness_rad: 0.061,
+                    gi_bounce_intensity: 1.0,
+                    pipeline_mode: mode,
+                    cutaway_roof_boxes: Vec::new(),
+                };
+                match rt.render_scene(shader, &stress_snap, &cfg) {
+                    Ok(out) => {
+                        if frame_idx >= 2 {
+                            sum_p1 += f64::from(out.gpu_pass1_ms);
+                            sum_tot += f64::from(out.gpu_total_ms);
+                            wall_ms += t0.elapsed().as_secs_f64() * 1000.0;
+                        }
+                        if frame_idx == 11 {
+                            last_out = Some(out);
+                        }
+                    }
+                    Err(err) => {
+                        eprintln!(
+                            "[nomos rt-probe] Stress mode '{}' failed on frame {frame_idx}: {err}",
+                            mode.as_str()
+                        );
+                        return ExitCode::FAILURE;
+                    }
+                }
+            }
+            let Some(out) = last_out else {
+                eprintln!("[nomos rt-probe] Stress mode '{}' produced no frame.", mode.as_str());
+                return ExitCode::FAILURE;
+            };
+            let avg_p1 = sum_p1 / 10.0;
+            let avg_tot = sum_tot / 10.0;
+            let avg_wall = wall_ms / 10.0;
+            if stress_ref.is_none() {
+                rq_p1_ms = avg_p1;
+                stress_ref = Some(out.frame.clone());
+            }
+            let mad_u8 = stress_ref
+                .as_ref()
+                .map_or(0.0, |rf| rf.mean_abs_rgb_diff(&out.frame) * 255.0);
+            let speedup = if avg_p1 > 1e-6 && rq_p1_ms > 1e-6 {
+                rq_p1_ms / avg_p1
+            } else {
+                1.0
+            };
+            let var_red = if out.noisy_luma_variance > 1e-9 {
+                (1.0 - (out.denoised_luma_variance / out.noisy_luma_variance)) * 100.0
+            } else {
+                0.0
+            };
+            let parity_ok = mad_u8 < 8.0;
+            println!(
+                "  [stress:{:<11}] gpu_p1={:>6.3}ms ({:>4.2}x) gpu_tot={:>6.3}ms wall={:>6.2}ms | var {:>+6.1}% | MAD={:>4.2}/255 | clas={} mesh={} ser={} | {}",
+                mode.as_str(),
+                avg_p1,
+                speedup,
+                avg_tot,
+                avg_wall,
+                var_red,
+                mad_u8,
+                out.clas_cluster_count,
+                out.meshlet_draw_count,
+                out.ser_reordered_passes,
+                if parity_ok { "PASS" } else { "FAIL" }
+            );
+            stress_rows.push(ModeBenchmarkRow {
+                mode,
+                frame: out.frame,
+                avg_frame_ms: avg_wall,
+                avg_gpu_pass1_ms: avg_p1,
+                avg_gpu_total_ms: avg_tot,
+                variance_reduction_pct: var_red,
+                mad_vs_ref_u8: mad_u8,
+                cutaway_ratio_pct: 0.0,
+                clas_clusters: out.clas_cluster_count,
+                meshlet_draws: out.meshlet_draw_count,
+                ser_passes: out.ser_reordered_passes,
+                zero_leak_ok: true,
+                parity_ok,
+            });
+        }
+
+        let stress_path = opts.out_dir.join("rt_stress_compare.png");
+        let stress_grid = compose_frontier_compare_grid(&stress_rows);
+        if let Err(err) = stress_grid.write_png(&stress_path) {
+            eprintln!("[nomos rt-probe] Failed writing '{}': {err}", stress_path.display());
+            return ExitCode::FAILURE;
+        }
+
+        let all_ok = qinghe_ok && stress_rows.iter().all(|r| r.parity_ok);
         println!("----------------------------------------------------------------");
         println!(
             "  Compare Grid      : {} ({} B)",
             compare_path.display(),
             fs::metadata(&compare_path).map_or(0, |m| m.len())
         );
+        println!(
+            "  Stress Grid       : {} ({} B)",
+            stress_path.display(),
+            fs::metadata(&stress_path).map_or(0, |m| m.len())
+        );
         if all_ok {
-            println!("  VERDICT: ALL {} VULKAN FRONTIER PIPELINE MODES VERIFIED PASS.", rows.len());
+            println!("  VERDICT: ALL {} VULKAN FRONTIER PIPELINE MODES VERIFIED PASS (QINGHE + STRESS).", rows.len());
             ExitCode::SUCCESS
         } else {
             eprintln!("  VERDICT: ONE OR MORE FRONTIER PIPELINE MODES FAILED PARITY/CUTAWAY CHECK.");
@@ -1324,6 +1531,10 @@ mod vulkan_probe {
             scene_out.clas_cluster_count,
             scene_out.meshlet_draw_count,
             scene_out.ser_reordered_passes
+        );
+        println!(
+            "  GPU Timestamp Profiling           : pass1={:.3} ms, total={:.3} ms",
+            scene_out.gpu_pass1_ms, scene_out.gpu_total_ms
         );
         println!(
             "  3x3 Luma Variance (Denoised)      : {:.6} -> {:.6} ({:+.1}% noise reduction)",

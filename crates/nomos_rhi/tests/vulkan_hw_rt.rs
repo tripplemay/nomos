@@ -179,6 +179,22 @@ fn vulkan_pipeline_mode_resolution_and_meshlet_partitioning() {
 }
 
 #[test]
+fn vulkan_gpu_timestamp_delta_handles_wraparound_and_scales_ns() {
+    // 1 ms = 1_000_000 ns
+    let dt = compute_gpu_timestamp_delta_ms(100, 1_000_100, 64, 1.0);
+    assert!((dt - 1.0).abs() < 1e-5, "expected 1.0 ms, got {dt}");
+
+    // 32-bit wrap-around: end wrapped past 2^32
+    let wrap_dt = compute_gpu_timestamp_delta_ms(u32::MAX as u64 - 500, 499, 32, 1000.0);
+    assert!((wrap_dt - 1.0).abs() < 1e-5, "expected wrapped 1.0 ms, got {wrap_dt}");
+
+    // Invalid bit count or non-positive period yields 0.0 cleanly
+    assert_eq!(compute_gpu_timestamp_delta_ms(10, 20, 0, 1.0), 0.0);
+    assert_eq!(compute_gpu_timestamp_delta_ms(10, 20, 64, 0.0), 0.0);
+    assert_eq!(compute_gpu_timestamp_delta_ms(10, 20, 64, f32::NAN), 0.0);
+}
+
+#[test]
 fn vk_transform_3x4_row_major_conversion_matches_column_major_mat4() {
     let translation = Vec3::new(12.5, -3.25, 48.75);
     let rotation = Quat::from_xyzw(0.18257418, 0.36514837, 0.5477225, 0.73029673).normalize();

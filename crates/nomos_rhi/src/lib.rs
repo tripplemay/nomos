@@ -96,7 +96,7 @@ pub use vendor_upscaler::{
 pub use vulkan_frontier::GpuMeshletDrawDesc;
 #[cfg(any(target_os = "windows", target_os = "linux"))]
 pub use vulkan_rt::VulkanRayTracingBackend;
-pub use vulkan_rt::mat4_cols_to_vk_transform_3x4;
+pub use vulkan_rt::{compute_gpu_timestamp_delta_ms, mat4_cols_to_vk_transform_3x4};
 
 /// Number of engine-wide immutable static samplers (`SamplerState[8]`).
 pub const STATIC_SAMPLER_COUNT: usize = 8;
@@ -486,6 +486,8 @@ pub struct VulkanRtRenderedFrame {
     pub clas_cluster_count: u32,
     pub meshlet_draw_count: u32,
     pub ser_reordered_passes: u32,
+    pub gpu_pass1_ms: f32,
+    pub gpu_total_ms: f32,
     pub noisy_luma_variance: f32,
     pub denoised_luma_variance: f32,
 }

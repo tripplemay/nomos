@@ -705,7 +705,7 @@ pub(crate) fn check_hardware_rt_and_denoiser() -> CheckOutcome {
             name: CHECK_NAME,
             passed,
             detail: format!(
-                "dev='{}' ({}), vk={}.{}.{}, mode={}, clas={} (c={}), mesh={} (m={}), ser={} (p={}), sl_dll={}, denoiser={:?}, tlas={}, blas={}, px={}, var={:.6}->{:.6} (-{:.1}%)",
+                "dev='{}' ({}), vk={}.{}.{}, mode={}, clas={} (c={}), mesh={} (m={}), ser={} (p={}), gpu={:.2}/{:.2}ms, sl_dll={}, denoiser={:?}, tlas={}, blas={}, px={}, var={:.6}->{:.6} (-{:.1}%)",
                 caps.device_name,
                 caps.vendor.display_name(),
                 caps.api_version_major,
@@ -718,6 +718,8 @@ pub(crate) fn check_hardware_rt_and_denoiser() -> CheckOutcome {
                 out.meshlet_draw_count,
                 caps.supports_nv_ser,
                 out.ser_reordered_passes,
+                out.gpu_pass1_ms,
+                out.gpu_total_ms,
                 va.streamline_dll_loaded,
                 out.denoiser_mode,
                 out.tlas_instance_count,

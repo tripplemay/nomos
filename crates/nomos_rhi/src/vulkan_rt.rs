@@ -21,6 +21,27 @@ pub fn mat4_cols_to_vk_transform_3x4(cols: [[f32; 4]; 4]) -> [f32; 12] {
     ]
 }
 
+/// Converts raw Vulkan `QUERY_TYPE_TIMESTAMP` counter ticks into elapsed milliseconds,
+/// handling `valid_bits < 64` wrap-around cleanly without overflow.
+#[inline]
+pub fn compute_gpu_timestamp_delta_ms(
+    start_ticks: u64,
+    end_ticks: u64,
+    valid_bits: u32,
+    timestamp_period_ns: f32,
+) -> f32 {
+    if valid_bits == 0 || !timestamp_period_ns.is_finite() || timestamp_period_ns <= 0.0 {
+        return 0.0;
+    }
+    let mask = if valid_bits >= 64 {
+        u64::MAX
+    } else {
+        (1_u64 << valid_bits) - 1
+    };
+    let delta_ticks = end_ticks.wrapping_sub(start_ticks) & mask;
+    ((delta_ticks as f64) * f64::from(timestamp_period_ns) / 1_000_000.0) as f32
+}
+
 /// Computes mean local 3×3 spatial luminance variance over interior pixels (`[0, 1]` luma).
 pub fn local_3x3_luma_variance(rgba8: &[u8], width: u32, height: u32) -> f32 {
     let (w, h) = (width as usize, height as usize);
@@ -73,7 +94,7 @@ mod native_vulkan {
     use bytemuck::{Pod, Zeroable};
     use glam::Mat4;
 
-    use super::{local_3x3_luma_variance, mat4_cols_to_vk_transform_3x4};
+    use super::{compute_gpu_timestamp_delta_ms, local_3x3_luma_variance, mat4_cols_to_vk_transform_3x4};
     use crate::scene_renderer::{
         unit_cube_vertices, RenderedFrame, SceneRenderSnapshot, VertexData, UNIT_CUBE_VERTEX_COUNT,
     };
@@ -283,6 +304,9 @@ mod native_vulkan {
         cmd_pool: vk::CommandPool,
         cmd_buf: vk::CommandBuffer,
         fence: vk::Fence,
+        timestamp_pool: Option<vk::QueryPool>,
+        timestamp_period_ns: f32,
+        timestamp_valid_bits: u32,
         sampler: vk::Sampler,
         mem_props: vk::PhysicalDeviceMemoryProperties,
         scratch_align: vk::DeviceSize,
@@ -342,6 +366,9 @@ mod native_vulkan {
             }
             // SAFETY: All dependent resources above have been destroyed and device is idle.
             unsafe {
+                if let Some(qp) = self.timestamp_pool.take() {
+                    self.device.destroy_query_pool(qp, None);
+                }
                 self.device.destroy_sampler(self.sampler, None);
                 self.device.destroy_fence(self.fence, None);
                 self.device.destroy_command_pool(self.cmd_pool, None);
@@ -805,6 +832,8 @@ mod native_vulkan {
         score: u32,
         compute_queue_family: u32,
         scratch_align: vk::DeviceSize,
+        timestamp_period_ns: f32,
+        timestamp_valid_bits: u32,
         clas_props: VkPhysicalDeviceClusterAccelerationStructurePropertiesNV,
         rt_pipe_props: vk::PhysicalDeviceRayTracingPipelinePropertiesKHR<'static>,
         capabilities: VulkanRtCapabilities,
@@ -901,6 +930,8 @@ mod native_vulkan {
             .0 as u32;
         let supports_graphics_queue =
             qfams[compute_queue_family as usize].queue_flags.contains(vk::QueueFlags::GRAPHICS);
+        let timestamp_valid_bits = qfams[compute_queue_family as usize].timestamp_valid_bits;
+        let timestamp_period_ns = props.limits.timestamp_period;
 
         let vendor = GpuVendorKind::from_pci_vendor_id(props.vendor_id);
         let device_name = cstr_to_string(props.device_name_as_c_str());
@@ -1044,6 +1075,8 @@ mod native_vulkan {
             score,
             compute_queue_family,
             scratch_align,
+            timestamp_period_ns,
+            timestamp_valid_bits,
             clas_props,
             rt_pipe_props,
             capabilities,
@@ -1280,6 +1313,18 @@ mod native_vulkan {
                     return Err(vk_err("create_sampler", e));
                 }
             };
+            let timestamp_pool = if chosen.timestamp_valid_bits > 0
+                && chosen.timestamp_period_ns.is_finite()
+                && chosen.timestamp_period_ns > 0.0
+            {
+                let qp_info = vk::QueryPoolCreateInfo::default()
+                    .query_type(vk::QueryType::TIMESTAMP)
+                    .query_count(4);
+                // SAFETY: Creating a 4-slot GPU timestamp query pool on valid `device`.
+                unsafe { device.create_query_pool(&qp_info, None) }.ok()
+            } else {
+                None
+            };
 
             Ok(Self {
                 _entry: entry,
@@ -1294,6 +1339,9 @@ mod native_vulkan {
                 cmd_pool,
                 cmd_buf,
                 fence,
+                timestamp_pool,
+                timestamp_period_ns: chosen.timestamp_period_ns,
+                timestamp_valid_bits: chosen.timestamp_valid_bits,
                 sampler,
                 mem_props,
                 scratch_align: chosen.scratch_align,
@@ -1916,6 +1964,9 @@ mod native_vulkan {
                             .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
                     )
                     .map_err(|e| vk_err("begin_command_buffer", e))?;
+                if let Some(qp) = self.timestamp_pool {
+                    self.device.cmd_reset_query_pool(self.cmd_buf, qp, 0, 4);
+                }
             }
 
             // Upload albedo texture via staging buffer + Synchronization2 transitions.
@@ -2248,6 +2299,17 @@ mod native_vulkan {
             let tlas_range = [vk::AccelerationStructureBuildRangeInfoKHR::default()
                 .primitive_count(vk_instances.len() as u32)];
             let tlas_ranges: [&[vk::AccelerationStructureBuildRangeInfoKHR]; 1] = [&tlas_range];
+            if let Some(qp) = self.timestamp_pool {
+                // SAFETY: `qp` was reset at frame start; slot 0 marks pre-TLAS build.
+                unsafe {
+                    self.device.cmd_write_timestamp2(
+                        self.cmd_buf,
+                        vk::PipelineStageFlags2::ALL_COMMANDS,
+                        qp,
+                        0,
+                    );
+                }
+            }
             // SAFETY: Recording TLAS build on active command buffer.
             unsafe {
                 self.as_loader.cmd_build_acceleration_structures(
@@ -2423,6 +2485,17 @@ mod native_vulkan {
                 make_img_barrier(&mut targets.reactive, vk::ImageLayout::GENERAL, prev_rt_stage, vk::AccessFlags2::SHADER_READ, pass1_write_stage, vk::AccessFlags2::SHADER_STORAGE_WRITE),
             ];
             cmd_img_barriers2(&self.device, self.cmd_buf, &pre_rt_barriers);
+            if let Some(qp) = self.timestamp_pool {
+                // SAFETY: `qp` was reset at frame start; slot 1 marks immediately before Pass 1.
+                unsafe {
+                    self.device.cmd_write_timestamp2(
+                        self.cmd_buf,
+                        vk::PipelineStageFlags2::ALL_COMMANDS,
+                        qp,
+                        1,
+                    );
+                }
+            }
 
             let gx = width.div_ceil(8);
             let gy = height.div_ceil(8);
@@ -2498,6 +2571,12 @@ mod native_vulkan {
                         &[],
                     );
                     self.device.cmd_dispatch(self.cmd_buf, gx, gy, 1);
+                }
+            }
+            if let Some(qp) = self.timestamp_pool {
+                // SAFETY: Slot 2 marks completion of Pass 1 (`pass1_write_stage`).
+                unsafe {
+                    self.device.cmd_write_timestamp2(self.cmd_buf, pass1_write_stage, qp, 2);
                 }
             }
 
@@ -2644,6 +2723,17 @@ mod native_vulkan {
                     self.device.cmd_dispatch(self.cmd_buf, gx, gy, 1);
                 }
             }
+            if let Some(qp) = self.timestamp_pool {
+                // SAFETY: Slot 3 marks completion of Pass 3 ACES tonemap before readback copy.
+                unsafe {
+                    self.device.cmd_write_timestamp2(
+                        self.cmd_buf,
+                        vk::PipelineStageFlags2::COMPUTE_SHADER,
+                        qp,
+                        3,
+                    );
+                }
+            }
 
             // Copy RGBA8 output(s) to host-visible readback buffer(s).
             let mut pre_copy = vec![make_img_barrier(
@@ -2748,6 +2838,41 @@ mod native_vulkan {
             vertex_buf.destroy(&self.device);
             submit_res?;
 
+            let (gpu_pass1_ms, gpu_total_ms) = if let Some(qp) = self.timestamp_pool {
+                let mut ts = [0_u64; 4];
+                // SAFETY: Fence completed, so all 4 written timestamp queries resolve immediately.
+                let ok = unsafe {
+                    self.device
+                        .get_query_pool_results(
+                            qp,
+                            0,
+                            &mut ts,
+                            vk::QueryResultFlags::TYPE_64 | vk::QueryResultFlags::WAIT,
+                        )
+                        .is_ok()
+                };
+                if ok {
+                    (
+                        compute_gpu_timestamp_delta_ms(
+                            ts[1],
+                            ts[2],
+                            self.timestamp_valid_bits,
+                            self.timestamp_period_ns,
+                        ),
+                        compute_gpu_timestamp_delta_ms(
+                            ts[0],
+                            ts[3],
+                            self.timestamp_valid_bits,
+                            self.timestamp_period_ns,
+                        ),
+                    )
+                } else {
+                    (0.0, 0.0)
+                }
+            } else {
+                (0.0, 0.0)
+            };
+
             let read_back = |buf: &GpuBuffer| -> Result<Vec<u8>, RhiError> {
                 let len = (width as usize) * (height as usize) * 4;
                 let mut out = vec![0_u8; len];
@@ -2805,6 +2930,8 @@ mod native_vulkan {
                 clas_cluster_count,
                 meshlet_draw_count,
                 ser_reordered_passes,
+                gpu_pass1_ms,
+                gpu_total_ms,
                 noisy_luma_variance,
                 denoised_luma_variance,
             })
