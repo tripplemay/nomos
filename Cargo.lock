@@ -3027,6 +3027,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "wasm_web_guest"
+version = "0.1.0"
+dependencies = [
+ "cartridge_fps_showcase",
+ "cartridge_tactical_stealth",
+ "nomos_core",
+ "nomos_ecs",
+ "nomos_input",
+ "nomos_physics",
+]
+
+[[package]]
 name = "wasmparser"
 version = "0.244.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"

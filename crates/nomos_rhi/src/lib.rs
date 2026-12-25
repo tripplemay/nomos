@@ -12,6 +12,7 @@
 #[cfg(target_os = "macos")]
 pub mod backend_metal;
 pub mod backend_vulkan;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod backend_wgpu;
 pub mod distill;
 pub mod graph;
@@ -20,6 +21,7 @@ pub mod plugins;
 pub mod rayquery_gi;
 pub mod scene_renderer;
 pub mod shader;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod surface;
 
 use serde::{Deserialize, Serialize};
@@ -34,6 +36,7 @@ pub use backend_vulkan::{
     VulkanMemoryBarrier2, VulkanPassBarrierBatch, VulkanRecordedCommandStream, VulkanRecordedOp,
     VulkanSpirvModuleRecord, VULKAN_1_4_API_VERSION,
 };
+#[cfg(not(target_arch = "wasm32"))]
 pub use backend_wgpu::WgpuBackend;
 pub use distill::{
     distill_scene_to_webgpu_bundle, DistilledAssetEntry, DistilledBundleReport,
@@ -70,6 +73,7 @@ pub use shader::{
     validate_spirv_binary, CompiledComputeTriTrack, CompiledShaderPair, ShaderCompileError,
     ShaderCompilerOrigin, SlangCompiler, SPIRV_MAGIC,
 };
+#[cfg(not(target_arch = "wasm32"))]
 pub use surface::{SurfacePresentInfo, WindowSurfaceBackend};
 
 /// Number of engine-wide immutable static samplers (`SamplerState[8]`).

@@ -1,0 +1,319 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Nomos WebGPU — {{SCENE_ID}}</title>
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%230e1320'/%3E%3Cpolygon points='16,4 28,16 16,28 4,16' fill='none' stroke='%234ed6e8' stroke-width='2.5'/%3E%3Ccircle cx='16' cy='16' r='4' fill='%23f8bc34'/%3E%3C/svg%3E" />
+  <style>
+    :root {
+      --bg: #0e1320;
+      --panel: rgba(10, 15, 24, 0.86);
+      --panel-strong: rgba(12, 18, 30, 0.94);
+      --border: rgba(72, 118, 168, 0.65);
+      --text: #ecf4ff;
+      --dim: #a8c0de;
+      --cyan: #4ed6e8;
+      --emerald: #40e286;
+      --amber: #f8bc34;
+      --crimson: #f64e4e;
+    }
+    * { box-sizing: border-box; }
+    html, body {
+      margin: 0;
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      background: var(--bg);
+      color: var(--text);
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      font-size: 12px;
+      user-select: none;
+      -webkit-user-select: none;
+    }
+    #nomos-canvas {
+      position: fixed;
+      inset: 0;
+      width: 100vw;
+      height: 100vh;
+      display: block;
+      cursor: crosshair;
+      background: #0e1320;
+    }
+    .hud-bar {
+      position: fixed;
+      left: 0;
+      right: 0;
+      z-index: 10;
+      display: flex;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 6px 10px;
+      padding: 6px 12px;
+      background: var(--panel);
+      backdrop-filter: blur(6px);
+      -webkit-backdrop-filter: blur(6px);
+    }
+    #hud-top {
+      top: 0;
+      border-bottom: 1px solid var(--border);
+    }
+    #hud-bottom {
+      bottom: 0;
+      border-top: 1px solid var(--border);
+      justify-content: space-between;
+      font-size: 11px;
+    }
+    .pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      padding: 2px 8px;
+      border-radius: 4px;
+      border: 1px solid var(--border);
+      background: rgba(22, 42, 66, 0.85);
+      color: var(--text);
+      font-weight: 600;
+      white-space: nowrap;
+    }
+    .pill-cyan { border-color: var(--cyan); color: var(--cyan); background: rgba(16, 46, 62, 0.88); }
+    .pill-emerald { border-color: var(--emerald); color: var(--emerald); background: rgba(14, 54, 34, 0.88); }
+    .pill-amber { border-color: var(--amber); color: var(--amber); background: rgba(66, 46, 10, 0.88); }
+    .pill-crimson { border-color: var(--crimson); color: var(--crimson); background: rgba(78, 16, 18, 0.90); }
+    .stat { color: var(--text); white-space: nowrap; }
+    .stat .lbl { color: var(--dim); margin-right: 3px; }
+    .hud-btn {
+      font-family: inherit;
+      font-size: 11px;
+      font-weight: 600;
+      color: var(--text);
+      background: rgba(24, 40, 62, 0.9);
+      border: 1px solid rgba(90, 140, 194, 0.7);
+      border-radius: 4px;
+      padding: 2px 7px;
+      cursor: pointer;
+      transition: background 0.12s, border-color 0.12s;
+      white-space: nowrap;
+    }
+    .hud-btn:hover { background: rgba(40, 68, 102, 0.95); border-color: var(--cyan); }
+    .hud-btn.active { background: rgba(24, 78, 100, 0.95); border-color: var(--cyan); color: var(--cyan); }
+    .hud-btn.active-amber { background: rgba(84, 56, 12, 0.95); border-color: var(--amber); color: var(--amber); }
+    .hud-btn.active-emerald { background: rgba(18, 68, 42, 0.95); border-color: var(--emerald); color: var(--emerald); }
+    .btn-group { display: inline-flex; gap: 3px; align-items: center; }
+    .spacer { flex: 1 1 auto; }
+    .hidden { display: none !important; }
+
+    #som-panel {
+      position: fixed;
+      top: 46px;
+      left: 50%;
+      transform: translateX(-50%);
+      z-index: 20;
+      width: min(560px, calc(100vw - 24px));
+      padding: 10px 14px;
+      background: rgba(32, 23, 7, 0.92);
+      border: 2px solid var(--amber);
+      border-radius: 6px;
+      box-shadow: 0 10px 30px rgba(0, 0, 0, 0.55);
+      backdrop-filter: blur(8px);
+      -webkit-backdrop-filter: blur(8px);
+    }
+    .som-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      color: var(--amber);
+      font-weight: 700;
+      letter-spacing: 0.4px;
+      margin-bottom: 6px;
+    }
+    .som-meta {
+      color: var(--text);
+      margin-bottom: 6px;
+      line-height: 1.45;
+    }
+    .som-meta .badge-id {
+      color: var(--amber);
+      font-weight: 700;
+      margin-right: 6px;
+    }
+    #som-json {
+      margin: 6px 0 8px;
+      padding: 8px;
+      max-height: 170px;
+      overflow: auto;
+      background: rgba(10, 14, 22, 0.92);
+      border: 1px solid rgba(248, 188, 52, 0.45);
+      border-radius: 4px;
+      color: #cfe4ff;
+      font-size: 11px;
+      line-height: 1.35;
+      user-select: text;
+      -webkit-user-select: text;
+    }
+    .som-actions {
+      display: flex;
+      gap: 6px;
+      flex-wrap: wrap;
+      align-items: center;
+    }
+
+    #toast {
+      position: fixed;
+      top: 48px;
+      right: 14px;
+      z-index: 25;
+      padding: 6px 10px;
+      border-radius: 5px;
+      border: 1px solid var(--emerald);
+      background: rgba(14, 48, 34, 0.92);
+      color: var(--text);
+      font-weight: 600;
+      box-shadow: 0 4px 16px rgba(0, 0, 0, 0.4);
+      pointer-events: none;
+    }
+
+    #crosshair {
+      position: fixed;
+      left: 50%;
+      top: 50%;
+      width: 18px;
+      height: 18px;
+      transform: translate(-50%, -50%);
+      z-index: 8;
+      pointer-events: none;
+    }
+    #crosshair::before, #crosshair::after {
+      content: "";
+      position: absolute;
+      background: rgba(110, 240, 255, 0.78);
+    }
+    #crosshair::before { left: 8px; top: 0; width: 2px; height: 18px; }
+    #crosshair::after { left: 0; top: 8px; width: 18px; height: 2px; }
+    #crosshair.paused::before, #crosshair.paused::after { background: rgba(248, 188, 52, 0.88); }
+
+    #gpu-fallback {
+      position: fixed;
+      inset: 0;
+      z-index: 40;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 24px;
+      background: radial-gradient(circle at 50% 35%, #162038, #0a0f1a);
+    }
+    .fallback-card {
+      max-width: 560px;
+      padding: 20px 24px;
+      background: var(--panel-strong);
+      border: 1px solid var(--crimson);
+      border-radius: 8px;
+      line-height: 1.55;
+    }
+    .fallback-card h2 {
+      margin: 0 0 8px;
+      font-size: 16px;
+      color: var(--amber);
+    }
+    .fallback-card code {
+      background: rgba(255, 255, 255, 0.08);
+      padding: 1px 5px;
+      border-radius: 3px;
+      color: var(--cyan);
+    }
+    #bottom-left, #bottom-right {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      flex-wrap: wrap;
+    }
+    .legend { color: var(--dim); }
+  </style>
+</head>
+<body>
+  <canvas id="nomos-canvas" width="1280" height="720"></canvas>
+  <div id="crosshair" class="hidden"></div>
+
+  <header id="hud-top" class="hud-bar">
+    <span id="badge-mode" class="pill pill-cyan">QINGHE 1122 M01</span>
+    <span class="stat"><span class="lbl">T:</span><span id="val-tick">0</span></span>
+    <span class="stat"><span class="lbl">FPS:</span><span id="val-fps">0</span></span>
+    <span id="badge-gpu" class="pill" title="WebGPU Adapter">WebGPU init…</span>
+
+    <span id="rig-group" class="btn-group">
+      <button class="hud-btn active" data-rig="1" title="Tactical Isometric Rig (1)">1:TAC</button>
+      <button class="hud-btn" data-rig="2" title="Over-The-Shoulder Rig (2)">2:OTS</button>
+      <button class="hud-btn" data-rig="3" title="First-Person Rig (3)">3:FPS</button>
+      <button class="hud-btn" data-rig="4" title="Free-Flight Director Rig (4)">4:FREE</button>
+    </span>
+
+    <span id="cluster-qinghe" class="btn-group" style="gap: 8px;">
+      <span class="stat"><span class="lbl">AMMO:</span><span id="val-ammo" style="color:var(--cyan)">30/30</span></span>
+      <span id="val-stance" class="stat" style="color:var(--dim)">STAND</span>
+      <span id="badge-alert" class="pill pill-emerald">UNAWARE</span>
+      <span id="val-obj" class="stat">G:3/3</span>
+      <button id="btn-cutaway" class="hud-btn" title="Toggle Roof Cutaway ROOF_CUTAWAY_NO_LEAK (R)">CUT:OFF [R]</button>
+    </span>
+
+    <span id="cluster-fps" class="btn-group hidden" style="gap: 8px;">
+      <span class="stat"><span class="lbl">BOLT:</span><span id="val-bolt" style="color:var(--amber)">0.0mm</span></span>
+      <span id="val-lwc-err" class="pill pill-emerald">ERR:0.0000mm vs NAIVE:209mm</span>
+      <button id="btn-bolt-pull" class="hud-btn" title="Pull Charging Handle (F)">Pull [F]</button>
+      <button id="btn-bolt-rel" class="hud-btn" title="Release Charging Handle (G)">Rel [G]</button>
+    </span>
+
+    <span class="spacer"></span>
+
+    <button id="btn-mode" class="hud-btn" title="Switch Mission 01 / 5,000km LWC Rifle Inspection (Tab)">Tab: 5000km FPS</button>
+    <button id="btn-parity" class="hud-btn" title="Execute 1,000-Tick Deterministic WASM Parity Check">Verify 1,000-Tick Parity</button>
+    <span id="badge-parity" class="pill hidden"></span>
+    <span id="badge-bundle" class="pill" title="Distilled WebGPU Bundle Budget">-- MB / 25 MB</span>
+  </header>
+
+  <section id="som-panel" class="hidden" aria-live="polite">
+    <div class="som-header">
+      <span>[PAUSED — 3D-SOM DIRECTOR BRIDGE]</span>
+      <button id="btn-resume" class="hud-btn active-amber">Resume [Space]</button>
+    </div>
+    <div id="som-meta" class="som-meta">
+      Left-click any 3D entity in the scene to raycast-anchor its exact micrometer WorldPos &amp; CellId.
+    </div>
+    <pre id="som-json" class="hidden"></pre>
+    <div id="som-actions" class="som-actions hidden">
+      <button id="btn-copy-anchor" class="hud-btn active">Copy director_anchor.json</button>
+      <button id="btn-dl-anchor" class="hud-btn">Download director_anchor.json</button>
+      <button id="btn-clear-anchor" class="hud-btn">Clear</button>
+    </div>
+  </section>
+
+  <div id="toast" class="hidden"></div>
+
+  <footer id="hud-bottom" class="hud-bar">
+    <div id="bottom-left">
+      <span class="stat" style="color:var(--cyan)" id="val-world">WORLD:(0.00, 0.00, 0.00)m</span>
+      <span class="stat" style="color:var(--cyan)" id="val-cell">CELL:(0, 0, 0)</span>
+      <span class="stat" id="val-blake3" title="Authoritative SimWorld BLAKE3"><span class="lbl">BLAKE3:</span><span>----------------</span></span>
+      <span class="stat" id="val-assets"><span class="lbl">ML:</span><span>0/0</span> <span class="lbl">SH:</span><span>0</span></span>
+    </div>
+    <div id="bottom-right">
+      <span id="val-legend" class="legend">WASD:Move C:Crouch E:Takedown F:Fire R:Cutaway 1-4:Cam Drag/Arrows:Orbit Wheel:Zoom SPC:Pause+Click TAB:FPS H:Reset</span>
+    </div>
+  </footer>
+
+  <div id="gpu-fallback" class="hidden">
+    <div class="fallback-card">
+      <h2>WebGPU Required — Nomos Instant-Play ({{SCENE_ID}})</h2>
+      <p id="fallback-reason">WebGPU is unavailable in this browser context.</p>
+      <p>
+        Nomos renders strictly via Slang-compiled WebGPU PBR shaders (no fake 2D canvas fallback).
+        Please open this page in <code>Chrome 113+</code>, <code>Edge 113+</code>, or <code>Safari 18+</code>
+        (on macOS Safari, ensure <code>Settings → Feature Flags → WebGPU</code> is enabled) over
+        <code>http://127.0.0.1</code> or <code>https://</code>.
+      </p>
+    </div>
+  </div>
+
+  <script type="module" src="./nomos_webgpu.js"></script>
+</body>
+</html>

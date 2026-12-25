@@ -21,6 +21,7 @@ members = [
     "cartridges/tactical_stealth",
     "cartridges/fps_showcase",
     "tools/wasm_parity_guest",
+    "tools/wasm_web_guest",
     "tools/nomos_player",
 ]
 

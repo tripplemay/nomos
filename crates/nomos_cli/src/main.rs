@@ -8,6 +8,7 @@ mod commands;
 mod dev;
 mod doctor_ext;
 mod play;
+mod serve;
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -90,6 +91,7 @@ fn main() -> ExitCode {
         "play" => play::run_play(&args[1..]),
         "dev" => dev::run_dev(&args[1..]),
         "cook" => commands::run_cook(&args[1..]),
+        "serve" => serve::run_serve(&args[1..]),
         "qc" => commands::run_qc(&args[1..]),
         "net-range" => commands::run_net_range(&args[1..]),
         "--help" | "-h" | "help" => {
@@ -122,6 +124,8 @@ fn print_help() {
     println!("  dev [--once|--smoke-hot-reload]  Live <500ms Slang/RON hot-reload Metal & WebGPU loop");
     println!("  cook [--scene <dir>] [--out <dir>] [--wasm <path>]");
     println!("                               Distill scene into <25 MiB instant-play WebGPU bundle");
+    println!("  serve [--dir <dir>] [--host <addr>] [--port <port>] [--open]");
+    println!("                               Serve WebGPU <25 MiB bundle locally (COOP/COEP + application/wasm)");
     println!("  qc [--out <dir>]             Run 3-stage headless Studio QC gate & emit studio_qc_turntable.png");
     println!("  net-range                    Run 120ms/3% weak-net 2P co-op range & DeepMind CaMeL AI audit");
     println!("  help                         Print this usage summary");
@@ -1298,6 +1302,39 @@ mod tests {
             .expect("parse qc args");
         assert_eq!(qc, Path::new("target/qc_dir"));
         assert!(commands::parse_qc_args(&["--unknown".to_owned()]).is_err());
+    }
+
+    #[test]
+    fn discover_auto_cook_wasm_respects_priority_order() {
+        let base = std::env::temp_dir().join(format!(
+            "nomos_auto_wasm_priority_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).expect("create temp root");
+
+        // 0. None present -> None.
+        assert_eq!(commands::discover_auto_cook_wasm(&base), None);
+
+        // 1. Only debug parity guest present -> picks #3.
+        let p3 = base.join(commands::AUTO_COOK_WASM_CANDIDATES[2]);
+        fs::create_dir_all(p3.parent().expect("parent")).expect("mkdir p3");
+        fs::write(&p3, b"\0asm\x01\0\0\0").expect("write p3");
+        assert_eq!(commands::discover_auto_cook_wasm(&base), Some(p3));
+
+        // 2. Add debug wasm_web_guest -> picks #2 over #3.
+        let p2 = base.join(commands::AUTO_COOK_WASM_CANDIDATES[1]);
+        fs::create_dir_all(p2.parent().expect("parent")).expect("mkdir p2");
+        fs::write(&p2, b"\0asm\x01\0\0\0").expect("write p2");
+        assert_eq!(commands::discover_auto_cook_wasm(&base), Some(p2));
+
+        // 3. Add release wasm_web_guest -> picks #1 over #2 and #3.
+        let p1 = base.join(commands::AUTO_COOK_WASM_CANDIDATES[0]);
+        fs::create_dir_all(p1.parent().expect("parent")).expect("mkdir p1");
+        fs::write(&p1, b"\0asm\x01\0\0\0").expect("write p1");
+        assert_eq!(commands::discover_auto_cook_wasm(&base), Some(p1));
+
+        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]

@@ -1,0 +1,25 @@
+[package]
+name = "wasm_web_guest"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Self-contained zero-import wasm32-unknown-unknown playable web runtime guest for 《清河寨：1122》 Mission 01, 5,000km FPS Rifle Inspection, and 1,000-tick oxijolt parity."
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[lints.rust]
+unsafe_code = "deny"
+
+[lints.clippy]
+disallowed_types = "deny"
+disallowed_methods = "deny"
+
+[dependencies]
+cartridge_fps_showcase = { path = "../../cartridges/fps_showcase" }
+cartridge_tactical_stealth = { path = "../../cartridges/tactical_stealth" }
+nomos_core.workspace = true
+nomos_ecs.workspace = true
+nomos_input.workspace = true
+nomos_physics.workspace = true

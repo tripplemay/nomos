@@ -20,9 +20,28 @@ use nomos_world_ir::resolve_scene_directory;
 
 const DEFAULT_COOK_SCENE_DIR: &str = "cartridges/tactical_stealth/scenes/m01_qinghe_relay";
 const DEFAULT_COOK_OUT_DIR: &str = "target/nomos_web_dist";
-const DEFAULT_COOK_WASM_PATH: &str =
-    "target/wasm32-unknown-unknown/debug/wasm_parity_guest.wasm";
+/// Auto-discovery priority order when `nomos cook` is run without an explicit `--wasm` path.
+/// Runtime filesystem paths only — zero Cargo reverse dependencies on `tools/*` or `cartridges/*`.
+pub(crate) const AUTO_COOK_WASM_CANDIDATES: [&str; 3] = [
+    "target/wasm32-unknown-unknown/release/wasm_web_guest.wasm",
+    "target/wasm32-unknown-unknown/debug/wasm_web_guest.wasm",
+    "target/wasm32-unknown-unknown/debug/wasm_parity_guest.wasm",
+];
 const DEFAULT_QC_OUT_DIR: &str = "target/nomos_preview/studio_qc";
+
+pub(crate) fn discover_auto_cook_wasm(base_dir: &Path) -> Option<PathBuf> {
+    for rel in AUTO_COOK_WASM_CANDIDATES {
+        let candidate = if base_dir.as_os_str().is_empty() {
+            PathBuf::from(rel)
+        } else {
+            base_dir.join(rel)
+        };
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
 
 static COOK_STRIP_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -176,14 +195,7 @@ pub(crate) fn run_cook(args: &[String]) -> ExitCode {
             }
             Some(explicit)
         }
-        None => {
-            let auto_wasm = Path::new(DEFAULT_COOK_WASM_PATH);
-            if auto_wasm.is_file() {
-                Some(auto_wasm.to_path_buf())
-            } else {
-                None
-            }
-        }
+        None => discover_auto_cook_wasm(Path::new("")),
     };
 
     let lockfile = match resolve_scene_directory(&opts.scene_dir) {
@@ -287,7 +299,10 @@ pub(crate) fn run_cook(args: &[String]) -> ExitCode {
                 kept
             ),
             (Some(p), None) => p.display().to_string(),
-            (None, _) => "none (not built)".to_owned(),
+            (None, _) => {
+                "none (build with: cargo build -p wasm_web_guest --target wasm32-unknown-unknown --release)"
+                    .to_owned()
+            }
         }
     );
     println!("----------------------------------------------------------------");
@@ -316,6 +331,10 @@ pub(crate) fn run_cook(args: &[String]) -> ExitCode {
     }
 
     println!("  VERDICT: WEBGPU BUNDLE DISTILLED & VERIFIED UNDER 25 MiB.");
+    println!(
+        "  Run: cargo run -p nomos_cli -- serve --dir {}  (then open http://127.0.0.1:8080 in Chrome or Safari)",
+        opts.out_dir.display()
+    );
     ExitCode::SUCCESS
 }
 

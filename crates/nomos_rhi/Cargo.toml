@@ -22,9 +22,11 @@ glam.workspace = true
 nomos_core.workspace = true
 nomos_world_ir.workspace = true
 png.workspace = true
-pollster.workspace = true
 serde.workspace = true
 thiserror.workspace = true
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+pollster.workspace = true
 wgpu.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]

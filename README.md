@@ -47,11 +47,11 @@
 | 14 | **`nomos_nav`** | `crates/nomos_nav` | 运行支柱 | 必过 | 确定性体素导航网格、`DynamicTileCache`（`<2ms` 动态障碍）、人群避障及 `<15ms` 页式 CoW 走廊连通性验毒沙箱。 |
 | 15 | **`nomos_save`** | `crates/nomos_save` | 运行支柱 | 必过 | `StreamingChunkManager` 防坠落 `PhysicsReadinessGate`、`SaveMigrationRegistry`（BLAKE3 校验 + `v1 -> v3` 链式迁移）与 `TimeTravelRecorder` 比特级时间旅行调试器。 |
 | 16 | **`nomos_mcp`** | `crates/nomos_mcp` | AI 视觉接地 | Host | 4 合 1 `3D-SoM`（`inspect_scene`）、`UI-SoM`（`inspect_ui`）、空格暂停射线框选锚点桥与 3 阶段无头审片室 `StudioQcGate`（`studio_qc_turntable.png`）。 |
-| 17 | **`nomos_cli`** | `crates/nomos_cli` | 统一 CLI | Host | 二进制 `nomos`：整合 `doctor`（12 项自检）、`info`、`resolve`、`parity`、`dev`、`inspect`、`play`（原生 Metal 交互沙盒）、`cook`、`qc`、`net-range`。 |
+| 17 | **`nomos_cli`** | `crates/nomos_cli` | 统一 CLI | Host | 二进制 `nomos`：整合 `doctor`（12 项自检）、`info`、`resolve`、`parity`、`dev`、`inspect`、`play`（原生 Metal 交互沙盒）、`cook`、`serve`（本地 WebGPU 静态服务器）、`qc`、`net-range`。 |
 | C1 | **`cartridge_tactical_stealth`** | `cartridges/tactical_stealth` | 标杆卡带 #1 | 必过 | 《清河寨：1122》：宋代清河驿夜袭关系空间场景、视野互锁图、屋顶剖面双掩码、L2 弹药守恒律与 64x 蒙特卡洛关卡定级。 |
 | C2 | **`cartridge_fps_showcase`** | `cartridges/fps_showcase` | 标杆卡带 #2 | 必过 | 跨视角通用性切片：5,000km LWC 10cm 贴脸枪械检视（`asset_spec.ron`）、52 表情 `.timeline.ron` 对话过场、四足战马奔跑（`MotionMatching` + KCC + 弹簧臂 + 表现域 `SpringBoneChain`）与 `.ui.ron` HUD。 |
 
-> 另含独立交叉编译测试探针 `tools/wasm_parity_guest`（编译为 `wasm32-unknown-unknown`，供 `nomos parity` 与 `nomos cook` 自动挂载）。
+> 另含独立交叉编译 WASM32 访客模块 `tools/wasm_web_guest`（零宿主导入浏览器可玩运行时：清河寨 M01 + 5,000km FPS + 千帧对拍，供 `nomos cook` 优先自动挂载）与 `tools/wasm_parity_guest`（千帧对拍探针，供 `nomos parity` 与 `nomos cook` 兜底挂载）。
 
 ---
 
@@ -66,7 +66,8 @@
 | **`nomos dev`** | `cargo run -p nomos_cli -- dev [--once \| --smoke-hot-reload]` | 启动 `<500ms` 实时 `.slang` / `.ron` 热重载 Metal + WebGPU 双轨渲染预览循环及自动化热更冒烟校验。 |
 | **`nomos inspect`** | `cargo run -p nomos_cli -- inspect [--scene <dir>] [--out <dir>] [--size <WxH>]` | 生成 4 合 1 `3D-SoM` 诊断拼图（默认 `target/nomos_preview/som/som_4in1_panel.png`）与 `spatial_hypergraph.json`。 |
 | **`nomos play`** | `cargo run -p nomos_cli -- play [--scene <dir>] [--size <WxH>] [--smoke-window] [--capture-dir <dir>]` | 启动原生 macOS Metal 通用零品类交互沙盒窗口：支持任意已求解 `.ron` 场景、`oxijolt` `CharacterVirtual` KCC、4 类通用相机（含越肩 Jolt 弹簧臂防穿墙）、屋顶剖面无漏光、空格暂停 3D-SoM 射线锚点与 `<500ms` `.ron`/`.slang` 在线热重载。 |
-| **`nomos cook`** | `cargo run -p nomos_cli -- cook [--scene <dir>] [--out <dir>] [--wasm <path>]` | 运行同源 WebGPU `<25 MiB` 蒸馏管线（默认输出 `target/nomos_web_dist/`：`probes.sh.bin`、`meshlets.bin`、`atlas.ktx2`、`scene.resolved.ron`、`index.html`、`manifest.json` 及自动检测挂载的 `.wasm`），打印逐文件字节占比与 `bundle_blake3`。 |
+| **`nomos cook`** | `cargo run -p nomos_cli -- cook [--scene <dir>] [--out <dir>] [--wasm <path>]` | 运行同源 WebGPU `<25 MiB` 蒸馏管线（默认输出 `target/nomos_web_dist/`：`index.html`、`nomos_webgpu.js`、`pbr_basic.wgsl`、`scene.json`、`scene.resolved.ron`、`probes.sh.bin`、`meshlets.bin`、`atlas.ktx2`、`manifest.json` 及按优先级自动挂载的 `wasm_web_guest.wasm` / `wasm_parity_guest.wasm`），打印逐文件字节占比与 `bundle_blake3`。 |
+| **`nomos serve`** | `cargo run -p nomos_cli -- serve [--dir <dir>] [--host <addr>] [--port <port>] [--open]` | 启动纯 Rust 零 `unsafe` 本地静态 WebGPU 服务器（默认 `http://127.0.0.1:8080/` 服务 `target/nomos_web_dist`），自动输出 `application/wasm` MIME 与 `COOP`/`COEP` 响应头，支持 Chrome/Safari 并行拉取及 `--open` 一键打开浏览器。 |
 | **`nomos qc`** | `cargo run -p nomos_cli -- qc [--out <dir>]` | 运行 3 阶段无头审片室 `StudioQcGate` 自测，输出 Stage 1 水密/微米/Socket、Stage 2 8 相机极端姿态拉伸、Stage 3 3 光照掠射角 PBR 与 `target/nomos_preview/studio_qc/studio_qc_turntable.png`。 |
 | **`nomos net-range`** | `cargo run -p nomos_cli -- net-range` | 同步运行 `120ms RTT + 3% 丢包` 双人联机靶场（回滚/250ms 延迟补偿/零隔墙泄露/`T+30`/回放）与 DeepMind `CaMeL` 四闸安全+五档显存审计。 |
 
@@ -120,6 +121,49 @@ cargo run -p nomos_cli -- play --smoke-window [--capture-dir target/nomos_previe
 
 ---
 
+## Chrome / Safari WebGPU `<25MB` 即点即玩（Instant-Play WebGPU）
+
+Nomos 支持将同一份 `.ron` 场景、Slang `pbr_basic.wgsl` 着色器与零宿主导入（zero-import）的 Rust `wasm32-unknown-unknown` 仿真核心同源蒸馏为 **`<25 MiB` 即点即玩 WebGPU 包**，无需任何第三方前端打包工具即可直接在 **Chrome 113+** 与 **Safari 18+** 中 60fps 实时游玩并运行 1,000-Tick 浏览器端 WASM 确定性对拍。
+
+### 1. 三步一键启动（Build → Cook → Serve）
+
+```bash
+# 1. 编译可玩 Rust WASM32 运行时模块（内含《清河寨：1122》M01 + 5,000km FPS 枪械检视 + 千帧对拍）
+cargo build -p wasm_web_guest --target wasm32-unknown-unknown --release
+
+# 2. 同源蒸馏 <25 MiB WebGPU 包（默认输出至 target/nomos_web_dist/，自动按 release -> debug -> parity 优先级挂载 WASM）
+cargo run -p nomos_cli -- cook
+
+# 3. 启动内置本地静态 WebGPU 服务器（自动附带 COOP/COEP + application/wasm 响应头）
+cargo run -p nomos_cli -- serve
+# 可选：自定义目录/端口，或在 macOS 下使用 --open 自动打开浏览器
+cargo run -p nomos_cli -- serve --dir target/nomos_web_dist --host 127.0.0.1 --port 8080 --open
+```
+
+随后在 **Chrome** 或 **Safari** 中打开 **`http://127.0.0.1:8080`** 即可即点即玩。
+
+> **浏览器与 Safari WebGPU 兼容提示**：
+> - **Chrome / Edge（113+）**：开箱默认启用原生 WebGPU，加载 `index.html` 后直接调用硬件 GPU 渲染 Slang `pbr_basic.wgsl`（GGX PBR + ACES Filmic）并流式实例化 `wasm_web_guest.wasm`。
+> - **Safari（macOS 15 Sequoia / Safari 18+）**：现代 Safari 18+ 默认开启 WebGPU（兼容 `navigator.gpu.getPreferredCanvasFormat()` 与 256B 对齐动态 Uniform 缓冲区）。若使用旧版 Safari（如 Safari 17）提示 WebGPU 不可用，请在 **Safari → 设置（Settings）→ 高级（Advanced）** 勾选 **“显示网页开发者功能（Show features for web developers）”**，并在 **功能标志（Feature Flags）** 中启用 **WebGPU** 后刷新页面。
+> - **为何使用 `nomos serve` 而非直接双击 `index.html`**：`WebAssembly.instantiateStreaming` 要求 HTTP 响应提供精确的 `Content-Type: application/wasm`，且安全上下文隔离依赖 `Cross-Origin-Opener-Policy: same-origin` 与 `Cross-Origin-Embedder-Policy: require-corp`；`nomos serve` 内置多线程并行 HTTP/1.1 静态服务与严格路径穿越防护，开箱即用。
+
+### 2. 浏览器端交互键位与实机功能
+
+| 按键 / 控件 | 功能说明 |
+| :--- | :--- |
+| **`W` / `A` / `S` / `D`** | 沿相机朝向移动侦察兵（固定 20 Hz 量化输入驱动浏览器内原生 Rust `wasm_web_guest.wasm` 仿真） |
+| **`C`** | 切换蹲伏潜行姿态 |
+| **`E`** | 《清河寨》：近距离静默近战制服（消耗 `0` 弹药） |
+| **`F` / `G`** | 《清河寨》：`F` 发射消音步枪（严格守恒 L2 弹药并绘制 3D 弹道曳光）；5,000 km FPS 枪械检视：`F` 拉动拉机柄（`0..78mm`）、`G` 释放枪机 |
+| **`R`** | 实时切换**屋顶剖面无漏光模式（`ROOF_CUTAWAY_NO_LEAK`）**（亦可点击顶部 HUD 按钮） |
+| **`1` / `2` / `3` / `4`** | 切换 4 类相机（战术俯仰 / 越肩第三人称 / 第一人称 / 自由飞行）；支持鼠标拖拽旋转、滚轮缩放与方向键微调 |
+| **`Space` + 左键点击** | 暂停仿真并触发 **3D-SoM Director 射线框选**：左键点击任意 3D 实体即金色高亮并打开锚点面板，支持一键复制或下载 `director_anchor.json` |
+| **`Tab`** | 一键切换 **《清河寨：1122》Mission 01（含墙体实时裁剪 3D 视野锥）** 与 **5,000 km LWC 10cm 贴脸枪械检视（实时对比 `i128` 亚毫米精度与裸 `f32` ~209mm 抖动）** |
+| **`H`** | 重置当前任务状态 |
+| **顶部「Verify 1,000-Tick WASM Parity」按钮** | 直接在浏览器 WebAssembly 引擎中运行完整 1,000-Tick `oxijolt` 物理 + ECS 轨迹对拍，实时比对 `combined_trajectory_blake3` 并展示 `[MATCH NATIVE ARM64]` 校验结果 |
+
+---
+
 ## 可复现全栈验证指南
 
 ### 1. 工具链准备
@@ -149,7 +193,8 @@ cargo check \
   -p cartridge_tactical_stealth -p cartridge_fps_showcase \
   --target wasm32-unknown-unknown
 
-# 4. 编译 32 位 WASM 对拍与 WebGPU 蒸馏访客模块
+# 4. 编译 32 位 WASM 浏览器运行时与千帧对拍访客模块
+cargo build -p wasm_web_guest --target wasm32-unknown-unknown --release
 cargo build -p wasm_parity_guest --target wasm32-unknown-unknown
 ```
 
@@ -171,6 +216,9 @@ cargo run -p nomos_cli -- inspect
 
 # WebGPU <25 MiB 即点即玩同源蒸馏包（输出 target/nomos_web_dist/manifest.json & index.html）
 cargo run -p nomos_cli -- cook
+
+# 启动本地 WebGPU 静态服务器（在 Chrome / Safari 中打开 http://127.0.0.1:8080）
+cargo run -p nomos_cli -- serve
 
 # 3 阶段无头审片室质检门禁（输出 target/nomos_preview/studio_qc/studio_qc_turntable.png）
 cargo run -p nomos_cli -- qc

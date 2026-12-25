@@ -17,7 +17,7 @@ use std::fs;
 use std::path::Path;
 
 use glam::{Mat4, Vec3};
-use nomos_world_ir::ResolvedSceneLockfile;
+use nomos_world_ir::{IrValue, ResolvedSceneLockfile};
 use serde::{Deserialize, Serialize};
 
 use crate::meshlet::{build_meshlets_from_positions, MeshletBuildResult};
@@ -35,6 +35,10 @@ pub const KTX2_IDENTIFIER: [u8; 12] = [
 
 /// Binary magic header for distilled `meshlets.bin` payloads.
 pub const MESHLETS_BIN_MAGIC: &[u8; 8] = b"NOMS_ML1";
+
+const EMBEDDED_PBR_WGSL: &str = include_str!("embedded/pbr_basic.wgsl");
+const EMBEDDED_WEBGPU_JS: &str = include_str!("webgpu_runtime/nomos_webgpu.js");
+const EMBEDDED_INDEX_HTML: &str = include_str!("webgpu_runtime/index.html");
 
 /// Configuration governing [`distill_scene_to_webgpu_bundle`].
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -304,61 +308,55 @@ fn json_escape(s: &str) -> String {
     out
 }
 
-fn build_index_html(scene_id: &str, wasm_file: Option<&str>) -> String {
-    let escaped_scene = json_escape(scene_id);
-    let wasm_line = match wasm_file {
-        Some(name) => format!("const wasmUrl = \"{}\";", json_escape(name)),
-        None => "const wasmUrl = null;".to_owned(),
-    };
-    format!(
-        r#"<!doctype html>
-<html lang="en">
-<head>
-  <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width,initial-scale=1" />
-  <title>Nomos WebGPU — {escaped_scene}</title>
-  <style>
-    html, body {{ margin: 0; height: 100%; background: #0e1320; color: #e8ecf4; font-family: ui-monospace, monospace; }}
-    #nomos-canvas {{ width: 100vw; height: 100vh; display: block; }}
-    #hud {{ position: fixed; top: 12px; left: 12px; padding: 8px 12px; background: rgba(14,19,32,0.82); border: 1px solid #304160; border-radius: 6px; font-size: 12px; }}
-  </style>
-</head>
-<body>
-  <canvas id="nomos-canvas" width="1280" height="720"></canvas>
-  <div id="hud">Nomos WebGPU Distilled Bootstrap — loading {escaped_scene}...</div>
-  <script type="module">
-    const hud = document.getElementById("hud");
-    {wasm_line}
-    async function boot() {{
-      if (!navigator.gpu) {{
-        hud.textContent = "WebGPU unavailable in this browser.";
-        return;
-      }}
-      const adapter = await navigator.gpu.requestAdapter({{ powerPreference: "high-performance" }});
-      if (!adapter) {{
-        hud.textContent = "No compatible WebGPU adapter found.";
-        return;
-      }}
-      const device = await adapter.requestDevice();
-      const manifest = await (await fetch("./manifest.json")).json();
-      const [probesBuf, meshletsBuf, atlasBuf] = await Promise.all([
-        fetch("./probes.sh.bin").then(r => r.arrayBuffer()),
-        fetch("./meshlets.bin").then(r => r.arrayBuffer()),
-        fetch("./atlas.ktx2").then(r => r.arrayBuffer()),
-      ]);
-      let wasmStatus = "none";
-      if (wasmUrl) {{
-        const wasmBytes = await (await fetch("./" + wasmUrl)).arrayBuffer();
-        wasmStatus = `${{wasmUrl}} (${{wasmBytes.byteLength}} B)`;
-      }}
-      hud.textContent = `Nomos WebGPU Ready | scene=${{manifest.scene_id}} | meshlets=${{manifest.meshlet_count}} | probes=${{manifest.probe_count}} | probes=${{probesBuf.byteLength}}B | meshlets=${{meshletsBuf.byteLength}}B | ktx2=${{atlasBuf.byteLength}}B | wasm=${{wasmStatus}} | adapter=${{device.label || "ok"}}`;
-    }}
-    boot().catch(err => {{ hud.textContent = "Boot error: " + String(err); }});
-  </script>
-</body>
-</html>
-"#
-    )
+fn html_escape(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+}
+
+fn build_index_html(scene_id: &str) -> String {
+    EMBEDDED_INDEX_HTML.replace("{{SCENE_ID}}", &html_escape(scene_id))
+}
+
+fn build_scene_json(lockfile: &ResolvedSceneLockfile) -> String {
+    let mut out = String::with_capacity(512 + lockfile.entities.len() * 192);
+    let ac = lockfile.anchor_cell.0;
+    out.push_str("{\n");
+    out.push_str(&format!("  \"scene_id\": \"{}\",\n", json_escape(&lockfile.scene_id)));
+    out.push_str(&format!("  \"anchor_cell\": [{}, {}, {}],\n", ac.x, ac.y, ac.z));
+    out.push_str(&format!(
+        "  \"resolved_blake3\": \"{}\",\n",
+        json_escape(&lockfile.resolved_blake3)
+    ));
+    out.push_str("  \"entities\": [\n");
+    let count = lockfile.entities.len();
+    for (idx, rec) in lockfile.entities.iter().enumerate() {
+        let wp = rec.world_pos.0;
+        let bmin = rec.bounds_um.min_um;
+        let bmax = rec.bounds_um.max_um;
+        let cutaway_layer = match rec.merged_fields.get("cutaway_layer") {
+            Some(IrValue::Int(v)) => *v,
+            _ => 0,
+        };
+        let lit = matches!(rec.merged_fields.get("lit"), Some(IrValue::Bool(true)));
+        let torch_lit = matches!(rec.merged_fields.get("torch_lit"), Some(IrValue::Bool(true)));
+        let comma = if idx + 1 < count { "," } else { "" };
+        out.push_str(&format!(
+            "    {{\"id\": \"{}\", \"prefab\": \"{}\", \"world_pos_um\": [{}, {}, {}], \"yaw_micro_rad\": {}, \"bounds_um\": {{\"min_um\": [{}, {}, {}], \"max_um\": [{}, {}, {}]}}, \"cutaway_layer\": {}, \"lit\": {}, \"torch_lit\": {}}}{comma}\n",
+            json_escape(&rec.id),
+            json_escape(&rec.prefab.0),
+            wp.x, wp.y, wp.z,
+            rec.yaw_micro_rad,
+            bmin[0], bmin[1], bmin[2],
+            bmax[0], bmax[1], bmax[2],
+            cutaway_layer,
+            lit,
+            torch_lit,
+        ));
+    }
+    out.push_str("  ]\n}\n");
+    out
 }
 
 fn build_manifest_json(
@@ -474,6 +472,9 @@ pub fn distill_scene_to_webgpu_bundle(
     payloads.insert("meshlets.bin".to_owned(), meshlets_bin);
     payloads.insert("atlas.ktx2".to_owned(), atlas_ktx2);
     payloads.insert("scene.resolved.ron".to_owned(), resolved_ron.into_bytes());
+    payloads.insert("scene.json".to_owned(), build_scene_json(lockfile).into_bytes());
+    payloads.insert("pbr_basic.wgsl".to_owned(), EMBEDDED_PBR_WGSL.as_bytes().to_vec());
+    payloads.insert("nomos_webgpu.js".to_owned(), EMBEDDED_WEBGPU_JS.as_bytes().to_vec());
 
     // 5. Optional WASM guest copy.
     let mut wasm_guest_name: Option<String> = None;
@@ -490,9 +491,8 @@ pub fn distill_scene_to_webgpu_bundle(
         payloads.insert(fname, bytes);
     }
 
-    // 6. `index.html` instant-play WebGPU bootstrapper.
-    let index_html = build_index_html(&lockfile.scene_id, wasm_guest_name.as_deref());
-    payloads.insert("index.html".to_owned(), index_html.into_bytes());
+    // 6. `index.html` instant-play WebGPU runtime shell.
+    payloads.insert("index.html".to_owned(), build_index_html(&lockfile.scene_id).into_bytes());
 
     // Build pre-manifest entries so manifest.json carries exact BLAKE3 for every bundle file.
     let mut files: BTreeMap<String, DistilledAssetEntry> = BTreeMap::new();
@@ -616,16 +616,28 @@ mod tests {
             "meshlets.bin",
             "atlas.ktx2",
             "scene.resolved.ron",
+            "scene.json",
+            "pbr_basic.wgsl",
+            "nomos_webgpu.js",
             "manifest.json",
             "index.html",
             "qinghe_guest.wasm",
         ] {
-            assert!(
-                rep_a.files.contains_key(required),
-                "missing bundle entry {required}"
-            );
+            let entry = rep_a
+                .files
+                .get(required)
+                .unwrap_or_else(|| panic!("missing bundle entry {required}"));
+            assert!(entry.byte_size > 0, "empty bundle entry {required}");
             assert!(out_a.join(required).is_file(), "missing file on disk {required}");
         }
+
+        let scene_json = fs::read_to_string(out_a.join("scene.json")).expect("read scene.json");
+        assert!(scene_json.contains(&format!("\"scene_id\": \"{}\"", lockfile.scene_id)));
+        assert!(scene_json.contains("\"watchtower_east\"") && scene_json.contains("\"cutaway_layer\": 1"));
+        let wgsl = fs::read_to_string(out_a.join("pbr_basic.wgsl")).expect("read pbr_basic.wgsl");
+        assert!(wgsl.contains("fn vs_main") && wgsl.contains("WebGpuAtlasMaterialFetch"));
+        let js = fs::read_to_string(out_a.join("nomos_webgpu.js")).expect("read nomos_webgpu.js");
+        assert!(js.contains("__NOMOS_WEB__") && js.contains("getPreferredCanvasFormat"));
 
         // Verify KTX2 official magic identifier.
         let ktx2 = fs::read(out_a.join("atlas.ktx2")).expect("read atlas.ktx2");
