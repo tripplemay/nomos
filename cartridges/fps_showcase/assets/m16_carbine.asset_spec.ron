@@ -1,0 +1,87 @@
+(
+    asset_id: "m16_carbine_10cm_v1",
+    prefab_uri: ("cas://fps_showcase/weapons/m16_carbine_10cm_v1"),
+    pipeline: HardSurfaceBlenderGeoNodes,
+    commercial_fallback: None,
+    bounds_um: (
+        min_um: (-35000, -130000, -520000),
+        max_um: (35000, 90000, 320000),
+    ),
+    walkway_clearance_um: 0,
+    sockets: {
+        "charging_handle_latch": (
+            name: "charging_handle_latch",
+            local_offset_um: (0, 56000, 115000),
+            local_yaw_micro_rad: 0,
+        ),
+        "grip_primary": (
+            name: "grip_primary",
+            local_offset_um: (0, -105000, 145000),
+            local_yaw_micro_rad: 0,
+        ),
+        "magazine_well": (
+            name: "magazine_well",
+            local_offset_um: (0, -65000, -60000),
+            local_yaw_micro_rad: 0,
+        ),
+        "muzzle_brake": (
+            name: "muzzle_brake",
+            local_offset_um: (0, 18000, -520000),
+            local_yaw_micro_rad: 0,
+        ),
+        "optic_rail": (
+            name: "optic_rail",
+            local_offset_um: (0, 72000, 20000),
+            local_yaw_micro_rad: 0,
+        ),
+    },
+    collider: Box(
+        half_extents_um: (35000, 110000, 420000),
+    ),
+    rigging: MechanicalMagicArticulate,
+    joint_constraints: [
+        (
+            joint_name: "charging_handle_latch",
+            axis: YawY,
+            min_millidegrees: 0,
+            max_millidegrees: 35000,
+        ),
+        (
+            joint_name: "charging_handle_carrier",
+            axis: PitchX,
+            min_millidegrees: 0,
+            max_millidegrees: 18000,
+        ),
+        (
+            joint_name: "magazine_catch",
+            axis: PitchX,
+            min_millidegrees: -20000,
+            max_millidegrees: 0,
+        ),
+        (
+            joint_name: "magazine_body",
+            axis: PitchX,
+            min_millidegrees: -30000,
+            max_millidegrees: 0,
+        ),
+        (
+            joint_name: "fire_selector",
+            axis: PitchX,
+            min_millidegrees: -90000,
+            max_millidegrees: 90000,
+        ),
+    ],
+    audio2face_blendshapes: false,
+    style_bible: (
+        microsurface_tier: CloseUp10Cm8K,
+        require_delighted_albedo: true,
+        metallic_range_permille: (40, 960),
+        roughness_range_permille: (160, 780),
+    ),
+    default_fields: {
+        "barrel_length_um": IntMicrometers(368000),
+        "caliber": Symbol("5_56x45mm_nato"),
+        "charging_travel_max_um": IntMicrometers(78000),
+        "mass_grams": Int(3120),
+    },
+)

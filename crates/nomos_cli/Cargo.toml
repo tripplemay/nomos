@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "Nomos unified engine CLI (`nomos`): doctor determinism self-check, architecture info, dev, and cook."
+description = "Nomos unified engine CLI (`nomos`): 12-check doctor, info, resolve, parity, dev, inspect, cook, qc, and net-range."
 
 [[bin]]
 name = "nomos"

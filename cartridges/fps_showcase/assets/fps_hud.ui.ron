@@ -1,0 +1,130 @@
+UiDocument(
+    schema_version: 1,
+    title: "Nomos Cross-Perspective FPS Showcase HUD",
+    root: UiNodeSpec(
+        id: "fps_hud_root",
+        som_badge_id: 1,
+        style: UiStyleSpec(
+            display: Flex,
+            width: Px(1280.0),
+            height: Px(720.0),
+            padding: UiEdges(left: 24.0, right: 24.0, top: 20.0, bottom: 20.0),
+            gap_y: 16.0,
+            flex_direction: Column,
+        ),
+        children: [
+            UiNodeSpec(
+                id: "showcase_header_banner",
+                som_badge_id: 2,
+                text: Some("NOMOS 跨视角验证 · 5000km LWC"),
+                font_size_px: 18,
+                style: UiStyleSpec(
+                    width: Px(640.0),
+                    height: Px(44.0),
+                    padding: UiEdges(left: 12.0, right: 12.0, top: 8.0, bottom: 8.0),
+                ),
+            ),
+            UiNodeSpec(
+                id: "telemetry_strip",
+                som_badge_id: 3,
+                style: UiStyleSpec(
+                    display: Flex,
+                    width: Px(960.0),
+                    height: Px(44.0),
+                    gap_x: 16.0,
+                    flex_direction: Row,
+                ),
+                children: [
+                    UiNodeSpec(
+                        id: "lwc_coord_readout",
+                        som_badge_id: 4,
+                        text: Some("LWC 5000km | 10cm 8K"),
+                        font_size_px: 14,
+                        style: UiStyleSpec(
+                            width: Px(320.0),
+                            height: Px(40.0),
+                            padding: UiEdges(left: 10.0, right: 10.0, top: 8.0, bottom: 8.0),
+                        ),
+                    ),
+                    UiNodeSpec(
+                        id: "carbine_status",
+                        som_badge_id: 5,
+                        text: Some("M16 卡宾枪 · 30/30"),
+                        font_size_px: 14,
+                        style: UiStyleSpec(
+                            width: Px(300.0),
+                            height: Px(40.0),
+                            padding: UiEdges(left: 10.0, right: 10.0, top: 8.0, bottom: 8.0),
+                        ),
+                    ),
+                    UiNodeSpec(
+                        id: "mount_gait_status",
+                        som_badge_id: 6,
+                        text: Some("宋代战马 · GALLOP"),
+                        font_size_px: 14,
+                        style: UiStyleSpec(
+                            width: Px(300.0),
+                            height: Px(40.0),
+                            padding: UiEdges(left: 10.0, right: 10.0, top: 8.0, bottom: 8.0),
+                        ),
+                    ),
+                ],
+            ),
+            UiNodeSpec(
+                id: "perspective_action_grid",
+                som_badge_id: 7,
+                style: UiStyleSpec(
+                    display: Grid,
+                    width: Px(560.0),
+                    height: Px(128.0),
+                    gap_x: 16.0,
+                    gap_y: 16.0,
+                    grid_cols: Some(2),
+                    grid_rows: Some(2),
+                ),
+                children: [
+                    UiNodeSpec(
+                        id: "btn_fps_inspect",
+                        som_badge_id: 10,
+                        text: Some("10cm 检视 M16"),
+                        font_size_px: 16,
+                        focusable: true,
+                        style: UiStyleSpec(
+                            padding: UiEdges(left: 12.0, right: 12.0, top: 8.0, bottom: 8.0),
+                        ),
+                    ),
+                    UiNodeSpec(
+                        id: "btn_rack_bolt",
+                        som_badge_id: 11,
+                        text: Some("拉动拉机柄"),
+                        font_size_px: 16,
+                        focusable: true,
+                        style: UiStyleSpec(
+                            padding: UiEdges(left: 12.0, right: 12.0, top: 8.0, bottom: 8.0),
+                        ),
+                    ),
+                    UiNodeSpec(
+                        id: "btn_dialogue_scrub",
+                        som_badge_id: 12,
+                        text: Some("52维面部对白"),
+                        font_size_px: 16,
+                        focusable: true,
+                        style: UiStyleSpec(
+                            padding: UiEdges(left: 12.0, right: 12.0, top: 8.0, bottom: 8.0),
+                        ),
+                    ),
+                    UiNodeSpec(
+                        id: "btn_warhorse_gallop",
+                        som_badge_id: 13,
+                        text: Some("战马驰骋视角"),
+                        font_size_px: 16,
+                        focusable: true,
+                        style: UiStyleSpec(
+                            padding: UiEdges(left: 12.0, right: 12.0, top: 8.0, bottom: 8.0),
+                        ),
+                    ),
+                ],
+            ),
+        ],
+    ),
+)

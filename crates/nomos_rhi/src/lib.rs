@@ -16,6 +16,7 @@ pub mod backend_wgpu;
 pub mod distill;
 pub mod graph;
 pub mod meshlet;
+pub mod plugins;
 pub mod rayquery_gi;
 pub mod scene_renderer;
 pub mod shader;
@@ -50,6 +51,7 @@ pub use meshlet::{
     SvtPageHandle, SvtPageKey, CLUSTER_BLAS_STREAM_RADIUS_M, MAX_MESHLET_TRIANGLES,
     MAX_MESHLET_VERTICES,
 };
+pub use plugins::*;
 pub use rayquery_gi::{
     sh_basis_l2, GiBoxPrimitive, GiPointLightDesc, GiRayHit, MetalFxUnifiedDenoiser,
     NeuralRadianceCacheConfig, NrcWeightPrecision, NrdReblurFsr4, RayQueryGiSolver, ShProbeCell,

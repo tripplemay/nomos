@@ -19,6 +19,7 @@ members = [
     "crates/nomos_mcp",
     "crates/nomos_cli",
     "cartridges/tactical_stealth",
+    "cartridges/fps_showcase",
     "tools/wasm_parity_guest",
 ]
 

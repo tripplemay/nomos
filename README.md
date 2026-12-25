@@ -2,106 +2,138 @@
 
 > *“不以规矩，不能成方圆；先立天律，而后万物生。”*
 
-**Nomos（矩度）** 是一款基于 **Rust + Slang** 构建的通用次世代 **AI-Native 3D 游戏引擎**。引擎以**微米定点大世界坐标**与**双域比特级确定性微内核**为基石，原生支持任意镜头视角（10cm 贴脸 FPS、越肩 3A 动作、俯仰立体战术、自由飞行）、单机与服务器权威多人联机同源运行，并面向 **macOS (Metal 4/3)**、**Windows (Vulkan 1.4)** 旗舰光追双端与 **WebGPU（`<25MB` 即点即玩同源蒸馏）** 三端交付。
+**Nomos（矩度）** 是一款基于 **Rust + Slang** 构建的通用次世代 **AI-Native 3D 游戏引擎**。引擎以**微米定点大世界坐标**与**双域比特级确定性微内核**为基石，原生支持任意镜头视角（10cm 贴脸 FPS、越肩 3A 动作、俯仰立体战术、自由飞行）、单机与服务器权威多人联机同源运行，并完成 **macOS (Metal 4/3)**、**Windows (Vulkan 1.4)** 旗舰光追双端与 **WebGPU（`<25MB` 即点即玩同源蒸馏）** 三端交付闭环。
 
-仓库内置第一方试金石标杆卡带 **《清河寨：1122》**（`cartridges/tactical_stealth`，包名 `cartridge_tactical_stealth`），以可插拔品类卡带形态验证写实立体箱庭实时战术潜行与军工经营玩法，确保 `crates/nomos_*` 引擎内核保持 **100% 零品类耦合与零反向依赖**。
+仓库内置 **17 个通用微内核 Crates + 2 个可插拔跨品类试金石卡带**：
+1. **《清河寨：1122》**（`cartridges/tactical_stealth`，包名 `cartridge_tactical_stealth`）：写实立体箱庭实时战术潜行、视野互锁图、屋顶剖面无漏光与军工经营卡带；
+2. **FPS / 越肩跨视角技术验证切片**（`cartridges/fps_showcase`，包名 `cartridge_fps_showcase`）：5,000km LWC 10cm 贴脸枪械检视、52-Blendshape `.timeline.ron` 对话过场与四足战马 `MotionMatching + KCC` 奔跑切片。
 
----
-
-## 五大核心护城河
-
-1. **微米定点大世界与双域确定性防火墙 (`nomos_core` / `nomos_ecs`)**
-   - 全引擎统一权威坐标 `WorldPos(I64Vec3)`（64 位有符号整数微米定点，`1 unit = 1 μm`，右手系 `+Y` Up, `-Z` Forward），覆盖 $\pm 92$ 亿公里恒定 $1\,\mu\text{m}$ 精度，渲染端经 `i128` 相机相对减法彻底消除浮点抖动。
-   - 编译期严格隔离 **`SimWorld`（跨端比特级确定性权威逻辑核）** 与 **`PresentationWorld`（单向只读视图 `SimWorldView` 驱动的表现层特效/插帧）**，并通过 SoA `DirtyBitset` 实现零帧延迟增量同步。
-2. **Slang 统一光追与 `<8,000` 行极薄双轨 RHI (`nomos_rhi`)**
-   - 全引擎光追锁定 `Compute + Inline RayQuery` 与 `IMaterialFetch` 接口，基于 Global-Barrier RenderGraph 驱动硬件 Mesh Shader 64-bit VisBuffer + `ReSTIR DI / 1–2 跳 ReSTIR PT`（直通 `MetalFX Unified Denoiser` 与 `DLSS 4 RR`），并支持一键烘焙蒸馏为 `<25MB` WebGPU 网页包。
-3. **语义关系空间 `RON` IR、倒置 WASM `<0.5s` 热更与 `3D-SoM` 视觉接地 (`nomos_world_ir` / `nomos_wasm_host` / `nomos_mcp`)**
-   - 摒弃手写裸四元数，采用 `PrefabRef("cas://...")` 差分覆写 + `PlacementExpr` 关系空间约束（`<15ms` 确定性求解生成 `.resolved.ron`）；
-   - 共享 SoA 页表倒置分配于宿主 `wasmtime::Memory` 线性空间，配合 `PodComponent` (`#[repr(C, align(8))]`)、Schema Diff 列迁移与 Wasmtime `Winch + Epoch Interruption` 实现 `<0.5s` 改字段不崩热重载；
-   - 提供 4 合 1 `3D-SoM`（去顶正交米制俯视图、`[#ID]` 徽章、穿模/悬空/堵路热力图、侧剖面标尺）与 `UI-SoM` 空间视觉闭环。
-4. **双模服务器权威网络与七大工业级底座 (`nomos_net` & Runtime Pillars)**
-   - `nomos_net` 同源封装 UDP + `WebTransport`，原生支持 **`ServerAuthoritative`（客户端贴身预测回滚、远端插值、250ms 延迟补偿、LWC/视线遮挡防 DMA 透视 AOI）** 与 **`DeterministicReplay`（单机确定性输入流回放）**。
-   - 直接集成工业界成熟开源底座：`oxijolt` (Jolt 确定性双精度物理与 `CharacterVirtual` KCC)、`ozz-animation-rs`、`taffy` + CJK SDF UI、`firewheel` + `Steam Audio` (`audionimbus`)、`rerecast` + `navmesh-rs` + `landmass`。
-5. **三层确定性验证门禁与 `CaMeL` 安全运行期 AI 导演**
-   - **L0** (`Kani` 纯整数/状态机形式化证明 + `Miri` 别名校验)、**L1**（禁 `unsafe`/禁 `HashMap`/禁系统时钟/禁隐式 FMA 收缩 + Native ARM64 vs WASM32 千帧 BLAKE3 哈希对拍）、**L2**（`proptest` 领域守恒律与研发期 64x 蒙特卡洛关卡定级）。
-   - 运行期 AI 导演遵循 DeepMind `CaMeL` 四闸防提示词注入隔离、五档显存硬封顶（`1 Token/帧` 限流 `<=1.5ms`）与幕前 `<15ms` 页式 CoW 轻验毒沙箱。
+两张卡带严格单向依赖 `crates/nomos_*`，确保引擎微内核保持 **100% 零品类耦合与零反向依赖**。
 
 ---
 
-## Workspace 目录拓扑结构
+## v2.0 全阶段里程碑交付总览（Phases 0–5, M1–M15 已全部达成）
 
-```text
-nomos/
-├── Cargo.toml                      # Workspace 根清单与全局确定性 Lints
-├── Nomos.toml                      # 引擎工程与运行目标配置清单
-├── clippy.toml                     # L1 确定性静态门禁（禁随机 HashMap / 系统时钟等）
-├── .cargo/config.toml              # Native & WASM32 确定性编译标志（禁硬件隐式 FMA 收缩）
-├── AGENTS.md                       # AI Coding Agent 核心工程宪章（必读硬性军规）
-├── CLAUDE.md                       # Claude Code 宪章入口指引
-├── docs/
-│   └── ARCHITECTURE_v2.md          # Nomos v2.0 正式架构宪章与 15 个月演进路线图
-├── skills/
-│   └── nomos-core/SKILL.md         # Agent 技能包：Crate 职责速查、确定性 SOP 与反模式表
-├── crates/                         # 通用次世代引擎微内核（17 Crates，零品类耦合）
-│   ├── nomos_core/                 # WorldPos(I64Vec3) 微米定点、CellId、Tick 与确定性数学核
-│   ├── nomos_ecs/                  # SimWorld -> PresentationWorld 单向防火墙、EntityId、PodComponent、DirtyBitset
-│   ├── nomos_world_ir/             # PrefabRef 差分覆写、PlacementExpr 关系空间约束与 .resolved.ron
-│   ├── nomos_wasm_host/            # 宿主倒置 wasmtime::Memory POD SoA、Schema Diff 与 Winch/Epoch 热更
-│   ├── nomos_physics/              # 确定性双精度物理抽象（对接 oxijolt / parry3d）
-│   ├── nomos_character/            # CharacterVirtual KCC 角色控制器与四类通用防穿墙相机
-│   ├── nomos_net/                  # 双模网络内核（ServerAuthoritative / DeterministicReplay）与 WorldPatchTransaction
-│   ├── nomos_rhi/                  # Slang 统一着色器契约与 <8k 行 Global-Barrier 双轨 RenderGraph
-│   ├── nomos_anim/                 # 骨骼分层混合、IK 与 CPU 确定性 Motion Matching (.animgraph.ron)
-│   ├── nomos_sequencer/            # 多轨过场与时间轴确定性编排器 (.timeline.ron)
-│   ├── nomos_ui/                   # taffy Flexbox/Grid + CJK 动态 SDF 字形图集与焦点导航 (.ui.ron)
-│   ├── nomos_audio/                # firewheel 音频总线 (.audio_bus.ron) 与物理声学遮挡接口
-│   ├── nomos_input/                # ActionMap (.input.ron) 与 120ms 预缓冲量化确定性输入
-│   ├── nomos_nav/                  # 动态体素导航网格 (rerecast / navmesh-rs) 与人群避障 (landmass)
-│   ├── nomos_save/                 # 流式区块 Physics Readiness Gate 防坠落状态机与存档 Schema 迁移器
-│   ├── nomos_mcp/                  # 研发期 4合1 3D-SoM / UI-SoM 空间视觉接地与性能剖析服务
-│   └── nomos_cli/                  # 引擎命令行入口（二进制 `nomos`：doctor / info / dev / cook）
-└── cartridges/                     # 可插拔品类卡带层（单向依赖 crates/nomos_*）
-    └── tactical_stealth/           # 1号标杆卡带 `cartridge_tactical_stealth`：《清河寨：1122》
-```
+| 阶段 | 里程碑 | 状态 | 核心交付与实证成果 |
+| :---: | :---: | :---: | :--- |
+| **Phase 0** | Week 1 点火 | **DELIVERED** | `WorldPos(I64Vec3)` + `i128` LWC 转换、`SimWorld -> PresentationWorld` 单向防火墙、L0/L1 确定性门禁、Slang `IMaterialFetch` Metal+WebGPU 双轨首帧、宿主 `wasmtime::Memory` 倒置 SoA + Schema Diff + `Winch/Epoch`、4 合 1 `3D-SoM` / `UI-SoM` 与射线框选桥。 |
+| **Phase 1** | M1–M3 | **DELIVERED** | 17 微内核运行底座全面贯通（`oxijolt` 双精度确定性物理、`CharacterVirtual` KCC 与四类相机、`nomos_anim`/`nomos_sequencer`/`nomos_ui`/`nomos_audio`/`nomos_input`/`nomos_nav`）、Native ARM64 vs `wasm32` 千帧 BLAKE3 100% 对拍（`nomos parity`）、`<500ms` 热重载（`nomos dev`）及 1 号卡带《清河寨：1122》白盒与 L2 64x 蒙特卡洛定级。 |
+| **Phase 2** | M4–M6 | **DELIVERED** | macOS Metal 4/3 微多边形与内联光追管线（`64v/124t` Meshlets + `LockBorder` + `30m` 簇 BLAS + `ASTC SVT` 环形池 + `MTLResidencySet` + `Compute + Inline RayQuery` `ReSTIR DI / 1–2 跳 PT` + `WorldSpaceSpatialHashSh` + `<=64MB` Tier-S `NRC` + 屋顶剖面 `0.0` 日光漏光 + 6-Buffer `TemporalReconstructionBridge` / `MetalFX Unified Denoiser`）及 `<25MB` 同源 WebGPU 蒸馏器（`nomos cook`）。 |
+| **Phase 3** | M7–M9 | **DELIVERED** | Windows **Vulkan 1.4** 旗舰轨道（`VK_KHR_ray_query`、`VK_EXT_descriptor_buffer`、`VK_EXT_mesh_shader`、`VK_NV_cluster_acceleration_structure` `CLAS`、`VK_KHR_synchronization2`、SPIR-V `0x07230203` 校验、`DLSS 4 RR + MFG` / `NRD ReBLUR + FSR 4`）、Steam Audio 声学遮挡衍射接口、以及 `120ms RTT + 3% 丢包` 弱网双人联机靶场（Jolt 回滚、250ms 延迟补偿、隔墙 `0` 坐标泄露防 DMA 透视 AOI、中途秒进快照、`T+30` 原子补丁与 `DeterministicReplay` 比特级回放，`nomos net-range`）。 |
+| **Phase 4** | M10–M12 | **DELIVERED** | 2026 神经符号 3D 资产契约 `asset_spec.ron`（`validate_asset_spec`）、3 阶段无头审片室质检门禁 `StudioQcGate`（微米水密/Socket 合约、8 方位极端姿态蒙皮拉伸检查、3 光照掠射角 PBR 转盘与 `studio_qc_turntable.png` 输出，`nomos qc`），以及 2 号跨视角标杆卡带 `cartridge_fps_showcase`。 |
+| **Phase 5** | M13–M15 | **DELIVERED** | 服务端权威运行期 AI 导演（DeepMind `CaMeL` 四闸防注入、`<15MB` 三层因果记忆账本、`<15ms` `nomos_nav` 页式 CoW 验毒 + `0ms` 离线降级、五档显存仲裁 `1 Token/帧 <= 1.5ms`）、非阻塞可选增益插件（`>=100m` 天际线 `Relightable 2DGS` + 代理底网、Tier-S `NTC` / `Neural Materials` 在 8GB/WebGPU/移动端硬锁 `0 MB`）、流式防坠落 `StreamingChunkManager`、存档 `v1 -> v3` 链式迁移器、`TimeTravelRecorder` 比特级回溯、`12/12` `nomos doctor` 全栈自检与开源 `SKILL.md` 开发者生态。 |
 
 ---
 
-## macOS 快速构建与自检
+## `17 + 2` 微内核与可插拔卡带架构表
+
+**依赖铁律**：`cartridges/*` $\rightarrow$ `crates/nomos_*`（严格单向 DAG，`crates/nomos_*` 绝对禁止反向依赖任何卡带或 `tools/*`）。
+
+| # | 包名 / Crate | 路径 | 层次 | WASM32 | 核心职责与标志性契约 |
+| :-: | :--- | :--- | :--- | :-: | :--- |
+| 01 | **`nomos_core`** | `crates/nomos_core` | 微内核 | 必过 | `WorldPos(I64Vec3)`（1 μm 右手系 `+Y` Up, `-Z` Forward）、`CellId`（`div_euclid(64m)`）、`i128` 相机相对矩阵、`Tick(u64)`、`DetMath`（`libm`）、`Kani` 整数证明。 |
+| 02 | **`nomos_ecs`** | `crates/nomos_ecs` | 微内核 | 必过 | `SimWorld`（`#![forbid(unsafe_code)]`）、世代 `EntityId`、`PodComponent`（`#[repr(C, align(8))]`）、`DirtyBitset`、`SimWorldView` $\rightarrow$ `PresentationWorld` 单向只读防火墙。 |
+| 03 | **`nomos_world_ir`** | `crates/nomos_world_ir` | 微内核 | 必过 | `PrefabRef("cas://...")` 差分覆写、`PlacementExpr` 关系空间约束 `<15ms` 求解 $\rightarrow$ `.resolved.ron`、`asset_spec.ron` 资产编译契约校验（`validate_asset_spec`）。 |
+| 04 | **`nomos_physics`** | `crates/nomos_physics` | 微内核 | 必过 | `oxijolt`（`JPH_CROSS_PLATFORM_DETERMINISTIC` + `JPH_DOUBLE_PRECISION`）刚体/胶囊体/射线确定性排序、回滚状态快照与千帧 Native vs WASM32 对拍场景。 |
+| 05 | **`nomos_character`** | `crates/nomos_character` | 微内核 | 必过 | `JoltKccWorld`（`CharacterVirtual` KCC 上坡/越障）及 4 类通用相机（`FirstPersonRig`、`OverTheShoulderRig` 弹簧臂防穿墙、战术俯仰、自由飞行）。 |
+| 06 | **`nomos_net`** | `crates/nomos_net` | 微内核 | 必过 | `NetMode::{ServerAuthoritative, DeterministicReplay}`、弱网仿真（`120ms/3%`）、预测回滚、250ms 延迟补偿、防 DMA 透视 AOI、`T+30` `WorldPatchTransaction`、DeepMind `CaMeL` 四闸运行期 AI 导演与五档显存仲裁。 |
+| 07 | **`nomos_rhi`** | `crates/nomos_rhi` | 图形内核 | Host/Web | `<8,000` LoC 极薄 Global-Barrier RHI：Slang `IMaterialFetch` 三端编译（MSL/WGSL/SPIR-V `0x07230203`）、Metal 4/3 + Vulkan 1.4 (`CLAS`/`DLSS 4 RR`/`NRD`) + WebGPU `<25MB` 蒸馏器、`64v/124t` Meshlets、`RayQueryGiSolver` + 屋顶剖面零漏光、`Relightable 2DGS` 与 Tier-S `NTC` 插件契约。 |
+| 08 | **`nomos_wasm_host`** | `crates/nomos_wasm_host` | 宿主运行时 | Host | 宿主倒置 `wasmtime::Memory` 32 位线性 POD SoA 页表、Schema Hash 列投影自动迁移、`Winch + Epoch Interruption` `<0.5s` 保状态热更与 `WasmParityRunner`。 |
+| 09 | **`nomos_anim`** | `crates/nomos_anim` | 运行支柱 | 必过 | 骨骼分层混合、IK、CPU 确定性 `MotionMatchingDatabase`、52 通道 `FacialBlendshapeWeights`（ARKit / Audio2Face-3D）与表现域 `SpringBoneChain`。 |
+| 10 | **`nomos_sequencer`** | `crates/nomos_sequencer` | 运行支柱 | 必过 | 多轨确定性过场与时间轴编排器（`.timeline.ron`、`TimelineDocument` / `TimelinePlayer`），支持任意 Tick 精确触发与无损回溯。 |
+| 11 | **`nomos_ui`** | `crates/nomos_ui` | 运行支柱 | 必过 | `taffy` Flexbox/Grid 布局、增量 CJK SDF 字形图集、手柄/键盘焦点导航树（`.ui.ron`）与 `UI-SoM` 溢出/焦点可达性校验。 |
+| 12 | **`nomos_audio`** | `crates/nomos_audio` | 运行支柱 | 必过 | 确定性音频总线（`.audio_bus.ron`）、物理声学遮挡/衍射与 Steam Audio (`audionimbus`) 路由契约。 |
+| 13 | **`nomos_input`** | `crates/nomos_input` | 运行支柱 | 必过 | `.input.ron` `ActionMap` 映射与 `120ms` 预缓冲量化确定性输入帧队列。 |
+| 14 | **`nomos_nav`** | `crates/nomos_nav` | 运行支柱 | 必过 | 确定性体素导航网格、`DynamicTileCache`（`<2ms` 动态障碍）、人群避障及 `<15ms` 页式 CoW 走廊连通性验毒沙箱。 |
+| 15 | **`nomos_save`** | `crates/nomos_save` | 运行支柱 | 必过 | `StreamingChunkManager` 防坠落 `PhysicsReadinessGate`、`SaveMigrationRegistry`（BLAKE3 校验 + `v1 -> v3` 链式迁移）与 `TimeTravelRecorder` 比特级时间旅行调试器。 |
+| 16 | **`nomos_mcp`** | `crates/nomos_mcp` | AI 视觉接地 | Host | 4 合 1 `3D-SoM`（`inspect_scene`）、`UI-SoM`（`inspect_ui`）、空格暂停射线框选锚点桥与 3 阶段无头审片室 `StudioQcGate`（`studio_qc_turntable.png`）。 |
+| 17 | **`nomos_cli`** | `crates/nomos_cli` | 统一 CLI | Host | 二进制 `nomos`：整合 `doctor`（12 项自检）、`info`、`resolve`、`parity`、`dev`、`inspect`、`cook`、`qc`、`net-range`。 |
+| C1 | **`cartridge_tactical_stealth`** | `cartridges/tactical_stealth` | 标杆卡带 #1 | 必过 | 《清河寨：1122》：宋代清河驿夜袭关系空间场景、视野互锁图、屋顶剖面双掩码、L2 弹药守恒律与 64x 蒙特卡洛关卡定级。 |
+| C2 | **`cartridge_fps_showcase`** | `cartridges/fps_showcase` | 标杆卡带 #2 | 必过 | 跨视角通用性切片：5,000km LWC 10cm 贴脸枪械检视（`asset_spec.ron`）、52 表情 `.timeline.ron` 对话过场、四足战马奔跑（`MotionMatching` + KCC + 弹簧臂 + 表现域 `SpringBoneChain`）与 `.ui.ron` HUD。 |
+
+> 另含独立交叉编译测试探针 `tools/wasm_parity_guest`（编译为 `wasm32-unknown-unknown`，供 `nomos parity` 与 `nomos cook` 自动挂载）。
+
+---
+
+## `nomos` 统一命令行矩阵
+
+| 命令 | 用法与默认参数 | 核心功能与输出产物 |
+| :--- | :--- | :--- |
+| **`nomos doctor`** | `cargo run -p nomos_cli -- doctor` | 执行全部 **12/12** 引擎微内核确定性、物理回滚、双轨渲染、WASM SoA、3D-SoM、RayQuery GI/Vulkan 1.4/2DGS/NTC、WebGPU `<25MB` 蒸馏、弱网/CaMeL AI、流式门禁/存档 v1->v3/时间旅行/Studio QC 自检。 |
+| **`nomos info`** | `cargo run -p nomos_cli -- info` | 输出 Nomos v2.0 架构版本、微米坐标定律、双域防火墙、三端图形契约、Phase 5 增益插件与 17 微内核拓扑清单。 |
+| **`nomos resolve`** | `cargo run -p nomos_cli -- resolve <scene_dir>` | 对目录式 `.ron` 场景执行关系空间约束确定性求解，写出并哈希校验 `scene.resolved.ron`。 |
+| **`nomos parity`** | `cargo run -p nomos_cli -- parity [--wasm <p>] [--seed <n>]` | 运行 1,000-Tick Native ARM64 vs `wasm32`（Wasmtime Cranelift）双端物理+ECS BLAKE3 状态树逐比特对拍。 |
+| **`nomos dev`** | `cargo run -p nomos_cli -- dev [--once \| --smoke-hot-reload]` | 启动 `<500ms` 实时 `.slang` / `.ron` 热重载 Metal + WebGPU 双轨渲染预览循环及自动化热更冒烟校验。 |
+| **`nomos inspect`** | `cargo run -p nomos_cli -- inspect [--scene <dir>] [--out <dir>] [--size <WxH>]` | 生成 4 合 1 `3D-SoM` 诊断拼图（默认 `target/nomos_preview/som/som_4in1_panel.png`）与 `spatial_hypergraph.json`。 |
+| **`nomos cook`** | `cargo run -p nomos_cli -- cook [--scene <dir>] [--out <dir>] [--wasm <path>]` | 运行同源 WebGPU `<25 MiB` 蒸馏管线（默认输出 `target/nomos_web_dist/`：`probes.sh.bin`、`meshlets.bin`、`atlas.ktx2`、`scene.resolved.ron`、`index.html`、`manifest.json` 及自动检测挂载的 `.wasm`），打印逐文件字节占比与 `bundle_blake3`。 |
+| **`nomos qc`** | `cargo run -p nomos_cli -- qc [--out <dir>]` | 运行 3 阶段无头审片室 `StudioQcGate` 自测，输出 Stage 1 水密/微米/Socket、Stage 2 8 相机极端姿态拉伸、Stage 3 3 光照掠射角 PBR 与 `target/nomos_preview/studio_qc/studio_qc_turntable.png`。 |
+| **`nomos net-range`** | `cargo run -p nomos_cli -- net-range` | 同步运行 `120ms RTT + 3% 丢包` 双人联机靶场（回滚/250ms 延迟补偿/零隔墙泄露/`T+30`/回放）与 DeepMind `CaMeL` 四闸安全+五档显存审计。 |
+
+---
+
+## 可复现全栈验证指南
 
 ### 1. 工具链准备
-
-确保已安装最新 `stable` Rust 工具链及 `wasm32-unknown-unknown` 交叉编译目标：
 
 ```bash
 rustup target add wasm32-unknown-unknown
 rustup component add clippy rustfmt
 ```
 
-> **外置固态盘提示**：若工作区挂载于 macOS 外置磁盘（如 `/Volumes/ORICO/project/nomos`），构建或提交前可执行 `dot_clean -m /Volumes/ORICO/project/nomos` 清理 macOS 生成的 `._*` AppleDouble 元数据文件。
+> **macOS 外置磁盘提示**：若工作区位于外置卷（如 `/Volumes/ORICO/project/nomos`），构建或验证前请先清理 macOS AppleDouble 元数据文件：
+> `dot_clean -m /Volumes/ORICO/project/nomos`
 
-### 2. 引擎自检与全量验证闭环
+### 2. 一键全量测试、L1 静态门禁与 WASM32 跨端编译
 
 ```bash
-# 运行引擎环境、确定性契约与子系统健康度自检
-cargo run -p nomos_cli -- doctor
-
-# 查看引擎版本与架构模块拓扑摘要
-cargo run -p nomos_cli -- info
-
-# 运行全工作区单元测试与确定性不变量测试
+# 1. 全工作区单元测试、确定性不变量测试与两张卡带验证
 cargo test --workspace
 
-# 执行 L1 静态确定性门禁检查（零警告通过）
+# 2. L1 静态确定性门禁（零警告、零 HashMap/Instant/裸硬件三角函数）
 cargo clippy --workspace --all-targets -- -D warnings
 
-# 验证核心逻辑核与品类卡带的 WASM32 跨端同源编译
-cargo check -p nomos_core -p nomos_ecs -p nomos_world_ir -p cartridge_tactical_stealth --target wasm32-unknown-unknown
+# 3. 13 个跨端微内核 Crate + 2 张可插拔卡带的 WASM32 交叉编译门禁
+cargo check \
+  -p nomos_core -p nomos_ecs -p nomos_world_ir -p nomos_physics \
+  -p nomos_character -p nomos_net -p nomos_input -p nomos_ui \
+  -p nomos_audio -p nomos_nav -p nomos_anim -p nomos_sequencer -p nomos_save \
+  -p cartridge_tactical_stealth -p cartridge_fps_showcase \
+  --target wasm32-unknown-unknown
+
+# 4. 编译 32 位 WASM 对拍与 WebGPU 蒸馏访客模块
+cargo build -p wasm_parity_guest --target wasm32-unknown-unknown
+```
+
+### 3. 全量 CLI 端到端交付验收
+
+```bash
+# 12/12 微内核全栈确定性自检
+cargo run -p nomos_cli -- doctor
+
+# 1,000-Tick Native ARM64 vs WASM32 BLAKE3 比特级一致对拍
+cargo run -p nomos_cli -- parity
+
+# Metal + WebGPU 双轨首帧与 <500ms 热重载冒烟测试
+cargo run -p nomos_cli -- dev --once
+cargo run -p nomos_cli -- dev --smoke-hot-reload
+
+# 4 合 1 3D-SoM 视觉接地诊断面板（输出 target/nomos_preview/som/som_4in1_panel.png）
+cargo run -p nomos_cli -- inspect
+
+# WebGPU <25 MiB 即点即玩同源蒸馏包（输出 target/nomos_web_dist/manifest.json & index.html）
+cargo run -p nomos_cli -- cook
+
+# 3 阶段无头审片室质检门禁（输出 target/nomos_preview/studio_qc/studio_qc_turntable.png）
+cargo run -p nomos_cli -- qc
+
+# 120ms/3% 弱网双人联机靶场 + DeepMind CaMeL 运行期 AI 导演安全审计
+cargo run -p nomos_cli -- net-range
 ```
 
 ---
 
 ## 核心文档导航
 
-- **[架构宪章 (`docs/ARCHITECTURE_v2.md`)](./docs/ARCHITECTURE_v2.md)**：完整的双态闭环架构图、9 大核心架构铁律、15 个月演进路线图与首周点火清单。
+- **[架构宪章 (`docs/ARCHITECTURE_v2.md`)](./docs/ARCHITECTURE_v2.md)**：完整的双态闭环架构图、9 大核心架构铁律与 M1–M15 五阶段演进设计。
 - **[AI Agent 军规 (`AGENTS.md`)](./AGENTS.md)**：进入本仓库协作的 AI Coding Agent 必须遵守的空间坐标、双域防火墙、L1 确定性禁令与验证闭环。
-- **[引擎核心技能包 (`skills/nomos-core/SKILL.md`)](./skills/nomos-core/SKILL.md)**：17+1 Crate 职责速查表、跨端确定性开发 SOP 与常见反模式对照表。
+- **[引擎核心技能包 (`skills/nomos-core/SKILL.md`)](./skills/nomos-core/SKILL.md)**：`17 + 2` Crate 职责速查表、Phase 2–5 生产级契约手册、跨端确定性 SOP 与常见反模式对照表。

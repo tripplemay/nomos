@@ -4,7 +4,9 @@
 //! Zero reverse dependency on `cartridges/*` or `tools/*`: `nomos_cli` verifies and drives
 //! universal `nomos_*` microkernel subsystems only.
 
+mod commands;
 mod dev;
+mod doctor_ext;
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -85,10 +87,9 @@ fn main() -> ExitCode {
         "parity" => run_parity(&args[1..]),
         "inspect" => run_inspect(&args[1..]),
         "dev" => dev::run_dev(&args[1..]),
-        "cook" => {
-            println!("[nomos cook] WebGPU <25MB 同源蒸馏管线 scheduled for Phase 2 (M4-M6).");
-            ExitCode::SUCCESS
-        }
+        "cook" => commands::run_cook(&args[1..]),
+        "qc" => commands::run_qc(&args[1..]),
+        "net-range" => commands::run_net_range(&args[1..]),
         "--help" | "-h" | "help" => {
             print_help();
             ExitCode::SUCCESS
@@ -108,14 +109,17 @@ fn print_help() {
     println!("  nomos <SUBCOMMAND> [OPTIONS]");
     println!();
     println!("SUBCOMMANDS:");
-    println!("  doctor                       Run 8 spatial, firewall, World IR, physics, RHI, WASM & SoM checks");
+    println!("  doctor                       Run all 12 spatial, firewall, RHI, WebGPU, Net, CaMeL, Save & QC checks");
     println!("  info                         Print architecture version, coordinate laws & 17-crate topology");
     println!("  resolve <scene_dir>          Resolve directory-based .ron scene into scene.resolved.ron");
     println!("  parity [--wasm <p>] [--seed <n>]  Verify 1,000-tick Native ARM64 vs WASM32 BLAKE3 parity");
     println!("  inspect [--scene <dir>] [--out <dir>] [--size <WxH>]");
     println!("                               Render 4-in-1 3D-SoM diagnostic panels & spatial_hypergraph.json");
     println!("  dev [--once|--smoke-hot-reload]  Live <500ms Slang/RON hot-reload Metal & WebGPU loop");
-    println!("  cook                         Distill flagship scene assets into <25MB WebGPU bundle (Phase 2 stub)");
+    println!("  cook [--scene <dir>] [--out <dir>] [--wasm <path>]");
+    println!("                               Distill scene into <25 MiB instant-play WebGPU bundle");
+    println!("  qc [--out <dir>]             Run 3-stage headless Studio QC gate & emit studio_qc_turntable.png");
+    println!("  net-range                    Run 120ms/3% weak-net 2P co-op range & DeepMind CaMeL AI audit");
     println!("  help                         Print this usage summary");
 }
 
@@ -143,10 +147,11 @@ fn print_info() {
         NetMode::DeterministicReplay
     );
     println!(
-        "  Ray Tracing Contract : {:?} | Cutaway Mask={:#04b}",
+        "  Ray Tracing Contract : {:?} | Cutaway Mask={:#04b} | Tri-Track Metal 4/3 + Vulkan 1.4 + WebGPU <25MB",
         RayQueryParadigm::ComputeInlineRayQuery,
         GeometryVisibilityMask::ROOF_CUTAWAY_NO_LEAK.0
     );
+    println!("  Phase 5 Gain Plugins : Relightable 2DGS (>=100m skyline + proxy mesh) | Tier-S NTC (>=16GB dGPU / >=24GB UMA)");
     println!(
         "  Microkernel Crates   : {} universal crates (0 reverse dependencies on cartridges/*)",
         KERNEL_CRATES.len()
@@ -509,10 +514,10 @@ fn run_inspect(args: &[String]) -> ExitCode {
     ExitCode::SUCCESS
 }
 
-struct CheckOutcome {
-    name: &'static str,
-    passed: bool,
-    detail: String,
+pub(crate) struct CheckOutcome {
+    pub(crate) name: &'static str,
+    pub(crate) passed: bool,
+    pub(crate) detail: String,
 }
 
 fn run_doctor() -> ExitCode {
@@ -529,26 +534,35 @@ fn run_doctor() -> ExitCode {
         check_slang_render_graph_dual_track(),
         check_wasm_inverted_soa_and_schema_diff(),
         check_som_ui_and_raycast_bridge(),
+        doctor_ext::check_rayquery_gi_cutaway_vulkan_and_plugins(),
+        doctor_ext::check_webgpu_distiller_and_meshlets(),
+        doctor_ext::check_weak_net_anti_wallhack_and_camel(),
+        doctor_ext::check_streaming_save_v3_timetravel_and_studio_qc(),
     ];
 
-    let mut all_passed = true;
+    let mut passed_count = 0usize;
     for item in &checks {
         let badge = if item.passed { "[PASS]" } else { "[FAIL]" };
-        if !item.passed {
-            all_passed = false;
+        if item.passed {
+            passed_count += 1;
         }
-        println!("  {badge} {:<42} :: {}", item.name, item.detail);
+        println!("  {badge} {:<48} :: {}", item.name, item.detail);
     }
 
     println!("----------------------------------------------------------------");
-    if all_passed {
+    if passed_count == checks.len() {
         println!(
-            "  VERDICT: ALL {} SELF-CHECKS PASSED — Nomos Microkernel Ready for Ignition.",
+            "  VERDICT: ALL {}/{} SELF-CHECKS PASSED — Nomos Microkernel Ready for Ignition.",
+            passed_count,
             checks.len()
         );
         ExitCode::SUCCESS
     } else {
-        eprintln!("  VERDICT: DOCTOR SELF-CHECK FAILED.");
+        eprintln!(
+            "  VERDICT: DOCTOR SELF-CHECK FAILED ({}/{} PASSED).",
+            passed_count,
+            checks.len()
+        );
         ExitCode::FAILURE
     }
 }
@@ -1228,14 +1242,28 @@ mod tests {
 
     #[test]
     fn all_doctor_checks_pass() {
-        assert!(check_world_pos_and_lwc().passed);
-        assert!(check_dual_domain_firewall_and_blake3().passed);
-        assert!(check_world_ir_relational_solver().passed);
-        assert!(check_deterministic_math_and_net_contracts().passed);
-        assert!(check_oxijolt_physics_and_rollback().passed);
-        assert!(check_slang_render_graph_dual_track().passed);
-        assert!(check_wasm_inverted_soa_and_schema_diff().passed);
-        assert!(check_som_ui_and_raycast_bridge().passed);
+        let checks = [
+            check_world_pos_and_lwc(),
+            check_dual_domain_firewall_and_blake3(),
+            check_world_ir_relational_solver(),
+            check_deterministic_math_and_net_contracts(),
+            check_oxijolt_physics_and_rollback(),
+            check_slang_render_graph_dual_track(),
+            check_wasm_inverted_soa_and_schema_diff(),
+            check_som_ui_and_raycast_bridge(),
+            doctor_ext::check_rayquery_gi_cutaway_vulkan_and_plugins(),
+            doctor_ext::check_webgpu_distiller_and_meshlets(),
+            doctor_ext::check_weak_net_anti_wallhack_and_camel(),
+            doctor_ext::check_streaming_save_v3_timetravel_and_studio_qc(),
+        ];
+        assert_eq!(checks.len(), 12);
+        for item in &checks {
+            assert!(
+                item.passed,
+                "doctor check '{}' failed: {}",
+                item.name, item.detail
+            );
+        }
     }
 
     #[test]
@@ -1244,5 +1272,46 @@ mod tests {
         assert_eq!(parse_size_arg("800X450"), Ok((800, 450)));
         assert!(parse_size_arg("64x64").is_err());
         assert!(parse_size_arg("bad").is_err());
+    }
+
+    #[test]
+    fn parse_cook_and_qc_args_validate_flags() {
+        let cook = commands::parse_cook_args(&[
+            "--scene".to_owned(),
+            "scenes/demo".to_owned(),
+            "--out".to_owned(),
+            "target/out".to_owned(),
+            "--wasm".to_owned(),
+            "target/guest.wasm".to_owned(),
+        ])
+        .expect("parse cook args");
+        assert_eq!(cook.scene_dir, Path::new("scenes/demo"));
+        assert_eq!(cook.out_dir, Path::new("target/out"));
+        assert_eq!(cook.wasm_explicit.as_deref(), Some(Path::new("target/guest.wasm")));
+        assert!(commands::parse_cook_args(&["--bogus".to_owned()]).is_err());
+
+        let qc = commands::parse_qc_args(&["--out".to_owned(), "target/qc_dir".to_owned()])
+            .expect("parse qc args");
+        assert_eq!(qc, Path::new("target/qc_dir"));
+        assert!(commands::parse_qc_args(&["--unknown".to_owned()]).is_err());
+    }
+
+    #[test]
+    fn strip_wasm_custom_sections_removes_debug_and_keeps_core() {
+        let mut wasm = minimal_host_soa_wasm_module();
+        let core_len = wasm.len();
+        // Append a custom section (id = 0, len = 10, name = ".debug_a").
+        wasm.push(0x00);
+        wasm.push(0x0A);
+        wasm.push(0x08);
+        wasm.extend_from_slice(b".debug_a");
+        wasm.push(0xFF);
+
+        let (stripped, removed) =
+            commands::strip_wasm_custom_sections(&wasm).expect("valid wasm strip");
+        assert_eq!(removed, 12);
+        assert_eq!(stripped.len(), core_len);
+        assert_eq!(stripped, minimal_host_soa_wasm_module());
+        assert!(commands::strip_wasm_custom_sections(b"not_wasm").is_none());
     }
 }

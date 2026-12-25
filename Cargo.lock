@@ -201,6 +201,26 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "776dfebd015e2d8732c684a2c71003674ccb49457b539b9e82151ba38e96dd7c"
 
 [[package]]
+name = "cartridge_fps_showcase"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "bytemuck",
+ "glam",
+ "nomos_anim",
+ "nomos_character",
+ "nomos_core",
+ "nomos_ecs",
+ "nomos_physics",
+ "nomos_sequencer",
+ "nomos_ui",
+ "nomos_world_ir",
+ "ron",
+ "serde",
+ "thiserror",
+]
+
+[[package]]
 name = "cartridge_tactical_stealth"
 version = "0.1.0"
 dependencies = [

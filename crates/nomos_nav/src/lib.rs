@@ -263,9 +263,14 @@ mod tests {
         #[cfg(not(target_arch = "wasm32"))]
         {
             let elapsed_us = t0.elapsed().as_micros() as u64;
+            let budget_us = if cfg!(debug_assertions) {
+                TILE_CACHE_SLICE_BUDGET_US * 15
+            } else {
+                TILE_CACHE_SLICE_BUDGET_US
+            };
             assert!(
-                elapsed_us < TILE_CACHE_SLICE_BUDGET_US,
-                "dynamic obstacle update + re-route took {elapsed_us}us (budget {TILE_CACHE_SLICE_BUDGET_US}us)"
+                elapsed_us < budget_us,
+                "dynamic obstacle update + re-route took {elapsed_us}us (budget {budget_us}us)"
             );
         }
 

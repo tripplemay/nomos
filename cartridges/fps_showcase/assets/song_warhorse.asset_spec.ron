@@ -1,0 +1,120 @@
+(
+    asset_id: "song_warhorse_quadruped_v1",
+    prefab_uri: ("cas://fps_showcase/mounts/song_warhorse_quadruped_v1"),
+    pipeline: HybridWatertightAssembly,
+    commercial_fallback: Some(RodinGen25),
+    bounds_um: (
+        min_um: (-480000, 0, -1280000),
+        max_um: (480000, 2080000, 1180000),
+    ),
+    walkway_clearance_um: 1200000,
+    sockets: {
+        "hoof_front_left": (
+            name: "hoof_front_left",
+            local_offset_um: (-220000, 0, -680000),
+            local_yaw_micro_rad: 0,
+        ),
+        "hoof_front_right": (
+            name: "hoof_front_right",
+            local_offset_um: (220000, 0, -680000),
+            local_yaw_micro_rad: 0,
+        ),
+        "hoof_hind_left": (
+            name: "hoof_hind_left",
+            local_offset_um: (-230000, 0, 720000),
+            local_yaw_micro_rad: 0,
+        ),
+        "hoof_hind_right": (
+            name: "hoof_hind_right",
+            local_offset_um: (230000, 0, 720000),
+            local_yaw_micro_rad: 0,
+        ),
+        "mane_crest_anchor": (
+            name: "mane_crest_anchor",
+            local_offset_um: (0, 1860000, -760000),
+            local_yaw_micro_rad: 0,
+        ),
+        "saddle_rider_mount": (
+            name: "saddle_rider_mount",
+            local_offset_um: (0, 1560000, 40000),
+            local_yaw_micro_rad: 0,
+        ),
+        "tail_dock_anchor": (
+            name: "tail_dock_anchor",
+            local_offset_um: (0, 1440000, 1040000),
+            local_yaw_micro_rad: 0,
+        ),
+    },
+    collider: Box(
+        half_extents_um: (480000, 1040000, 1230000),
+    ),
+    rigging: QuadrupedUniRig,
+    joint_constraints: [
+        (
+            joint_name: "neck_base",
+            axis: PitchX,
+            min_millidegrees: -45000,
+            max_millidegrees: 55000,
+        ),
+        (
+            joint_name: "front_left_shoulder",
+            axis: PitchX,
+            min_millidegrees: -65000,
+            max_millidegrees: 75000,
+        ),
+        (
+            joint_name: "front_left_knee",
+            axis: PitchX,
+            min_millidegrees: -125000,
+            max_millidegrees: 10000,
+        ),
+        (
+            joint_name: "front_right_shoulder",
+            axis: PitchX,
+            min_millidegrees: -65000,
+            max_millidegrees: 75000,
+        ),
+        (
+            joint_name: "front_right_knee",
+            axis: PitchX,
+            min_millidegrees: -125000,
+            max_millidegrees: 10000,
+        ),
+        (
+            joint_name: "hind_left_hip",
+            axis: PitchX,
+            min_millidegrees: -70000,
+            max_millidegrees: 65000,
+        ),
+        (
+            joint_name: "hind_left_hock",
+            axis: PitchX,
+            min_millidegrees: -95000,
+            max_millidegrees: 40000,
+        ),
+        (
+            joint_name: "hind_right_hip",
+            axis: PitchX,
+            min_millidegrees: -70000,
+            max_millidegrees: 65000,
+        ),
+        (
+            joint_name: "hind_right_hock",
+            axis: PitchX,
+            min_millidegrees: -95000,
+            max_millidegrees: 40000,
+        ),
+    ],
+    audio2face_blendshapes: false,
+    style_bible: (
+        microsurface_tier: MidRange4K,
+        require_delighted_albedo: true,
+        metallic_range_permille: (0, 860),
+        roughness_range_permille: (240, 920),
+    ),
+    default_fields: {
+        "barding_era": Symbol("northern_song_1122"),
+        "gallop_top_speed_mps": Int(11),
+        "mass_kg": Int(560),
+    },
+)

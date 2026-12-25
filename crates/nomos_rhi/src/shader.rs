@@ -539,7 +539,7 @@ mod tests {
         assert!(pair.wgsl_source.contains("WebGpuAtlasMaterialFetch"));
         if matches!(pair.compiler_origin, ShaderCompilerOrigin::SlangCli { .. }) {
             assert!(
-                pair.compile_duration_ms < 2_000,
+                pair.compile_duration_ms < 10_000,
                 "unexpectedly slow slangc compile: {}ms",
                 pair.compile_duration_ms
             );

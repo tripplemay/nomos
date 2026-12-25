@@ -1,0 +1,125 @@
+(
+    timeline_id: "fps_showcase_briefing_dialogue_v1",
+    tick_rate_hz: 60,
+    duration_ticks: 240,
+    tracks: [
+        (
+            track_id: "camera_cutscene",
+            exclusive: true,
+            clips: [
+                (
+                    span: (
+                        start_tick: (0),
+                        end_tick: (80),
+                    ),
+                    payload: CameraRigSwitch(
+                        camera_id: "cam_briefing_closeup_face",
+                    ),
+                ),
+                (
+                    span: (
+                        start_tick: (80),
+                        end_tick: (160),
+                    ),
+                    payload: CameraRigSwitch(
+                        camera_id: "cam_briefing_over_shoulder_map",
+                    ),
+                ),
+                (
+                    span: (
+                        start_tick: (160),
+                        end_tick: (240),
+                    ),
+                    payload: CameraRigSwitch(
+                        camera_id: "cam_briefing_hero_two_shot",
+                    ),
+                ),
+            ],
+        ),
+        (
+            track_id: "speaker_body_anim",
+            exclusive: true,
+            clips: [
+                (
+                    span: (
+                        start_tick: (0),
+                        end_tick: (120),
+                    ),
+                    payload: AnimationState(
+                        target_entity: "commander_chen",
+                        clip_uri: "cas://fps_showcase/anim/briefing_point_map_v1",
+                    ),
+                ),
+                (
+                    span: (
+                        start_tick: (120),
+                        end_tick: (240),
+                    ),
+                    payload: AnimationState(
+                        target_entity: "commander_chen",
+                        clip_uri: "cas://fps_showcase/anim/briefing_salute_ready_v1",
+                    ),
+                ),
+            ],
+        ),
+        (
+            track_id: "audio_voice_and_foley",
+            exclusive: false,
+            clips: [
+                (
+                    span: (
+                        start_tick: (0),
+                        end_tick: (240),
+                    ),
+                    payload: AudioEvent(
+                        cue_id: "amb_command_tent_radio_hum",
+                    ),
+                ),
+                (
+                    span: (
+                        start_tick: (15),
+                        end_tick: (115),
+                    ),
+                    payload: AudioEvent(
+                        cue_id: "vo_briefing_line_01_urgent",
+                    ),
+                ),
+                (
+                    span: (
+                        start_tick: (125),
+                        end_tick: (225),
+                    ),
+                    payload: AudioEvent(
+                        cue_id: "vo_briefing_line_02_determined",
+                    ),
+                ),
+            ],
+        ),
+        (
+            track_id: "dialogue_cues",
+            exclusive: true,
+            clips: [
+                (
+                    span: (
+                        start_tick: (15),
+                        end_tick: (115),
+                    ),
+                    payload: DialogueLine(
+                        speaker_id: "commander_chen",
+                        localization_key: "fps.briefing.01_lwc_insertion",
+                    ),
+                ),
+                (
+                    span: (
+                        start_tick: (125),
+                        end_tick: (225),
+                    ),
+                    payload: DialogueLine(
+                        speaker_id: "commander_chen",
+                        localization_key: "fps.briefing.02_weapon_check_ready",
+                    ),
+                ),
+            ],
+        ),
+    ],
+)
