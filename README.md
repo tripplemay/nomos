@@ -1,6 +1,10 @@
 # Nomos（矩度引擎）
 
+[![Open In Colab — Free NVIDIA T4/L4 Vulkan 1.4 HW RT](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/tripplemay/nomos/blob/main/tools/gcp_windows_gpu/colab_nvidia_vulkan_rt.ipynb)
+
 > *“不以规矩，不能成方圆；先立天律，而后万物生。”*
+
+**一键免费实机体验 NVIDIA T4/L4 硬件 Vulkan 1.4 光追**：点击上方 **Open In Colab** 徽章或直接打开 <https://colab.research.google.com/github/tripplemay/nomos/blob/main/tools/gcp_windows_gpu/colab_nvidia_vulkan_rt.ipynb>（选择 `Runtime -> Change runtime type -> T4 GPU (免费) / L4 GPU (Pro)`，**勿选无光追核心的 A100/H100**）。
 
 **Nomos（矩度）** 是一款基于 **Rust + Slang** 构建的通用次世代 **AI-Native 3D 游戏引擎**。引擎以**微米定点大世界坐标**与**双域比特级确定性微内核**为基石，原生支持任意镜头视角（10cm 贴脸 FPS、越肩 3A 动作、俯仰立体战术、自由飞行）、单机与服务器权威多人联机同源运行，并完成 **macOS (Metal 4/3)**、**Windows (Vulkan 1.4)** 旗舰光追双端与 **WebGPU（`<25MB` 即点即玩同源蒸馏）** 三端交付闭环。
 
@@ -185,11 +189,19 @@ cargo run -p nomos_player -- --rt
 cargo run -p nomos_player -- --smoke-rt   # 输出 05_qinghe_vulkan_hw_rt.png 与 06_qinghe_vulkan_hw_rt_cutaway.png
 ```
 
-### 2. GitHub Actions 双端 CI（`.github/workflows/ci.yml`）
+### 2. GitHub Actions 多平台 CI（`.github/workflows/ci.yml`）
 
-仓库内置 `windows-latest` (`x86_64-pc-windows-msvc`) 与 `macos-15` (`aarch64-apple-darwin`) 双平台 CI 工作流，自动执行全工作区 `cargo test`、`cargo clippy --all-targets -- -D warnings`、15 Crate `wasm32-unknown-unknown` 交叉编译门禁、**`Windows x86_64 == WASM32 == macOS ARM64` 1,000-Tick 黄金哈希（`46a045403b2a0132...`）跨架构对拍**、`nomos doctor`（13/13）及 `nomos cook`。
+仓库内置 **`windows-latest` (`windows-x86_64`)** 与 **`ubuntu-latest` (`linux-x86_64`)** 双平台高速推送 CI（单次 push 约 ~7 分钟同时验证 Windows MSVC + Linux `ash` Vulkan 构建），并提供手动触发（`workflow_dispatch`）的 **`macos-latest` (`macos-arm64`)** 轨道；自动执行全工作区 `cargo test`、`cargo clippy --all-targets -- -D warnings`、15 Crate `wasm32-unknown-unknown` 交叉编译门禁、**`Linux x86_64 == Windows x86_64 == WASM32 == macOS ARM64` 1,000-Tick 黄金哈希（`46a045403b2a0132...`）跨架构对拍**、`nomos doctor`（13/13）及 `nomos cook`。
 
-### 3. 一键 GCP Windows NVIDIA RTX GPU 自动化真机验收（自动销毁零泄露）
+### 3. 一键免费 Google Colab NVIDIA T4 / L4 硬件 Vulkan 1.4 光追实测（零 GCP 配额 / 零费用）
+
+[![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/tripplemay/nomos/blob/main/tools/gcp_windows_gpu/colab_nvidia_vulkan_rt.ipynb)
+
+直接打开链接：<https://colab.research.google.com/github/tripplemay/nomos/blob/main/tools/gcp_windows_gpu/colab_nvidia_vulkan_rt.ipynb>
+
+- **零本地独显 / 零 GCP 配额**：在 Google Colab 中选择 **`Runtime -> Change runtime type -> T4 GPU (Free)`** 或 **`L4 GPU (Pro)`**（**切勿选择 A100/H100**，数据中心算力卡无物理 RT Core），点击 **`Run all`** 即可自动修复 Colab NVIDIA Vulkan ICD、编译 Nomos 并在真实 NVIDIA RT Core 上执行 `vulkan_hw_rt`、`nomos doctor`（13/13 实机 GPU）、`nomos parity`（`46a045403b2a0132...`）、`nomos rt-probe` 与 `nomos_player --smoke-rt --headless-rt`，并直接在网页内联展示全部 5 张硬件光追对比成片（详见 [`tools/gcp_windows_gpu/README.md`](./tools/gcp_windows_gpu/README.md)）。
+
+### 4. 一键 GCP Windows NVIDIA RTX GPU 自动化真机验收（自动销毁零泄露）
 
 无本地 Windows 独显时，可直接运行 `tools/gcp_windows_gpu/provision_and_verify.sh` 在 GCP 上拉起临时 Windows Server 2022 + NVIDIA RTX 实例（默认 **`g2-standard-4` NVIDIA L4 24GB**，亦支持 **`g4-standard-6` NVIDIA RTX PRO 6000 Blackwell**），由 `tools/gcp_windows_gpu/win_verify.ps1` 自动安装 NVIDIA GRID/vWS 驱动、LunarG Vulkan SDK、Visual Studio Build Tools / Rustup 与官方 NVIDIA Streamline SDK，执行全套测试、对拍、`doctor`、`rt-probe` 与 `--smoke-rt`，回传全部 PNG 与 `windows_nvidia_report.json`，并在 `EXIT`/`INT`/`TERM` 时无条件销毁虚拟机与临时防火墙规则：
 

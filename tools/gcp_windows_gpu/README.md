@@ -4,10 +4,26 @@ Automated, zero-leak provisioning and hardware verification harness for **Nomos 
 
 ---
 
+## 1-Click Free Google Colab NVIDIA T4 / L4 Hardware Vulkan 1.4 RT Verification
+
+[![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/tripplemay/nomos/blob/main/tools/gcp_windows_gpu/colab_nvidia_vulkan_rt.ipynb)
+
+**Direct Open-in-Colab URL**: <https://colab.research.google.com/github/tripplemay/nomos/blob/main/tools/gcp_windows_gpu/colab_nvidia_vulkan_rt.ipynb>
+
+Want to test **Nomos Engine v2.0** on real physical NVIDIA RT Cores with **zero GCP GPU quota and $0 cost**? Launch [`colab_nvidia_vulkan_rt.ipynb`](./colab_nvidia_vulkan_rt.ipynb) directly in Google Colab:
+
+1. Select **`Runtime -> Change runtime type -> T4 GPU (Free)`** (Turing RT Cores) or **`L4 GPU (Colab Pro)`** (Ada Lovelace 3rd-gen RT Cores).
+   - **Important**: Do **NOT** select `A100` or `H100` — datacenter AI compute GPUs physically omit hardware RT Cores (`VK_KHR_ray_query` / `VK_KHR_acceleration_structure`).
+2. Click **`Runtime -> Run all`**.
+3. The notebook automatically bootstraps the NVIDIA Vulkan ICD (persisting `VK_ICD_FILENAMES` & `~/.cargo/bin` across cells via `os.environ`), installs Rust stable + `wasm32-unknown-unknown`, clones `tripplemay/nomos`, executes the live hardware RT suite (`vulkan_hw_rt`, `nomos doctor` 13/13, `nomos parity` `46a045403b2a0132...`, `nomos rt-probe`, and `nomos_player --smoke-rt --headless-rt`), and renders all 5 hardware-raytraced PNGs inline inside Colab.
+
+---
+
 ## Architecture & Files
 
 | File | Purpose |
 | :--- | :--- |
+| [`colab_nvidia_vulkan_rt.ipynb`](./colab_nvidia_vulkan_rt.ipynb) | **1-Click Free Google Colab NVIDIA T4 / L4 Hardware Vulkan 1.4 RT Notebook**: zero-quota, zero-cost Linux Vulkan hardware ray-tracing verification with Colab NVIDIA ICD auto-fix, live RT tests (`vulkan_hw_rt`, `doctor` 13/13, `parity`, `rt-probe`, `nomos_player --smoke-rt --headless-rt`), and inline 5-PNG visual gallery. |
 | [`provision_and_verify.sh`](./provision_and_verify.sh) | Host-side Bash orchestrator (macOS Bash 3.2+ & Linux): validates `gcloud` auth + GPU quotas, creates a temporary SSH firewall rule and Windows Server 2022 NVIDIA GPU VM, runs `win_verify.ps1` over OpenSSH, downloads all PNGs + JSON report + logs, and **unconditionally deletes the VM and firewall rule on exit** (`trap cleanup EXIT INT TERM`). |
 | [`win_verify.ps1`](./win_verify.ps1) | Guest-side PowerShell script (Windows PowerShell 5.1 & 7+): idempotently installs NVIDIA GRID/vWS driver, LunarG Vulkan SDK, Git + Visual Studio `VCTools` + Rustup (`x86_64-pc-windows-msvc` + `wasm32-unknown-unknown`), and official NVIDIA Streamline SDK (`NOMOS_STREAMLINE_DIR=C:\nomos_sdk\streamline`), runs the full Nomos test/clippy/parity/doctor/`rt-probe`/`nomos_player --smoke-rt` suite, and writes `windows_nvidia_report.json`. |
 
