@@ -1946,8 +1946,8 @@ mod native_vulkan {
                 }
             }
 
-            // Pre-build & cache CLAS Triangle Clusters + Cluster-BLASes BEFORE opening frame cmd_buf.
-            let mut clas_mesh_chunks: Vec<Vec<(u32, u32, vk::DeviceAddress)>> = Vec::new();
+            // Pre-build & cache CLAS Triangle Clusters + Multi-Cluster BLASes BEFORE opening frame cmd_buf.
+            let mut clas_mesh_chunks: Vec<Vec<(u32, u32, u32, vk::DeviceAddress)>> = Vec::new();
             let mut clas_cluster_count = 0_u32;
             if use_clas {
                 let cube_key = self.ensure_clas_mesh_cached(&cube_verts)?;
@@ -1957,7 +1957,14 @@ mod native_vulkan {
                     cube_entry
                         .chunks
                         .iter()
-                        .map(|c| (c.vertex_start_offset, c.vertex_count, c.blas_device_address))
+                        .map(|c| {
+                            (
+                                c.vertex_start_offset,
+                                c.vertex_count,
+                                c.cluster_tri_stride,
+                                c.blas_device_address,
+                            )
+                        })
                         .collect(),
                 );
                 for &(vstart, vcount) in &custom_ranges {
@@ -1969,7 +1976,14 @@ mod native_vulkan {
                         entry
                             .chunks
                             .iter()
-                            .map(|c| (c.vertex_start_offset, c.vertex_count, c.blas_device_address))
+                            .map(|c| {
+                                (
+                                    c.vertex_start_offset,
+                                    c.vertex_count,
+                                    c.cluster_tri_stride,
+                                    c.blas_device_address,
+                                )
+                            })
                             .collect(),
                     );
                 }
@@ -2124,14 +2138,14 @@ mod native_vulkan {
             if use_clas {
                 let cube_chunks = &clas_mesh_chunks[0];
                 for d in &snapshot.draws {
-                    for &(voff, vcount, addr) in cube_chunks {
+                    for &(voff, vcount, tri_stride, addr) in cube_chunks {
                         push_inst(
                             d.uniforms.model,
                             d.uniforms.base_color,
                             d.uniforms.metallic_roughness_mat_id,
                             std_mask,
                             addr,
-                            [voff, vcount, u32::from(std_mask), 0],
+                            [voff, vcount, u32::from(std_mask), tri_stride],
                         );
                     }
                     real_instance_count += 1;
@@ -2139,14 +2153,14 @@ mod native_vulkan {
                 for cd in &snapshot.custom_draws {
                     let vcount = (cd.vertex_count / 3) * 3;
                     if let Some(&bidx) = custom_blas_map.get(&(cd.vertex_start, vcount)) {
-                        for &(voff, chunk_vc, addr) in &clas_mesh_chunks[bidx] {
+                        for &(voff, chunk_vc, tri_stride, addr) in &clas_mesh_chunks[bidx] {
                             push_inst(
                                 cd.uniforms.model,
                                 cd.uniforms.base_color,
                                 cd.uniforms.metallic_roughness_mat_id,
                                 std_mask,
                                 addr,
-                                [cd.vertex_start + voff, chunk_vc, u32::from(std_mask), 1],
+                                [cd.vertex_start + voff, chunk_vc, u32::from(std_mask), tri_stride],
                             );
                         }
                         real_instance_count += 1;
@@ -2154,27 +2168,27 @@ mod native_vulkan {
                 }
                 for roof in &config.cutaway_roof_boxes {
                     let mask = roof.visibility_mask.0;
-                    for &(voff, vcount, addr) in cube_chunks {
+                    for &(voff, vcount, tri_stride, addr) in cube_chunks {
                         push_inst(
                             roof.model,
                             roof.base_color,
                             [0.0, 0.85, 0.5, 11.0],
                             mask,
                             addr,
-                            [voff, vcount, u32::from(mask), 2],
+                            [voff, vcount, u32::from(mask), tri_stride],
                         );
                     }
                     real_instance_count += 1;
                 }
                 if real_instance_count == 0 {
-                    let (voff, vcount, addr) = cube_chunks[0];
+                    let (voff, vcount, tri_stride, addr) = cube_chunks[0];
                     push_inst(
                         Mat4::IDENTITY.to_cols_array_2d(),
                         [0.0; 4],
                         [0.0, 1.0, 0.0, 0.0],
                         0,
                         addr,
-                        [voff, vcount, 0, 0],
+                        [voff, vcount, 0, tri_stride],
                     );
                 }
             } else {
@@ -2198,7 +2212,7 @@ mod native_vulkan {
                             cd.uniforms.metallic_roughness_mat_id,
                             std_mask,
                             blas_addrs[bidx],
-                            [cd.vertex_start, vcount, u32::from(std_mask), 1],
+                            [cd.vertex_start, vcount, u32::from(std_mask), 0],
                         );
                         real_instance_count += 1;
                     }
@@ -2211,7 +2225,7 @@ mod native_vulkan {
                         [0.0, 0.85, 0.5, 11.0],
                         mask,
                         blas_addrs[0],
-                        [0, UNIT_CUBE_VERTEX_COUNT, u32::from(mask), 2],
+                        [0, UNIT_CUBE_VERTEX_COUNT, u32::from(mask), 0],
                     );
                     real_instance_count += 1;
                 }

@@ -119,6 +119,13 @@ fn vulkan_clas_abi_sizes_and_bitfields_match_khronos_spec() {
 
     let adaptive = partition_triangles_into_clas_chunks_with_limit(0, 600, 85);
     assert_eq!(adaptive, vec![(0, 255), (255, 255), (510, 90)]);
+
+    let terrain_chunks = partition_triangles_into_clas_chunks_with_limit(0, 32_768 * 3, 85);
+    assert_eq!(terrain_chunks.len(), 386);
+    let single_blas = group_clas_chunks_into_multi_cluster_blases(&terrain_chunks, 16_777_215);
+    assert_eq!(single_blas, vec![(0, 386, 0, 32_768 * 3)]);
+    let split_blas = group_clas_chunks_into_multi_cluster_blases(&adaptive, 1);
+    assert_eq!(split_blas, vec![(0, 2, 0, 510), (2, 1, 510, 90)]);
 }
 
 #[test]

@@ -111,6 +111,32 @@ pub fn partition_triangles_into_clas_chunks(vertex_start: u32, vertex_count: u32
     )
 }
 
+/// Groups consecutive `(vstart, vcount)` CLAS cluster chunks into Multi-Cluster BLAS spans
+/// `(cluster_start_idx, cluster_count_in_group, group_vertex_start, group_vertex_count)`.
+/// Each cluster inside a group gets local `baseGeometryIndex = 0..cluster_count_in_group`,
+/// bounded by the device's `max_geometry_index` (packing all 386 terrain clusters into 1 BLAS
+/// when `max_geometry_index >= 385`).
+pub fn group_clas_chunks_into_multi_cluster_blases(
+    chunks: &[(u32, u32)],
+    max_geometry_index: u32,
+) -> Vec<(usize, usize, u32, u32)> {
+    if chunks.is_empty() {
+        return Vec::new();
+    }
+    let max_per_group = max_geometry_index.saturating_add(1).max(1) as usize;
+    let mut groups = Vec::with_capacity(chunks.len().div_ceil(max_per_group));
+    let mut c_start = 0_usize;
+    while c_start < chunks.len() {
+        let c_end = (c_start + max_per_group).min(chunks.len());
+        let g_vstart = chunks[c_start].0;
+        let last = chunks[c_end - 1];
+        let g_vcount = last.0.saturating_add(last.1).saturating_sub(g_vstart);
+        groups.push((c_start, c_end - c_start, g_vstart, g_vcount));
+        c_start = c_end;
+    }
+    groups
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct VkPhysicalDeviceClusterAccelerationStructureFeaturesNV {
@@ -299,8 +325,9 @@ mod native_clas {
     use ash::vk;
 
     use super::{
-        pack_clas_geometry_index_and_flags, pack_clas_triangle_counts,
-        partition_triangles_into_clas_chunks_with_limit, VkClasStridedAddressRegion,
+        group_clas_chunks_into_multi_cluster_blases, pack_clas_geometry_index_and_flags,
+        pack_clas_triangle_counts, partition_triangles_into_clas_chunks_with_limit,
+        VkClasStridedAddressRegion,
         VkClusterAccelerationStructureBuildClustersBottomLevelInfoNV,
         VkClusterAccelerationStructureBuildTriangleClusterInfoNV,
         VkClusterAccelerationStructureClustersBottomLevelInputNV,
@@ -342,6 +369,7 @@ mod native_clas {
         pub blas_align: vk::DeviceSize,
         pub max_vertices_per_cluster: u32,
         pub max_triangles_per_cluster: u32,
+        pub max_cluster_geometry_index: u32,
     }
 
     impl ClasDeviceLoader {
@@ -386,15 +414,17 @@ mod native_clas {
                 blas_align: vk::DeviceSize::from(props.cluster_bottom_level_byte_alignment.max(128)),
                 max_vertices_per_cluster: props.max_vertices_per_cluster,
                 max_triangles_per_cluster: props.max_triangles_per_cluster,
+                max_cluster_geometry_index: props.max_cluster_geometry_index,
             })
         }
     }
 
-    /// One hardware Cluster-BLAS chunk referencing `<= 21` unindexed triangles (`<= 63` vertices).
+    /// One hardware Multi-Cluster BLAS entry spanning 1 or more consecutive CLAS clusters.
     #[derive(Clone, Copy, Debug)]
     pub struct ClasChunkBlas {
         pub vertex_start_offset: u32,
         pub vertex_count: u32,
+        pub cluster_tri_stride: u32,
         pub blas_device_address: vk::DeviceAddress,
     }
 
@@ -443,6 +473,13 @@ mod native_clas {
         let max_chunk_verts = chunk_ranges.iter().map(|(_, vc)| *vc).max().unwrap_or(3);
         let max_chunk_tris = (max_chunk_verts / 3).min(max_tris_per_cluster);
         let total_tris = (valid_verts / 3) as u32;
+        let blas_groups = group_clas_chunks_into_multi_cluster_blases(
+            &chunk_ranges,
+            clas.max_cluster_geometry_index,
+        );
+        let blas_group_count = blas_groups.len() as u32;
+        let max_clusters_per_blas = blas_groups.iter().map(|g| g.1 as u32).max().unwrap_or(1);
+        let max_local_geom_idx = max_clusters_per_blas.saturating_sub(1);
 
         // Shared identity 16-bit index buffer `[0, 1, 2, ..., max_chunk_verts - 1]`.
         let indices: Vec<u16> = (0..max_chunk_verts).map(|i| i as u16).collect();
@@ -463,32 +500,38 @@ mod native_clas {
 
         let geo_flags =
             VK_CLUSTER_AS_GEOMETRY_OPAQUE_BIT_NV | VK_CLUSTER_AS_GEOMETRY_CULL_DISABLE_BIT_NV;
-        let base_geo_word = pack_clas_geometry_index_and_flags(0, geo_flags);
         let v_stride = size_of::<VertexData>() as u64;
         let mut tri_infos = Vec::with_capacity(chunk_ranges.len());
-        for (cid, &(vstart, vcount)) in chunk_ranges.iter().enumerate() {
-            let tri_count = vcount / 3;
-            tri_infos.push(VkClusterAccelerationStructureBuildTriangleClusterInfoNV {
-                cluster_id: cid as u32,
-                cluster_flags: 0,
-                packed_counts: pack_clas_triangle_counts(
-                    tri_count,
-                    vcount,
-                    0,
-                    VK_CLUSTER_AS_INDEX_FORMAT_16BIT_NV,
-                    0,
-                ),
-                base_geometry_index_and_geometry_flags: base_geo_word,
-                index_buffer_stride: size_of::<u16>() as u16,
-                vertex_buffer_stride: v_stride as u16,
-                geometry_index_and_flags_buffer_stride: 0,
-                opacity_micromap_index_buffer_stride: 0,
-                index_buffer: idx_buf.device_address,
-                vertex_buffer: vert_buf.device_address + u64::from(vstart) * v_stride,
-                geometry_index_and_flags_buffer: 0,
-                opacity_micromap_array: 0,
-                opacity_micromap_index_buffer: 0,
-            });
+        for &(c_start, c_len, _, _) in &blas_groups {
+            for local_cid in 0..c_len {
+                let global_cid = c_start + local_cid;
+                let (vstart, vcount) = chunk_ranges[global_cid];
+                let tri_count = vcount / 3;
+                tri_infos.push(VkClusterAccelerationStructureBuildTriangleClusterInfoNV {
+                    cluster_id: global_cid as u32,
+                    cluster_flags: 0,
+                    packed_counts: pack_clas_triangle_counts(
+                        tri_count,
+                        vcount,
+                        0,
+                        VK_CLUSTER_AS_INDEX_FORMAT_16BIT_NV,
+                        0,
+                    ),
+                    base_geometry_index_and_geometry_flags: pack_clas_geometry_index_and_flags(
+                        local_cid as u32,
+                        geo_flags,
+                    ),
+                    index_buffer_stride: size_of::<u16>() as u16,
+                    vertex_buffer_stride: v_stride as u16,
+                    geometry_index_and_flags_buffer_stride: 0,
+                    opacity_micromap_index_buffer_stride: 0,
+                    index_buffer: idx_buf.device_address,
+                    vertex_buffer: vert_buf.device_address + u64::from(vstart) * v_stride,
+                    geometry_index_and_flags_buffer: 0,
+                    opacity_micromap_array: 0,
+                    opacity_micromap_index_buffer: 0,
+                });
+            }
         }
         // SAFETY: `VkClusterAccelerationStructureBuildTriangleClusterInfoNV` is plain `#[repr(C)]`.
         let tri_info_bytes: &[u8] = unsafe {
@@ -508,7 +551,7 @@ mod native_clas {
 
         let mut tri_input = VkClusterAccelerationStructureTriangleClusterInputNV {
             vertex_format: vk::Format::R32G32B32_SFLOAT.as_raw(),
-            max_geometry_index_value: 0,
+            max_geometry_index_value: max_local_geom_idx,
             max_cluster_unique_geometry_count: 1,
             max_cluster_triangle_count: max_chunk_tris,
             max_cluster_vertex_count: max_chunk_verts,
@@ -564,12 +607,12 @@ mod native_clas {
             vk::MemoryPropertyFlags::DEVICE_LOCAL,
         )?;
 
-        let mut blas_infos = Vec::with_capacity(chunk_ranges.len());
-        for cid in 0..cluster_count {
+        let mut blas_infos = Vec::with_capacity(blas_groups.len());
+        for &(c_start, c_len, _, _) in &blas_groups {
             blas_infos.push(VkClusterAccelerationStructureBuildClustersBottomLevelInfoNV {
-                cluster_references_count: 1,
+                cluster_references_count: c_len as u32,
                 cluster_references_stride: 8,
-                cluster_references: cluster_addrs_buf.device_address + u64::from(cid) * 8,
+                cluster_references: cluster_addrs_buf.device_address + (c_start as u64) * 8,
             });
         }
         // SAFETY: `VkClusterAccelerationStructureBuildClustersBottomLevelInfoNV` is plain `#[repr(C)]`.
@@ -590,13 +633,13 @@ mod native_clas {
 
         let mut blas_input = VkClusterAccelerationStructureClustersBottomLevelInputNV {
             max_total_cluster_count: cluster_count,
-            max_cluster_count_per_acceleration_structure: 1,
+            max_cluster_count_per_acceleration_structure: max_clusters_per_blas,
             ..Default::default()
         };
         let blas_input_info = VkClusterAccelerationStructureInputInfoNV {
             s_type: VK_STRUCTURE_TYPE_CLUSTER_ACCELERATION_STRUCTURE_INPUT_INFO_NV,
             p_next: core::ptr::null_mut(),
-            max_acceleration_structure_count: cluster_count,
+            max_acceleration_structure_count: blas_group_count,
             flags: vk::BuildAccelerationStructureFlagsKHR::PREFER_FAST_TRACE.as_raw(),
             op_type: VK_CLUSTER_AS_OP_TYPE_BUILD_CLUSTERS_BOTTOM_LEVEL_NV,
             op_mode: VK_CLUSTER_AS_OP_MODE_IMPLICIT_DESTINATIONS_NV,
@@ -605,9 +648,10 @@ mod native_clas {
                 .cast(),
         };
         let mut blas_sizes = vk::AccelerationStructureBuildSizesInfoKHR::default();
-        // SAFETY: Querying Cluster-BLAS build sizes for `cluster_count` 1-cluster BLASes.
+        // SAFETY: Querying Multi-Cluster BLAS build sizes for `blas_group_count` BLASes.
         unsafe { (clas.get_build_sizes)(device.handle(), &blas_input_info, &mut blas_sizes) };
 
+        let blas_addrs_size = (u64::from(blas_group_count) * 8).max(16);
         let cluster_blas_storage = create_buffer(
             device,
             mem_props,
@@ -626,14 +670,14 @@ mod native_clas {
         let blas_addrs_buf = create_buffer(
             device,
             mem_props,
-            cluster_addrs_size,
+            blas_addrs_size,
             vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS,
             vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
         )?;
         let blas_sizes_buf = create_buffer(
             device,
             mem_props,
-            (u64::from(cluster_count) * 4).max(16),
+            (u64::from(blas_group_count) * 4).max(16),
             vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS,
             vk::MemoryPropertyFlags::DEVICE_LOCAL,
         )?;
@@ -671,12 +715,12 @@ mod native_clas {
             dst_addresses_array: VkClasStridedAddressRegion {
                 device_address: blas_addrs_buf.device_address,
                 stride: 8,
-                size: u64::from(cluster_count) * 8,
+                size: u64::from(blas_group_count) * 8,
             },
             dst_sizes_array: VkClasStridedAddressRegion {
                 device_address: blas_sizes_buf.device_address,
                 stride: 4,
-                size: u64::from(cluster_count) * 4,
+                size: u64::from(blas_group_count) * 4,
             },
             src_infos_array: VkClasStridedAddressRegion {
                 device_address: blas_infos_buf.device_address,
@@ -747,11 +791,11 @@ mod native_clas {
             Ok(())
         })();
 
-        let mut addrs = vec![0_u64; cluster_count as usize];
+        let mut addrs = vec![0_u64; blas_group_count as usize];
         let read_res = if submit_res.is_ok() {
             // SAFETY: `blas_addrs_buf` is `HOST_VISIBLE | HOST_COHERENT` and fence completed.
             unsafe {
-                let len_bytes = (cluster_count as usize) * 8;
+                let len_bytes = (blas_group_count as usize) * 8;
                 match device.map_memory(
                     blas_addrs_buf.memory,
                     0,
@@ -792,8 +836,8 @@ mod native_clas {
             return Err(err);
         }
 
-        let mut chunks = Vec::with_capacity(chunk_ranges.len());
-        for (&(vstart, vcount), &addr) in chunk_ranges.iter().zip(addrs.iter()) {
+        let mut chunks = Vec::with_capacity(blas_groups.len());
+        for (&(_, _, g_vstart, g_vcount), &addr) in blas_groups.iter().zip(addrs.iter()) {
             if addr == 0 {
                 cluster_blas_storage.destroy(device);
                 tri_cluster_storage.destroy(device);
@@ -803,8 +847,9 @@ mod native_clas {
                 ));
             }
             chunks.push(ClasChunkBlas {
-                vertex_start_offset: vstart,
-                vertex_count: vcount,
+                vertex_start_offset: g_vstart,
+                vertex_count: g_vcount,
+                cluster_tri_stride: max_tris_per_cluster,
                 blas_device_address: addr,
             });
         }

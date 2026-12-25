@@ -40,7 +40,7 @@ struct RtInstanceData {
     float4x4 model;
     float4 base_color;                 // rgb = linear albedo / emissive (>1), w = alpha
     float4 metallic_roughness_mat_id;  // x = metallic, y = roughness, z = tex_weight, w = material_id
-    uint4 mesh_meta;                   // x = vertex_start, y = vertex_count, z = visibility_mask, w = flags
+    uint4 mesh_meta;                   // x = vertex_start, y = vertex_count, z = visibility_mask, w = cluster_tri_stride (0 for standard BLAS, >0 for Multi-Cluster CLAS)
 };
 
 struct GpuMeshletDrawDesc {
@@ -135,6 +135,7 @@ HitSurface unpack_triangle_hit(
     Texture2D<float4> albedo_tex,
     SamplerState linear_sampler,
     uint inst_idx,
+    uint geom_idx,
     uint prim_idx,
     float2 bary,
     float3 ray_origin,
@@ -142,7 +143,8 @@ HitSurface unpack_triangle_hit(
     float hit_t
 ) {
     RtInstanceData inst = instances[inst_idx];
-    uint vbase = inst.mesh_meta.x + prim_idx * 3u;
+    uint tri_idx = geom_idx * inst.mesh_meta.w + prim_idx;
+    uint vbase = inst.mesh_meta.x + tri_idx * 3u;
     VertexData v0 = vertices[vbase + 0u];
     VertexData v1 = vertices[vbase + 1u];
     VertexData v2 = vertices[vbase + 2u];
@@ -457,6 +459,7 @@ void cs_hw_deferred_rt(
             g_albedo_tex,
             g_linear_sampler,
             q_gi.CommittedInstanceIndex(),
+            q_gi.CommittedGeometryIndex(),
             q_gi.CommittedPrimitiveIndex(),
             q_gi.CommittedTriangleBarycentrics(),
             bias_origin,
@@ -509,6 +512,7 @@ void cs_hw_deferred_rt(
             g_albedo_tex,
             g_linear_sampler,
             q_spec.CommittedInstanceIndex(),
+            q_spec.CommittedGeometryIndex(),
             q_spec.CommittedPrimitiveIndex(),
             q_spec.CommittedTriangleBarycentrics(),
             bias_origin,
@@ -642,6 +646,7 @@ void rg_ser_hw_raytrace(
         g_ser_albedo_tex,
         g_ser_linear_sampler,
         primary_hit.GetInstanceIndex(),
+        primary_hit.GetGeometryIndex(),
         primary_hit.GetPrimitiveIndex(),
         primary_attrs.bary,
         ray_origin,
@@ -701,6 +706,7 @@ void rg_ser_hw_raytrace(
             g_ser_albedo_tex,
             g_ser_linear_sampler,
             gi_hit.GetInstanceIndex(),
+            gi_hit.GetGeometryIndex(),
             gi_hit.GetPrimitiveIndex(),
             gi_attrs.bary,
             bias_origin,
@@ -753,6 +759,7 @@ void rg_ser_hw_raytrace(
             g_ser_albedo_tex,
             g_ser_linear_sampler,
             q_spec.CommittedInstanceIndex(),
+            q_spec.CommittedGeometryIndex(),
             q_spec.CommittedPrimitiveIndex(),
             q_spec.CommittedTriangleBarycentrics(),
             bias_origin,

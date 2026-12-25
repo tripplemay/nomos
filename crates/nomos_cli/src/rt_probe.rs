@@ -1306,7 +1306,7 @@ mod vulkan_probe {
             let parity_ok = mad_u8 < 8.0;
             let gpu_fps = 1000.0 / avg_tot.max(1e-6);
             println!(
-                "  [stress:{:<11}] gpu_p1={:>6.3}ms ({:>4.2}x) gpu_tot={:>6.3}ms ({:>5.0}fps) wall={:>6.2}ms | var {:>+6.1}% | MAD={:>4.2}/255 | clas={} mesh={} ser={} | {}",
+                "  [stress:{:<11}] gpu_p1={:>6.3}ms ({:>4.2}x) gpu_tot={:>6.3}ms ({:>5.0}fps) wall={:>6.2}ms | var {:>+6.1}% | MAD={:>4.2}/255 | tlas={} clas={} mesh={} ser={} | {}",
                 mode.as_str(),
                 avg_p1,
                 speedup,
@@ -1315,6 +1315,7 @@ mod vulkan_probe {
                 avg_wall,
                 var_red,
                 mad_u8,
+                out.tlas_instance_count,
                 out.clas_cluster_count,
                 out.meshlet_draw_count,
                 out.ser_reordered_passes,
@@ -1424,7 +1425,7 @@ mod vulkan_probe {
                 };
                 let parity_ok = mad_u8 < 8.0;
                 println!(
-                    "  [heavy:{:<11}] gpu_p1={:>6.3}ms ({:>4.2}x) gpu_tot={:>6.3}ms ({:>5.0}fps) wall={:>6.2}ms | var {:>+6.1}% | MAD={:>4.2}/255 | clas={} mesh={} ser={} | {}",
+                    "  [heavy:{:<11}] gpu_p1={:>6.3}ms ({:>4.2}x) gpu_tot={:>6.3}ms ({:>5.0}fps) wall={:>6.2}ms | var {:>+6.1}% | MAD={:>4.2}/255 | tlas={} clas={} mesh={} ser={} | {}",
                     mode.as_str(),
                     avg_p1,
                     speedup,
@@ -1433,6 +1434,7 @@ mod vulkan_probe {
                     avg_wall,
                     var_red,
                     mad_u8,
+                    out.tlas_instance_count,
                     out.clas_cluster_count,
                     out.meshlet_draw_count,
                     out.ser_reordered_passes,
