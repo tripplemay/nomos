@@ -632,6 +632,75 @@ pub fn generate_subdivided_grid_mesh(
     (vertices, indices)
 }
 
+/// Deterministic 2D Morton Z-order bit interleave (`x` on even bits, `y` on odd bits).
+#[inline]
+pub const fn morton_encode_2d(x: u32, y: u32) -> u64 {
+    let mut code = 0_u64;
+    let mut bit = 0_u32;
+    while bit < 16 {
+        code |= (((x >> bit) & 1) as u64) << (bit * 2);
+        code |= (((y >> bit) & 1) as u64) << (bit * 2 + 1);
+        bit += 1;
+    }
+    code
+}
+
+/// Deterministic 2D Hilbert curve distance `d` for `(x, y)` in an `n × n` power-of-two grid.
+/// Unlike Morton Z-order, consecutive Hilbert indices are ALWAYS edge-adjacent, eliminating
+/// quadrant-seam jump AABBs across every cluster size (`21t` meshlets, `63t`/`85t` CLAS).
+#[inline]
+pub const fn hilbert_encode_2d(n: u32, mut x: u32, mut y: u32) -> u64 {
+    let mut d = 0_u64;
+    let mut s = n / 2;
+    while s > 0 {
+        let rx = if (x & s) > 0 { 1_u32 } else { 0_u32 };
+        let ry = if (y & s) > 0 { 1_u32 } else { 0_u32 };
+        d += (s as u64) * (s as u64) * (((3 * rx) ^ ry) as u64);
+        if ry == 0 {
+            if rx == 1 {
+                x = (s - 1).wrapping_sub(x);
+                y = (s - 1).wrapping_sub(y);
+            }
+            (x, y) = (y, x);
+        }
+        x &= s - 1;
+        y &= s - 1;
+        s /= 2;
+    }
+    d
+}
+
+/// Deterministic subdivided grid mesh whose quads are emitted in continuous 2D space-filling
+/// (Hilbert-continuous Morton-family) order so contiguous `85`-tri CLAS clusters and `21`-tri
+/// meshlets form tight ~square 2D spatial tiles with ZERO row-wrap or quadrant-seam AABB spikes.
+pub fn generate_morton_subdivided_grid_mesh(
+    cols: u32,
+    rows: u32,
+    spacing_m: f32,
+) -> (Vec<VertexData>, Vec<u32>) {
+    let (vertices, _) = generate_subdivided_grid_mesh(cols, rows, spacing_m);
+    let n = cols.max(rows).max(1).next_power_of_two();
+    let mut quads: Vec<(u64, u32, u32)> = Vec::with_capacity((cols * rows) as usize);
+    for r in 0..rows {
+        for c in 0..cols {
+            quads.push((hilbert_encode_2d(n, c, r), r, c));
+        }
+    }
+    quads.sort_unstable();
+
+    let stride = cols + 1;
+    let mut indices = Vec::with_capacity((cols * rows * 6) as usize);
+    for (_, r, c) in quads {
+        let i00 = r * stride + c;
+        let i10 = i00 + 1;
+        let i01 = (r + 1) * stride + c;
+        let i11 = i01 + 1;
+        // Identical CCW outward (+Y normal) winding as generate_subdivided_grid_mesh.
+        indices.extend_from_slice(&[i00, i10, i11, i00, i11, i01]);
+    }
+    (vertices, indices)
+}
+
 // ================================================================================================
 // ClusterBLAS 30m Near-Field Streaming Pool + ProxyBlas + Metal 4 ResidencySetTracker + Vulkan CLAS
 // ================================================================================================

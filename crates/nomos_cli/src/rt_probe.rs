@@ -726,7 +726,7 @@ mod vulkan_probe {
     use nomos_core::WorldPos;
     use nomos_mcp::{Rgba8, RgbaCanvas};
     use nomos_rhi::{
-        generate_subdivided_grid_mesh, CompiledVulkanFrontierShaders, DrawUniforms,
+        generate_morton_subdivided_grid_mesh, CompiledVulkanFrontierShaders, DrawUniforms,
         GeometryVisibilityMask, MetalRtCutawayRoof, RenderedFrame, RhiBackendTrack,
         SceneCameraView, SceneRenderSnapshot, ShaderCompilerOrigin, SlangCompiler,
         VulkanRayTracingBackend, VulkanRtFrameConfig, VulkanRtPipelineMode,
@@ -768,9 +768,9 @@ mod vulkan_probe {
         snap.frame_uniforms.sun_dir_intensity = [0.42, 0.78, 0.46, 4.2];
         snap.frame_uniforms.sun_color = [1.0, 0.94, 0.84, 0.36];
 
-        // 1) Custom 16x16 subdivided terrain mesh expanded to 512 unindexed triangles (1,536 verts)
-        //    -> 25 multi-chunk CLAS clusters & 25 meshlets!
-        let (grid_verts, grid_indices) = generate_subdivided_grid_mesh(16, 16, 1.4);
+        // 1) Custom 16x16 Morton Z-order subdivided terrain mesh (512 unindexed triangles)
+        //    -> compact ~square 2D CLAS clusters & meshlets!
+        let (grid_verts, grid_indices) = generate_morton_subdivided_grid_mesh(16, 16, 1.4);
         let mut unindexed = Vec::with_capacity(grid_indices.len());
         for &idx in &grid_indices {
             unindexed.push(grid_verts[idx as usize]);
@@ -886,8 +886,9 @@ mod vulkan_probe {
         snap.frame_uniforms.sun_dir_intensity = [0.38, 0.80, 0.46, 4.4];
         snap.frame_uniforms.sun_color = [1.0, 0.94, 0.84, 0.34];
 
-        // 1) Heavy 128x128 undulating terrain grid (32,768 unindexed triangles, 98,304 verts).
-        let (mut grid_verts, grid_indices) = generate_subdivided_grid_mesh(128, 128, 0.36);
+        // 1) Heavy 128x128 Morton Z-order undulating terrain grid (32,768 unindexed triangles,
+        //    compact ~square 2.9m CLAS clusters instead of 46m row-wrap ribbons!).
+        let (mut grid_verts, grid_indices) = generate_morton_subdivided_grid_mesh(128, 128, 0.36);
         for v in &mut grid_verts {
             let x = v.pos_u[0] - 23.04;
             let z = v.pos_u[2] + 23.04;
@@ -1068,7 +1069,7 @@ mod vulkan_probe {
             modes.iter().map(|m| m.as_str()).collect::<Vec<_>>().join(", ")
         );
         println!(
-            "  Frontier Flags    : CLAS={} (max {}v/{}t) | Mesh={} (max {}v/{}p) | SER={} (hint={}) | OMM={} | MotionBlur={} | LSS={} (spheres={}, lss={})",
+            "  Frontier Flags    : CLAS={} (max {}v/{}t) | Mesh={} (max {}v/{}p) | SER={} (hint={}) | OMM={} | MotionBlur={} | LSS={} (spheres={}, lss={}) | CoopMat={} CoopMat2={} CoopVec={}",
             caps.supports_nv_clas,
             caps.clas_max_vertices_per_cluster,
             caps.clas_max_triangles_per_cluster,
@@ -1081,7 +1082,10 @@ mod vulkan_probe {
             caps.supports_rt_motion_blur,
             caps.supports_linear_swept_spheres,
             caps.supports_lss_spheres,
-            caps.supports_lss_linear_swept_spheres
+            caps.supports_lss_linear_swept_spheres,
+            caps.supports_cooperative_matrix,
+            caps.supports_cooperative_matrix2,
+            caps.supports_cooperative_vector
         );
         println!("----------------------------------------------------------------");
 
@@ -1779,8 +1783,10 @@ mod vulkan_probe {
             caps.supports_lss_linear_swept_spheres
         );
         println!(
-            "  VK_KHR_cooperative_matrix         : {}",
-            caps.supports_cooperative_matrix
+            "  VK_KHR_cooperative_matrix         : {} (NV CoopMat2={}, CoopVec={})",
+            caps.supports_cooperative_matrix,
+            caps.supports_cooperative_matrix2,
+            caps.supports_cooperative_vector
         );
         println!(
             "  VK_EXT_descriptor_indexing        : {}",

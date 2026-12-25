@@ -57,7 +57,8 @@ pub use graph::{
 };
 pub use meshlet::{
     build_meshlets, build_meshlets_from_positions, cull_meshlets_compute_indirect,
-    generate_subdivided_grid_mesh, AstcBlockFormat, AstcSvtRingPool, ClasDescriptor,
+    generate_morton_subdivided_grid_mesh, generate_subdivided_grid_mesh, AstcBlockFormat,
+    AstcSvtRingPool, ClasDescriptor,
     ClusterBlasCandidate, ClusterBlasPool, ClusterBlasSlot, ClusterBlasStreamReport,
     ComputeIndirectCullResult, DrawIndexedIndirectCommand, FrustumPlanes, MeshletBoundingSphere,
     MeshletBuildResult, MeshletDescriptor, MeshletNormalCone, ProxyBlas, ResidencySetTracker,
@@ -442,6 +443,8 @@ pub struct VulkanRtCapabilities {
     pub supports_nv_clas: bool,
     pub supports_mesh_shader: bool,
     pub supports_cooperative_matrix: bool,
+    pub supports_cooperative_matrix2: bool,
+    pub supports_cooperative_vector: bool,
     pub supports_descriptor_indexing: bool,
     pub supports_synchronization2: bool,
     pub supports_nv_ser: bool,

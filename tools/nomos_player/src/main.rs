@@ -792,7 +792,7 @@ impl PlayerApp {
                 let va = &caps.vendor_accelerators;
                 let sl_query = b.streamline_feature_query();
                 println!(
-                    "[nomos-player] Vulkan HW RT ready :: {} ({}, pci=0x{:04X}) | Vulkan {}.{}.{} (1.4={}) | RayQuery={} AS={} | CLAS={} MeshShader={} CooperativeMatrix={} | StreamlineDLL={} (slInit={} DLSS_RR={} DLSS_SR={} DLSS_FG={} NRD={} FSR4={}) | denoiser={:?}",
+                    "[nomos-player] Vulkan HW RT ready :: {} ({}, pci=0x{:04X}) | Vulkan {}.{}.{} (1.4={}) | RayQuery={} AS={} | CLAS={} MeshShader={} CoopMat={}/CoopMat2={}/CoopVec={} | StreamlineDLL={} (slInit={} DLSS_RR={} DLSS_SR={} DLSS_FG={} NRD={} FSR4={}) | denoiser={:?}",
                     caps.device_name,
                     caps.vendor.display_name(),
                     caps.pci_vendor_id,
@@ -805,6 +805,8 @@ impl PlayerApp {
                     caps.supports_nv_clas,
                     caps.supports_mesh_shader,
                     caps.supports_cooperative_matrix,
+                    caps.supports_cooperative_matrix2,
+                    caps.supports_cooperative_vector,
                     va.streamline_dll_loaded,
                     va.sl_init_symbol_found,
                     va.dlss_rr_plugin_present,
@@ -2162,7 +2164,7 @@ impl PlayerApp {
         };
 
         println!(
-            "[smoke-rt] phase {}/2 PASS :: {} | {}x{} | device={} | vendor={} (pci=0x{:04X}) | Vulkan={}.{}.{} (1.4={}) | mode={} | CLAS={} (c={}) MeshShader={} (m={}) SER={} (p={}) CooperativeMatrix={} | StreamlineDLL={} (slInit={} DLSS_RR={} DLSS_SR={} DLSS_FG={} NRD={} FSR4={} path={}) | denoiser={:?} | TLAS={} BLAS={} cutaways={} | luma_var={:.6}->{:.6} (reduction={:.1}%) | non_bg_px={} (rt={}) | {}",
+            "[smoke-rt] phase {}/2 PASS :: {} | {}x{} | device={} | vendor={} (pci=0x{:04X}) | Vulkan={}.{}.{} (1.4={}) | mode={} | CLAS={} (c={}) MeshShader={} (m={}) SER={} (p={}) CoopMat={}/CoopMat2={}/CoopVec={} | StreamlineDLL={} (slInit={} DLSS_RR={} DLSS_SR={} DLSS_FG={} NRD={} FSR4={} path={}) | denoiser={:?} | TLAS={} BLAS={} cutaways={} | luma_var={:.6}->{:.6} (reduction={:.1}%) | non_bg_px={} (rt={}) | {}",
             phase + 1,
             out_path.display(),
             composited.width,
@@ -2182,6 +2184,8 @@ impl PlayerApp {
             caps.supports_nv_ser,
             rt_out.ser_reordered_passes,
             caps.supports_cooperative_matrix,
+            caps.supports_cooperative_matrix2,
+            caps.supports_cooperative_vector,
             va.streamline_dll_loaded,
             va.sl_init_symbol_found,
             va.dlss_rr_plugin_present,

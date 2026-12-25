@@ -943,6 +943,8 @@ mod native_vulkan {
         let has_rt_pipe_ext = exts.contains("VK_KHR_ray_tracing_pipeline");
         let has_ser_ext = exts.contains("VK_NV_ray_tracing_invocation_reorder");
         let supports_cooperative_matrix = exts.contains("VK_KHR_cooperative_matrix");
+        let supports_cooperative_matrix2 = exts.contains("VK_NV_cooperative_matrix2");
+        let supports_cooperative_vector = exts.contains("VK_NV_cooperative_vector");
         let supports_opacity_micromap = exts.contains("VK_EXT_opacity_micromap");
         let supports_rt_motion_blur = exts.contains("VK_NV_ray_tracing_motion_blur");
         let supports_linear_swept_spheres = exts.contains("VK_NV_ray_tracing_linear_swept_spheres");
@@ -1072,6 +1074,8 @@ mod native_vulkan {
             supports_nv_clas: enable_clas,
             supports_mesh_shader: enable_mesh_shader,
             supports_cooperative_matrix,
+            supports_cooperative_matrix2,
+            supports_cooperative_vector,
             supports_descriptor_indexing,
             supports_synchronization2: supports_sync2,
             supports_nv_ser: enable_ser,

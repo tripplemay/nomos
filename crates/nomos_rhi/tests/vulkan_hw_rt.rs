@@ -158,6 +158,8 @@ fn vulkan_pipeline_mode_resolution_and_meshlet_partitioning() {
         supports_nv_clas: false,
         supports_mesh_shader: false,
         supports_cooperative_matrix: false,
+        supports_cooperative_matrix2: false,
+        supports_cooperative_vector: false,
         supports_descriptor_indexing: true,
         supports_synchronization2: true,
         supports_nv_ser: false,
@@ -508,7 +510,7 @@ fn vulkan_hw_rt_and_roof_cutaway_zero_light_leak_when_gpu_available() {
     }
 
     println!(
-        "[VULKAN_HW_RT] gpu='{}' ({:?} dev_id=0x{:04X}) vk={}.{}.{} vk14={} nv_clas={} mesh={} ser={} (hint={}) lss={} (sph={}, lss={}) coop_mat={} sl_loaded={} noisy_var={:.6} denoised_var={:.6} reduction={:.1}% cutaway_ratio={:.2}% (opaque_luma={:.3})",
+        "[VULKAN_HW_RT] gpu='{}' ({:?} dev_id=0x{:04X}) vk={}.{}.{} vk14={} nv_clas={} mesh={} ser={} (hint={}) lss={} (sph={}, lss={}) coop_mat={} coop_mat2={} coop_vec={} sl_loaded={} noisy_var={:.6} denoised_var={:.6} reduction={:.1}% cutaway_ratio={:.2}% (opaque_luma={:.3})",
         caps.device_name,
         caps.vendor,
         caps.pci_device_id,
@@ -524,6 +526,8 @@ fn vulkan_hw_rt_and_roof_cutaway_zero_light_leak_when_gpu_available() {
         caps.supports_lss_spheres,
         caps.supports_lss_linear_swept_spheres,
         caps.supports_cooperative_matrix,
+        caps.supports_cooperative_matrix2,
+        caps.supports_cooperative_vector,
         caps.vendor_accelerators.streamline_dll_loaded,
         out.noisy_luma_variance,
         out.denoised_luma_variance,
@@ -679,4 +683,56 @@ fn vulkan_frontier_all_supported_modes_match_reference_and_cutaway_when_gpu_avai
             out.ser_reordered_passes
         );
     }
+}
+
+#[test]
+fn morton_grid_shrinks_clas_cluster_aabb_perimeter_over_4x() {
+    use nomos_rhi::vulkan_clas::partition_triangles_into_clas_chunks_with_limit;
+
+    let (row_verts, row_idx) = generate_subdivided_grid_mesh(128, 128, 0.36);
+    let (morton_verts, morton_idx) = generate_morton_subdivided_grid_mesh(128, 128, 0.36);
+
+    assert_eq!(row_verts.len(), 129 * 129);
+    assert_eq!(morton_verts.len(), 129 * 129);
+    assert_eq!(row_idx.len(), 32_768 * 3);
+    assert_eq!(morton_idx.len(), 32_768 * 3);
+
+    let cluster_perimeters = |verts: &[VertexData], idxs: &[u32]| -> (f32, f32) {
+        let chunks = partition_triangles_into_clas_chunks_with_limit(0, idxs.len() as u32, 85);
+        let mut max_p = 0.0_f32;
+        let mut sum_p = 0.0_f64;
+        for (start, count) in &chunks {
+            let mut min_x = f32::INFINITY;
+            let mut max_x = f32::NEG_INFINITY;
+            let mut min_z = f32::INFINITY;
+            let mut max_z = f32::NEG_INFINITY;
+            for &vi in &idxs[*start as usize..(*start + *count) as usize] {
+                let p = verts[vi as usize].pos_u;
+                min_x = min_x.min(p[0]);
+                max_x = max_x.max(p[0]);
+                min_z = min_z.min(p[2]);
+                max_z = max_z.max(p[2]);
+            }
+            let perim = (max_x - min_x) + (max_z - min_z);
+            max_p = max_p.max(perim);
+            sum_p += f64::from(perim);
+        }
+        (max_p, (sum_p / chunks.len() as f64) as f32)
+    };
+
+    let (row_max, row_mean) = cluster_perimeters(&row_verts, &row_idx);
+    let (morton_max, morton_mean) = cluster_perimeters(&morton_verts, &morton_idx);
+    println!(
+        "[MORTON_CLAS] row_major: max={row_max:.2}m mean={row_mean:.2}m | morton_2d: max={morton_max:.2}m mean={morton_mean:.2}m | max_shrink={:.2}x mean_shrink={:.2}x",
+        row_max / morton_max,
+        row_mean / morton_mean
+    );
+    assert!(
+        row_max / morton_max >= 4.0,
+        "expected Morton max cluster perimeter >= 4x tighter than row-major ({row_max:.2}m vs {morton_max:.2}m)"
+    );
+    assert!(
+        row_mean / morton_mean >= 2.5,
+        "expected Morton mean cluster perimeter >= 2.5x tighter than row-major ({row_mean:.2}m vs {morton_mean:.2}m)"
+    );
 }
