@@ -1476,6 +1476,7 @@ impl PlayApp {
             sun_softness_rad: 0.061,
             gi_bounce_intensity: 1.0,
             cutaway_roof_boxes,
+            ..VulkanRtFrameConfig::default()
         };
         let out = rt
             .render_scene(shader, &snap, &cfg)

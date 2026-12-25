@@ -377,8 +377,8 @@ mod native_clas {
 
     /// Cached GPU Triangle Cluster + Cluster-BLAS backing storage for a mesh slice.
     pub struct BuiltClasMeshCacheEntry {
-        pub tri_cluster_storage: GpuBuffer,
-        pub cluster_blas_storage: GpuBuffer,
+        pub(crate) tri_cluster_storage: GpuBuffer,
+        pub(crate) cluster_blas_storage: GpuBuffer,
         pub chunks: Vec<ClasChunkBlas>,
         pub cluster_count: u32,
     }

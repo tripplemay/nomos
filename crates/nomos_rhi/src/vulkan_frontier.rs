@@ -112,11 +112,11 @@ mod native_frontier {
     pub struct MeshShaderGBufferTargets {
         pub width: u32,
         pub height: u32,
-        pub pos_hit: GpuImage,
-        pub norm_rough: GpuImage,
-        pub albedo_metal: GpuImage,
-        pub emissive_depth: GpuImage,
-        pub depth: GpuImage,
+        pub(crate) pos_hit: GpuImage,
+        pub(crate) norm_rough: GpuImage,
+        pub(crate) albedo_metal: GpuImage,
+        pub(crate) emissive_depth: GpuImage,
+        pub(crate) depth: GpuImage,
     }
 
     impl MeshShaderGBufferTargets {
@@ -404,7 +404,7 @@ mod native_frontier {
         /// Records the `VK_EXT_mesh_shader` 4-MRT G-Buffer pass via Vulkan 1.3 Dynamic Rendering
         /// followed by the deferred inline `VK_KHR_ray_query` compute dispatch (zero primary rays!).
         #[allow(clippy::too_many_arguments)]
-        pub fn record_pass(
+        pub(crate) fn record_pass(
             &self,
             device: &ash::Device,
             mesh_loader: &mesh_shader::Device,
@@ -833,7 +833,7 @@ mod native_frontier {
         }
 
         #[allow(clippy::too_many_arguments)]
-        pub fn record_dispatch(
+        pub(crate) fn record_dispatch(
             &self,
             device: &ash::Device,
             rt_pipe_loader: &ray_tracing_pipeline::Device,

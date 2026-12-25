@@ -921,11 +921,13 @@ impl PlayerApp {
                 .iter()
                 .position(|&m| m == current)
                 .map_or(0, |i| (i + 1) % supported.len());
-            self.rt_pipeline_mode = supported[next_idx];
+            let vendor = caps.vendor;
+            let next_mode = supported[next_idx];
+            self.rt_pipeline_mode = next_mode;
             self.rt_mode_active = true;
             self.reset_rt_history();
-            let badge = hud::vulkan_rt_pipeline_hud_badge(caps.vendor, self.rt_pipeline_mode);
-            let msg = format!("{badge} ({})", self.rt_pipeline_mode.as_str());
+            let badge = hud::vulkan_rt_pipeline_hud_badge(vendor, next_mode);
+            let msg = format!("{badge} ({})", next_mode.as_str());
             println!("[nomos-player] Switched Vulkan RT pipeline -> {msg}");
             self.clock.set_toast(msg, 2.5);
         }
