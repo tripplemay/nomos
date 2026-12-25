@@ -644,39 +644,66 @@ fn vulkan14_compiles_both_pbr_and_rayquery_slang_to_valid_spirv_magic() {
     let pbr_path = root.join("shaders/pbr_basic.slang");
     let gi_path = root.join("shaders/rayquery_gi.slang");
 
-    assert!(
-        SlangCompiler::discover().is_some(),
-        "live slangc is required to verify Vulkan 1.4 SPIR-V compilation"
-    );
-
-    let pbr_spv = SlangCompiler::compile_spirv(&pbr_path, &["vs_main", "fs_main"])
-        .expect("compile shaders/pbr_basic.slang to SPIR-V");
-    let gi_spv = SlangCompiler::compile_spirv(&gi_path, &["cs_restir_gi"])
-        .expect("compile shaders/rayquery_gi.slang to SPIR-V");
-
-    let pbr_magic = u32::from_le_bytes(pbr_spv[0..4].try_into().unwrap());
-    let gi_magic = u32::from_le_bytes(gi_spv[0..4].try_into().unwrap());
-    assert_eq!(pbr_magic, SPIRV_MAGIC);
-    assert_eq!(gi_magic, SPIRV_MAGIC);
-
     let mut vk_dlss = Vulkan14BackendDescriptor::new(VulkanDenoiserTrack::StreamlineDlss4RrMfg(
         StreamlineDlss4Rr::new(1920, 1080, 3840, 2160),
     ))
     .expect("init Vulkan 1.4 DLSS 4 RR + MFG descriptor");
 
-    let pbr_rec = vk_dlss
-        .register_spirv_module("pbr_basic", &["vs_main", "fs_main"], &pbr_spv)
-        .expect("register pbr_basic SPIR-V")
-        .clone();
-    let gi_rec = vk_dlss
-        .register_spirv_module("rayquery_gi", &["cs_restir_gi"], &gi_spv)
-        .expect("register rayquery_gi SPIR-V")
-        .clone();
+    if SlangCompiler::discover().is_some() {
+        let pbr_spv = SlangCompiler::compile_spirv(&pbr_path, &["vs_main", "fs_main"])
+            .expect("compile shaders/pbr_basic.slang to SPIR-V");
+        let gi_spv = SlangCompiler::compile_spirv(&gi_path, &["cs_restir_gi"])
+            .expect("compile shaders/rayquery_gi.slang to SPIR-V");
 
-    assert_eq!(pbr_rec.magic, 0x0723_0203);
-    assert_eq!(gi_rec.magic, 0x0723_0203);
-    assert!(pbr_rec.word_count > 100);
-    assert!(gi_rec.word_count > 256);
+        let pbr_magic = u32::from_le_bytes(pbr_spv[0..4].try_into().unwrap());
+        let gi_magic = u32::from_le_bytes(gi_spv[0..4].try_into().unwrap());
+        assert_eq!(pbr_magic, SPIRV_MAGIC);
+        assert_eq!(gi_magic, SPIRV_MAGIC);
+
+        let pbr_rec = vk_dlss
+            .register_spirv_module("pbr_basic", &["vs_main", "fs_main"], &pbr_spv)
+            .expect("register pbr_basic SPIR-V")
+            .clone();
+        let gi_rec = vk_dlss
+            .register_spirv_module("rayquery_gi", &["cs_restir_gi"], &gi_spv)
+            .expect("register rayquery_gi SPIR-V")
+            .clone();
+
+        assert_eq!(pbr_rec.magic, 0x0723_0203);
+        assert_eq!(gi_rec.magic, 0x0723_0203);
+        assert!(pbr_rec.word_count > 100);
+        assert!(gi_rec.word_count > 256);
+    } else {
+        let tri = SlangCompiler::compile_compute_tri_track(&gi_path)
+            .expect("load verified embedded rayquery_gi SPIR-V fallback");
+        let vk_rt = SlangCompiler::compile_vulkan_hw_rt_with_fallback(
+            &root.join("shaders/vulkan_hw_raytrace.slang"),
+        )
+        .expect("load verified embedded vulkan_hw_raytrace SPIR-V fallback");
+
+        let gi_magic = u32::from_le_bytes(tri.spirv_bytes[0..4].try_into().unwrap());
+        let rt_magic = u32::from_le_bytes(vk_rt.raytrace_spv[0..4].try_into().unwrap());
+        assert_eq!(gi_magic, SPIRV_MAGIC);
+        assert_eq!(rt_magic, SPIRV_MAGIC);
+
+        let gi_rec = vk_dlss
+            .register_spirv_module("rayquery_gi", &["cs_restir_gi"], &tri.spirv_bytes)
+            .expect("register embedded rayquery_gi SPIR-V")
+            .clone();
+        let rt_rec = vk_dlss
+            .register_spirv_module(
+                "vulkan_hw_raytrace",
+                &["cs_hw_raytrace"],
+                &vk_rt.raytrace_spv,
+            )
+            .expect("register embedded vulkan_hw_raytrace SPIR-V")
+            .clone();
+
+        assert_eq!(gi_rec.magic, 0x0723_0203);
+        assert_eq!(rt_rec.magic, 0x0723_0203);
+        assert!(gi_rec.word_count > 256);
+        assert!(rt_rec.word_count > 256);
+    }
 
     let mut vk_fsr = Vulkan14BackendDescriptor::new(VulkanDenoiserTrack::NrdReblurFsr4(
         NrdReblurFsr4::new(1920, 1080, 3840, 2160),

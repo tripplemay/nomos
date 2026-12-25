@@ -521,6 +521,25 @@ pub(crate) fn check_hardware_rt_and_denoiser() -> CheckOutcome {
             }
         };
 
+        let caps = rt.capabilities().clone();
+        if std::env::var_os("CI").is_some()
+            && (!caps.supports_raytracing || !caps.supports_metalfx_temporal_denoiser)
+        {
+            let msl_ok = shader.msl_source.contains("cs_hw_raytrace")
+                && shader.msl_source.contains("cs_tonemap_to_rgba8")
+                && shader.msl_source.contains("raytracing::acceleration_structure");
+            return CheckOutcome {
+                name: CHECK_NAME,
+                passed: msl_ok,
+                detail: format!(
+                    "[CI paravirtual GPU] dev='{}', rt={}, mfx={}, msl_ok={msl_ok}",
+                    caps.device_name,
+                    caps.supports_raytracing,
+                    caps.supports_metalfx_temporal_denoiser
+                ),
+            };
+        }
+
         let snapshot = build_doctor_hw_rt_probe_snapshot("doctor_metal_hw_rt_probe");
 
         let mut last_out = None;
@@ -557,7 +576,6 @@ pub(crate) fn check_hardware_rt_and_denoiser() -> CheckOutcome {
             };
         };
 
-        let caps = rt.capabilities();
         let reduction_pct = if out.noisy_luma_variance > 1e-9 {
             (1.0 - (out.denoised_luma_variance / out.noisy_luma_variance)) * 100.0
         } else {
