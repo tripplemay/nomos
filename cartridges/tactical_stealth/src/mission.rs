@@ -169,6 +169,387 @@ pub struct MissionReplayOutcome {
     pub sim_blake3: [u8; 32],
 }
 
+/// Immutable context needed to deterministically step a detached Mission 01 [`SimWorld`]
+/// (e.g. during `nomos_save::TimeTravelRecorder::scrub_to_tick` re-simulation).
+#[derive(Clone, Debug)]
+pub struct Mission01SimContext {
+    pub scout_entity: EntityId,
+    pub sentry_entities: Vec<EntityId>,
+    pub sentries: Vec<JinSentrySpec>,
+    pub occluders: Vec<OccluderAabb>,
+    pub objective_pos: WorldPos,
+}
+
+impl Mission01SimContext {
+    /// Steps `sim` forward by exactly one authoritative tick using `raw_frame`.
+    pub fn step_sim_world(
+        &self,
+        sim: &mut SimWorld,
+        raw_frame: QuantizedInputFrame,
+    ) -> Result<(), AmmoConservationError> {
+        step_mission01_sim_world_ref(
+            sim,
+            self.scout_entity,
+            &self.sentry_entities,
+            &self.sentries,
+            &self.occluders,
+            self.objective_pos,
+            raw_frame,
+        )
+    }
+}
+
+fn collides_with_ground_occluder_ref(occluders: &[OccluderAabb], x_um: i64, z_um: i64) -> bool {
+    occluders.iter().any(|occ| {
+        occ.min_um[1] <= 0
+            && occ.max_um[1] > 0
+            && occ.contains_xz_expanded_strict(x_um, z_um, SCOUT_RADIUS_UM)
+    })
+}
+
+fn neutralize_sentry_ref(
+    sim: &mut SimWorld,
+    sentry_entities: &[EntityId],
+    occluders: &[OccluderAabb],
+    target_idx: usize,
+) {
+    let target_ent = sentry_entities[target_idx];
+    let Some(target_tf) = sim.get_component::<SimTransform>(target_ent) else {
+        return;
+    };
+    if let Some(mut rt) = sim.get_component::<SentryRuntimeState>(target_ent) {
+        rt.alive = 0;
+        rt.hp = 0;
+        rt.alertness_permille = 0;
+        rt.alert_state_code = AlertState::Unaware as u8;
+        let _ = sim.insert_component(target_ent, rt);
+    }
+    if let Some(mut vis) = sim.get_component::<SentryVisionInterlock>(target_ent) {
+        vis.alertness_permille = 0;
+        let _ = sim.insert_component(target_ent, vis);
+    }
+
+    // Vision-Interlock consequence: any living sentry with line-of-sight to the fallen comrade
+    // immediately spikes alertness!
+    for (obs_idx, &obs_ent) in sentry_entities.iter().enumerate() {
+        if obs_idx == target_idx {
+            continue;
+        }
+        let Some(mut obs_rt) = sim.get_component::<SentryRuntimeState>(obs_ent) else {
+            continue;
+        };
+        if obs_rt.alive == 0 {
+            continue;
+        }
+        let Some(obs_tf) = sim.get_component::<SimTransform>(obs_ent) else {
+            continue;
+        };
+        let Some(mut obs_vis) = sim.get_component::<SentryVisionInterlock>(obs_ent) else {
+            continue;
+        };
+
+        if is_point_in_sentry_vision(
+            obs_tf.position,
+            obs_tf.yaw_micro_rad,
+            obs_vis,
+            target_tf.position,
+            occluders,
+        ) {
+            obs_rt.alertness_permille = obs_rt.alertness_permille.saturating_add(550).min(1000);
+            obs_rt.alert_state_code =
+                AlertState::from_alertness_permille(obs_rt.alertness_permille) as u8;
+            obs_vis.alertness_permille = obs_rt.alertness_permille as u16;
+            let _ = sim.insert_component(obs_ent, obs_rt);
+            let _ = sim.insert_component(obs_ent, obs_vis);
+        }
+    }
+}
+
+fn resolve_suppressed_shot_ref(
+    sim: &mut SimWorld,
+    sentry_entities: &[EntityId],
+    occluders: &[OccluderAabb],
+    shooter_pos: WorldPos,
+    shooter_yaw_micro_rad: i32,
+) -> Option<usize> {
+    let (sin_y, cos_y) = DetMath::sin_cos_f64((shooter_yaw_micro_rad as f64) * 1e-6_f64);
+    let fwd_x = -sin_y;
+    let fwd_z = -cos_y;
+
+    let mut best_hit: Option<(i128, usize)> = None;
+
+    for (idx, &sentry_ent) in sentry_entities.iter().enumerate() {
+        let Some(rt) = sim.get_component::<SentryRuntimeState>(sentry_ent) else {
+            continue;
+        };
+        if rt.alive == 0 {
+            continue;
+        }
+        let Some(s_tf) = sim.get_component::<SimTransform>(sentry_ent) else {
+            continue;
+        };
+        let [dx, _, dz] = s_tf.position.delta_um_i128(shooter_pos);
+        let along = DetMath::round_f64((dx as f64) * fwd_x + (dz as f64) * fwd_z) as i128;
+        if along <= 0 || along > SUPPRESSED_RIFLE_RANGE_UM {
+            continue;
+        }
+        // Perpendicular distance to XZ shot ray: |dx * (-fwd_z) + dz * fwd_x|.
+        let perp =
+            DetMath::round_f64((dx as f64) * (-fwd_z) + (dz as f64) * fwd_x).abs() as i128;
+        if perp > SUPPRESSED_SHOT_HIT_RADIUS_UM {
+            continue;
+        }
+        if is_line_of_sight_occluded(shooter_pos, s_tf.position, occluders) {
+            continue;
+        }
+        if best_hit.is_none_or(|(best_d, _)| along < best_d) {
+            best_hit = Some((along, idx));
+        }
+    }
+
+    if let Some((_, hit_idx)) = best_hit {
+        neutralize_sentry_ref(sim, sentry_entities, occluders, hit_idx);
+        Some(hit_idx)
+    } else {
+        None
+    }
+}
+
+fn resolve_silent_takedown_ref(
+    sim: &mut SimWorld,
+    sentry_entities: &[EntityId],
+    occluders: &[OccluderAabb],
+    scout_pos: WorldPos,
+) -> Option<usize> {
+    let max_sq = TAKEDOWN_RANGE_UM * TAKEDOWN_RANGE_UM;
+    let mut best: Option<(i128, usize)> = None;
+
+    for (idx, &sentry_ent) in sentry_entities.iter().enumerate() {
+        let Some(rt) = sim.get_component::<SentryRuntimeState>(sentry_ent) else {
+            continue;
+        };
+        if rt.alive == 0 {
+            continue;
+        }
+        let Some(s_tf) = sim.get_component::<SimTransform>(sentry_ent) else {
+            continue;
+        };
+        let [dx, dy, dz] = s_tf.position.delta_um_i128(scout_pos);
+        if dy.abs() > 1_500_000 {
+            continue;
+        }
+        let dist_sq = dx * dx + dz * dz;
+        if dist_sq <= max_sq
+            && !is_line_of_sight_occluded(scout_pos, s_tf.position, occluders)
+            && best.is_none_or(|(d, _)| dist_sq < d)
+        {
+            best = Some((dist_sq, idx));
+        }
+    }
+
+    if let Some((_, hit_idx)) = best {
+        neutralize_sentry_ref(sim, sentry_entities, occluders, hit_idx);
+        Some(hit_idx)
+    } else {
+        None
+    }
+}
+
+/// Shared zero-allocation authoritative Mission 01 simulation step over any `SimWorld`.
+pub fn step_mission01_sim_world_ref(
+    sim: &mut SimWorld,
+    scout_entity: EntityId,
+    sentry_entities: &[EntityId],
+    sentries: &[JinSentrySpec],
+    occluders: &[OccluderAabb],
+    objective_pos: WorldPos,
+    raw_frame: QuantizedInputFrame,
+) -> Result<(), AmmoConservationError> {
+    let frame = raw_frame.sanitized();
+    let sim_buttons = frame.action_buttons_mask & input_bits::SIM_AUTHORITATIVE_MASK;
+
+    let mut scout_state = sim
+        .get_component::<ScoutStealthState>(scout_entity)
+        .expect("scout has ScoutStealthState");
+    let mut scout_tf = sim
+        .get_component::<SimTransform>(scout_entity)
+        .expect("scout has SimTransform");
+
+    let pressed = sim_buttons & !scout_state.prev_sim_buttons_mask;
+    scout_state.prev_sim_buttons_mask = sim_buttons;
+
+    // 1. Crouch / stealth posture toggle.
+    if (pressed & input_bits::CROUCH_TOGGLE) != 0 {
+        scout_state.crouched = u8::from(scout_state.crouched == 0);
+    }
+
+    // 2. Deterministic aim yaw/pitch integration.
+    scout_tf.yaw_micro_rad = normalize_yaw_micro_rad(
+        i64::from(scout_tf.yaw_micro_rad) + i64::from(frame.aim_yaw_delta_micro_rad),
+    );
+    scout_tf.pitch_micro_rad = scout_tf
+        .pitch_micro_rad
+        .saturating_add(frame.aim_pitch_delta_micro_rad)
+        .clamp(-1_200_000, 1_200_000);
+
+    // 3. Quantized movement with axis-separated solid AABB sliding collision.
+    let move_x = i64::from(frame.move_x_permille);
+    let move_z = i64::from(frame.move_z_permille);
+    let is_moving = move_x != 0 || move_z != 0;
+
+    if is_moving && scout_state.alive == 1 {
+        let speed = if scout_state.crouched == 1 {
+            SCOUT_CROUCH_SPEED_UM_PER_TICK
+        } else {
+            SCOUT_STAND_SPEED_UM_PER_TICK
+        };
+        let mag_sq = (move_x * move_x + move_z * move_z) as f64;
+        let mag = DetMath::sqrt_f64(mag_sq);
+        let scale = if mag > 1000.0 { 1000.0 / mag } else { 1.0 };
+
+        let step_x =
+            DetMath::round_f64((move_x as f64) * scale * (speed as f64) / 1000.0) as i64;
+        let step_z =
+            DetMath::round_f64((move_z as f64) * scale * (speed as f64) / 1000.0) as i64;
+
+        let cand_x = scout_tf
+            .position
+            .0
+            .x
+            .saturating_add(step_x)
+            .clamp(-12 * MICROMETERS_PER_METER, 12 * MICROMETERS_PER_METER);
+        if !collides_with_ground_occluder_ref(occluders, cand_x, scout_tf.position.0.z) {
+            scout_tf.position.0.x = cand_x;
+        }
+
+        let cand_z = scout_tf
+            .position
+            .0
+            .z
+            .saturating_add(step_z)
+            .clamp(-20 * MICROMETERS_PER_METER, 2 * MICROMETERS_PER_METER);
+        if !collides_with_ground_occluder_ref(occluders, scout_tf.position.0.x, cand_z) {
+            scout_tf.position.0.z = cand_z;
+        }
+
+        // If no explicit aim yaw delta was supplied, align scout heading toward movement vector.
+        if frame.aim_yaw_delta_micro_rad == 0 {
+            scout_tf.yaw_micro_rad =
+                yaw_micro_rad_from_xz_delta(i128::from(step_x), i128::from(step_z));
+        }
+    }
+
+    // Write updated scout transform before weapon/takedown checks.
+    let _ = sim.insert_component(scout_entity, scout_tf);
+
+    // 4. Suppressed weapon firing under strict L2 ModernAmmoStock conservation.
+    if (pressed & input_bits::FIRE_SUPPRESSED) != 0 && scout_state.alive == 1 {
+        let ammo = sim
+            .get_component::<ModernAmmoStock>(scout_entity)
+            .expect("scout has ModernAmmoStock");
+        ammo.verify_conservation_invariant()?;
+        if ammo.current_rounds > 0 {
+            let updated_ammo = fire_modern_weapon_system(sim, scout_entity, 1)?;
+            updated_ammo.verify_conservation_invariant()?;
+            if resolve_suppressed_shot_ref(
+                sim,
+                sentry_entities,
+                occluders,
+                scout_tf.position,
+                scout_tf.yaw_micro_rad,
+            )
+            .is_some()
+            {
+                scout_state.sentries_neutralized =
+                    scout_state.sentries_neutralized.saturating_add(1);
+            }
+        }
+    }
+
+    // 5. Silent close-quarters takedown (zero ammo expended).
+    if (pressed & input_bits::SILENT_TAKEDOWN) != 0
+        && scout_state.alive == 1
+        && resolve_silent_takedown_ref(sim, sentry_entities, occluders, scout_tf.position).is_some()
+    {
+        scout_state.sentries_neutralized = scout_state.sentries_neutralized.saturating_add(1);
+    }
+
+    // 6. Advance authoritative simulation tick, patrol sentries, and evaluate vision/alertness.
+    let next_tick = sim
+        .advance_tick()
+        .expect("Mission 01 simulation tick overflow");
+
+    let mut max_alertness = 0u32;
+    for idx in 0..sentry_entities.len() {
+        let sentry_ent = sentry_entities[idx];
+        let Some(mut rt) = sim.get_component::<SentryRuntimeState>(sentry_ent) else {
+            continue;
+        };
+        if rt.alive == 0 {
+            continue;
+        }
+        let Some(mut vis) = sim.get_component::<SentryVisionInterlock>(sentry_ent) else {
+            continue;
+        };
+
+        let (s_pos, s_yaw) = sentries[idx].pose_at_tick(next_tick);
+        let _ = sim.insert_component(
+            sentry_ent,
+            SimTransform {
+                position: s_pos,
+                yaw_micro_rad: s_yaw,
+                pitch_micro_rad: 0,
+            },
+        );
+
+        let prev_alarmed = rt.alertness_permille >= 1000;
+        let spotted =
+            is_point_in_sentry_vision(s_pos, s_yaw, vis, scout_tf.position, occluders);
+
+        // Check standing footstep proximity noise (crouching is silent!).
+        let [dx, dy, dz] = scout_tf.position.delta_um_i128(s_pos);
+        let heard_footsteps = is_moving
+            && scout_state.crouched == 0
+            && dy.abs() <= 2_000_000
+            && (dx * dx + dz * dz)
+                <= (STANDING_FOOTSTEP_NOISE_RANGE_UM * STANDING_FOOTSTEP_NOISE_RANGE_UM);
+
+        if spotted {
+            let gain = if scout_state.crouched == 1 { 70 } else { 130 };
+            rt.alertness_permille = rt.alertness_permille.saturating_add(gain).min(1000);
+        } else if heard_footsteps {
+            rt.alertness_permille = rt.alertness_permille.saturating_add(45).min(1000);
+        } else if rt.alertness_permille > 0 && rt.alertness_permille < 1000 {
+            rt.alertness_permille = rt.alertness_permille.saturating_sub(15);
+        }
+
+        if !prev_alarmed && rt.alertness_permille >= 1000 {
+            scout_state.alerts_triggered = scout_state.alerts_triggered.saturating_add(1);
+        }
+
+        rt.alert_state_code = AlertState::from_alertness_permille(rt.alertness_permille) as u8;
+        vis.alertness_permille = rt.alertness_permille as u16;
+        max_alertness = max_alertness.max(rt.alertness_permille);
+
+        let _ = sim.insert_component(sentry_ent, rt);
+        let _ = sim.insert_component(sentry_ent, vis);
+    }
+
+    scout_state.max_alertness_permille = max_alertness;
+    let current_alert = AlertState::from_alertness_permille(max_alertness);
+    scout_state.alert_state_code = scout_state.alert_state_code.max(current_alert as u8);
+
+    // 7. Check relay_gatehouse infiltration objective completion.
+    let [ox, _, oz] = scout_tf.position.delta_um_i128(objective_pos);
+    if scout_state.alive == 1 && (ox * ox + oz * oz) <= (OBJECTIVE_RADIUS_UM * OBJECTIVE_RADIUS_UM)
+    {
+        scout_state.objective_complete = 1;
+    }
+
+    let _ = sim.insert_component(scout_entity, scout_state);
+    Ok(())
+}
+
 /// Playable Mission 01 (*《清河驿夜袭》*) session uniting authoritative `SimWorld` and
 /// strictly downstream read-only `PresentationWorld`.
 pub struct Mission01Session {
@@ -346,154 +727,28 @@ impl Mission01Session {
             .expect("scout has SimTransform")
     }
 
-    /// Checks whether a ground-floor actor position collides with any solid occluder.
-    fn collides_with_ground_occluder(&self, x_um: i64, z_um: i64) -> bool {
-        self.occluders.iter().any(|occ| {
-            occ.min_um[1] <= 0
-                && occ.max_um[1] > 0
-                && occ.contains_xz_expanded_strict(x_um, z_um, SCOUT_RADIUS_UM)
-        })
-    }
-
-    /// Resolves a deterministic suppressed modern rifle shot along the scout's aim direction.
-    ///
-    /// Returns the index of the neutralized sentry if a shot connected unobstructed.
-    fn resolve_suppressed_shot(
-        &mut self,
-        shooter_pos: WorldPos,
-        shooter_yaw_micro_rad: i32,
-    ) -> Option<usize> {
-        let (sin_y, cos_y) = DetMath::sin_cos_f64((shooter_yaw_micro_rad as f64) * 1e-6_f64);
-        let fwd_x = -sin_y;
-        let fwd_z = -cos_y;
-
-        let mut best_hit: Option<(i128, usize)> = None;
-
-        for (idx, &sentry_ent) in self.sentry_entities.iter().enumerate() {
-            let Some(rt) = self.sim.get_component::<SentryRuntimeState>(sentry_ent) else {
-                continue;
-            };
-            if rt.alive == 0 {
-                continue;
-            }
-            let Some(s_tf) = self.sim.get_component::<SimTransform>(sentry_ent) else {
-                continue;
-            };
-            let [dx, _, dz] = s_tf.position.delta_um_i128(shooter_pos);
-            let along = DetMath::round_f64((dx as f64) * fwd_x + (dz as f64) * fwd_z) as i128;
-            if along <= 0 || along > SUPPRESSED_RIFLE_RANGE_UM {
-                continue;
-            }
-            // Perpendicular distance to XZ shot ray: |dx * (-fwd_z) + dz * fwd_x|.
-            let perp =
-                DetMath::round_f64((dx as f64) * (-fwd_z) + (dz as f64) * fwd_x).abs() as i128;
-            if perp > SUPPRESSED_SHOT_HIT_RADIUS_UM {
-                continue;
-            }
-            if is_line_of_sight_occluded(shooter_pos, s_tf.position, &self.occluders) {
-                continue;
-            }
-            if best_hit.is_none_or(|(best_d, _)| along < best_d) {
-                best_hit = Some((along, idx));
-            }
-        }
-
-        if let Some((_, hit_idx)) = best_hit {
-            self.neutralize_sentry(hit_idx);
-            Some(hit_idx)
-        } else {
-            None
+    /// Captures a detached [`Mission01SimContext`] for deterministic time-travel scrubbing.
+    pub fn sim_context(&self) -> Mission01SimContext {
+        Mission01SimContext {
+            scout_entity: self.scout_entity,
+            sentry_entities: self.sentry_entities.clone(),
+            sentries: self.sentries.clone(),
+            occluders: self.occluders.clone(),
+            objective_pos: self.objective_pos,
         }
     }
 
-    /// Resolves a silent close-quarters takedown against the closest unobstructed sentry (`<= 2.2 m`).
-    fn resolve_silent_takedown(&mut self, scout_pos: WorldPos) -> Option<usize> {
-        let max_sq = TAKEDOWN_RANGE_UM * TAKEDOWN_RANGE_UM;
-        let mut best: Option<(i128, usize)> = None;
-
-        for (idx, &sentry_ent) in self.sentry_entities.iter().enumerate() {
-            let Some(rt) = self.sim.get_component::<SentryRuntimeState>(sentry_ent) else {
-                continue;
-            };
-            if rt.alive == 0 {
-                continue;
-            }
-            let Some(s_tf) = self.sim.get_component::<SimTransform>(sentry_ent) else {
-                continue;
-            };
-            let [dx, dy, dz] = s_tf.position.delta_um_i128(scout_pos);
-            if dy.abs() > 1_500_000 {
-                continue;
-            }
-            let dist_sq = dx * dx + dz * dz;
-            if dist_sq <= max_sq
-                && !is_line_of_sight_occluded(scout_pos, s_tf.position, &self.occluders)
-                && best.is_none_or(|(d, _)| dist_sq < d)
-            {
-                best = Some((dist_sq, idx));
-            }
+    /// Replaces the authoritative [`SimWorld`] with a verified restored snapshot and syncs
+    /// `PresentationWorld` strictly one-way through [`nomos_ecs::SimWorldView`].
+    pub fn restore_sim_world(&mut self, restored_sim: SimWorld) {
+        self.sim = restored_sim;
+        let scout_pos = self.scout_transform().position;
+        self.presentation.set_camera_origin(scout_pos);
+        {
+            let view = self.sim.view();
+            let _ = self.presentation.sync_from_sim(&view);
         }
-
-        if let Some((_, hit_idx)) = best {
-            self.neutralize_sentry(hit_idx);
-            Some(hit_idx)
-        } else {
-            None
-        }
-    }
-
-    /// Neutralizes sentry `target_idx` and escalates alertness on any interlocked observing sentry.
-    fn neutralize_sentry(&mut self, target_idx: usize) {
-        let target_ent = self.sentry_entities[target_idx];
-        let Some(target_tf) = self.sim.get_component::<SimTransform>(target_ent) else {
-            return;
-        };
-        if let Some(mut rt) = self.sim.get_component::<SentryRuntimeState>(target_ent) {
-            rt.alive = 0;
-            rt.hp = 0;
-            rt.alertness_permille = 0;
-            rt.alert_state_code = AlertState::Unaware as u8;
-            let _ = self.sim.insert_component(target_ent, rt);
-        }
-        if let Some(mut vis) = self.sim.get_component::<SentryVisionInterlock>(target_ent) {
-            vis.alertness_permille = 0;
-            let _ = self.sim.insert_component(target_ent, vis);
-        }
-
-        // Vision-Interlock consequence: any living sentry with line-of-sight to the fallen comrade
-        // immediately spikes alertness!
-        for (obs_idx, &obs_ent) in self.sentry_entities.iter().enumerate() {
-            if obs_idx == target_idx {
-                continue;
-            }
-            let Some(mut obs_rt) = self.sim.get_component::<SentryRuntimeState>(obs_ent) else {
-                continue;
-            };
-            if obs_rt.alive == 0 {
-                continue;
-            }
-            let Some(obs_tf) = self.sim.get_component::<SimTransform>(obs_ent) else {
-                continue;
-            };
-            let Some(mut obs_vis) = self.sim.get_component::<SentryVisionInterlock>(obs_ent) else {
-                continue;
-            };
-
-            if is_point_in_sentry_vision(
-                obs_tf.position,
-                obs_tf.yaw_micro_rad,
-                obs_vis,
-                target_tf.position,
-                &self.occluders,
-            ) {
-                obs_rt.alertness_permille = obs_rt.alertness_permille.saturating_add(550).min(1000);
-                obs_rt.alert_state_code =
-                    AlertState::from_alertness_permille(obs_rt.alertness_permille) as u8;
-                obs_vis.alertness_permille = obs_rt.alertness_permille as u16;
-                let _ = self.sim.insert_component(obs_ent, obs_rt);
-                let _ = self.sim.insert_component(obs_ent, obs_vis);
-            }
-        }
+        self.sim.clear_dirty_tracking();
     }
 
     /// Advances Mission 01 by exactly one authoritative simulation tick using `raw_frame`, then
@@ -503,184 +758,16 @@ impl Mission01Session {
         raw_frame: QuantizedInputFrame,
     ) -> Result<(), AmmoConservationError> {
         let frame = raw_frame.sanitized();
-        let sim_buttons = frame.action_buttons_mask & input_bits::SIM_AUTHORITATIVE_MASK;
-
-        let mut scout_state = self.scout_state();
-        let mut scout_tf = self.scout_transform();
-
-        let pressed = sim_buttons & !scout_state.prev_sim_buttons_mask;
-        scout_state.prev_sim_buttons_mask = sim_buttons;
-
-        // 1. Crouch / stealth posture toggle.
-        if (pressed & input_bits::CROUCH_TOGGLE) != 0 {
-            scout_state.crouched = u8::from(scout_state.crouched == 0);
-        }
-
-        // 2. Deterministic aim yaw/pitch integration.
-        scout_tf.yaw_micro_rad = normalize_yaw_micro_rad(
-            i64::from(scout_tf.yaw_micro_rad) + i64::from(frame.aim_yaw_delta_micro_rad),
-        );
-        scout_tf.pitch_micro_rad = scout_tf
-            .pitch_micro_rad
-            .saturating_add(frame.aim_pitch_delta_micro_rad)
-            .clamp(-1_200_000, 1_200_000);
-
-        // 3. Quantized movement with axis-separated solid AABB sliding collision.
-        let move_x = i64::from(frame.move_x_permille);
-        let move_z = i64::from(frame.move_z_permille);
-        let is_moving = move_x != 0 || move_z != 0;
-
-        if is_moving && scout_state.alive == 1 {
-            let speed = if scout_state.crouched == 1 {
-                SCOUT_CROUCH_SPEED_UM_PER_TICK
-            } else {
-                SCOUT_STAND_SPEED_UM_PER_TICK
-            };
-            let mag_sq = (move_x * move_x + move_z * move_z) as f64;
-            let mag = DetMath::sqrt_f64(mag_sq);
-            let scale = if mag > 1000.0 { 1000.0 / mag } else { 1.0 };
-
-            let step_x =
-                DetMath::round_f64((move_x as f64) * scale * (speed as f64) / 1000.0) as i64;
-            let step_z =
-                DetMath::round_f64((move_z as f64) * scale * (speed as f64) / 1000.0) as i64;
-
-            let cand_x = scout_tf
-                .position
-                .0
-                .x
-                .saturating_add(step_x)
-                .clamp(-12 * MICROMETERS_PER_METER, 12 * MICROMETERS_PER_METER);
-            if !self.collides_with_ground_occluder(cand_x, scout_tf.position.0.z) {
-                scout_tf.position.0.x = cand_x;
-            }
-
-            let cand_z = scout_tf
-                .position
-                .0
-                .z
-                .saturating_add(step_z)
-                .clamp(-20 * MICROMETERS_PER_METER, 2 * MICROMETERS_PER_METER);
-            if !self.collides_with_ground_occluder(scout_tf.position.0.x, cand_z) {
-                scout_tf.position.0.z = cand_z;
-            }
-
-            // If no explicit aim yaw delta was supplied, align scout heading toward movement vector.
-            if frame.aim_yaw_delta_micro_rad == 0 {
-                scout_tf.yaw_micro_rad =
-                    yaw_micro_rad_from_xz_delta(i128::from(step_x), i128::from(step_z));
-            }
-        }
-
-        // Write updated scout transform before weapon/takedown checks.
-        let _ = self.sim.insert_component(self.scout_entity, scout_tf);
-
-        // 4. Suppressed weapon firing under strict L2 ModernAmmoStock conservation.
-        if (pressed & input_bits::FIRE_SUPPRESSED) != 0 && scout_state.alive == 1 {
-            let ammo = self.scout_ammo();
-            ammo.verify_conservation_invariant()?;
-            if ammo.current_rounds > 0 {
-                let updated_ammo = fire_modern_weapon_system(&mut self.sim, self.scout_entity, 1)?;
-                updated_ammo.verify_conservation_invariant()?;
-                if self
-                    .resolve_suppressed_shot(scout_tf.position, scout_tf.yaw_micro_rad)
-                    .is_some()
-                {
-                    scout_state.sentries_neutralized =
-                        scout_state.sentries_neutralized.saturating_add(1);
-                }
-            }
-        }
-
-        // 5. Silent close-quarters takedown (zero ammo expended).
-        if (pressed & input_bits::SILENT_TAKEDOWN) != 0
-            && scout_state.alive == 1
-            && self.resolve_silent_takedown(scout_tf.position).is_some()
-        {
-            scout_state.sentries_neutralized = scout_state.sentries_neutralized.saturating_add(1);
-        }
-
-        // 6. Advance authoritative simulation tick, patrol sentries, and evaluate vision/alertness.
-        let next_tick = self
-            .sim
-            .advance_tick()
-            .expect("Mission 01 simulation tick overflow");
-
-        let mut max_alertness = 0u32;
-        for idx in 0..self.sentry_entities.len() {
-            let sentry_ent = self.sentry_entities[idx];
-            let Some(mut rt) = self.sim.get_component::<SentryRuntimeState>(sentry_ent) else {
-                continue;
-            };
-            if rt.alive == 0 {
-                continue;
-            }
-            let Some(mut vis) = self.sim.get_component::<SentryVisionInterlock>(sentry_ent) else {
-                continue;
-            };
-
-            let (s_pos, s_yaw) = self.sentries[idx].pose_at_tick(next_tick);
-            let _ = self.sim.insert_component(
-                sentry_ent,
-                SimTransform {
-                    position: s_pos,
-                    yaw_micro_rad: s_yaw,
-                    pitch_micro_rad: 0,
-                },
-            );
-
-            let prev_alarmed = rt.alertness_permille >= 1000;
-            let spotted = is_point_in_sentry_vision(
-                s_pos,
-                s_yaw,
-                vis,
-                scout_tf.position,
-                &self.occluders,
-            );
-
-            // Check standing footstep proximity noise (crouching is silent!).
-            let [dx, dy, dz] = scout_tf.position.delta_um_i128(s_pos);
-            let heard_footsteps = is_moving
-                && scout_state.crouched == 0
-                && dy.abs() <= 2_000_000
-                && (dx * dx + dz * dz)
-                    <= (STANDING_FOOTSTEP_NOISE_RANGE_UM * STANDING_FOOTSTEP_NOISE_RANGE_UM);
-
-            if spotted {
-                let gain = if scout_state.crouched == 1 { 70 } else { 130 };
-                rt.alertness_permille = rt.alertness_permille.saturating_add(gain).min(1000);
-            } else if heard_footsteps {
-                rt.alertness_permille = rt.alertness_permille.saturating_add(45).min(1000);
-            } else if rt.alertness_permille > 0 && rt.alertness_permille < 1000 {
-                rt.alertness_permille = rt.alertness_permille.saturating_sub(15);
-            }
-
-            if !prev_alarmed && rt.alertness_permille >= 1000 {
-                scout_state.alerts_triggered = scout_state.alerts_triggered.saturating_add(1);
-            }
-
-            rt.alert_state_code = AlertState::from_alertness_permille(rt.alertness_permille) as u8;
-            vis.alertness_permille = rt.alertness_permille as u16;
-            max_alertness = max_alertness.max(rt.alertness_permille);
-
-            let _ = self.sim.insert_component(sentry_ent, rt);
-            let _ = self.sim.insert_component(sentry_ent, vis);
-        }
-
-        scout_state.max_alertness_permille = max_alertness;
-        let current_alert = AlertState::from_alertness_permille(max_alertness);
-        scout_state.alert_state_code = scout_state
-            .alert_state_code
-            .max(current_alert as u8);
-
-        // 7. Check relay_gatehouse infiltration objective completion.
-        let [ox, _, oz] = scout_tf.position.delta_um_i128(self.objective_pos);
-        if scout_state.alive == 1 && (ox * ox + oz * oz) <= (OBJECTIVE_RADIUS_UM * OBJECTIVE_RADIUS_UM)
-        {
-            scout_state.objective_complete = 1;
-        }
-
-        let _ = self.sim.insert_component(self.scout_entity, scout_state);
+        step_mission01_sim_world_ref(
+            &mut self.sim,
+            self.scout_entity,
+            &self.sentry_entities,
+            &self.sentries,
+            &self.occluders,
+            self.objective_pos,
+            frame,
+        )?;
+        let scout_tf = self.scout_transform();
 
         // 8. One-way PresentationWorld sync & presentation-only roof cutaway toggle.
         let cutaway_down = (frame.action_buttons_mask & input_bits::ROOF_CUTAWAY_TOGGLE) != 0;

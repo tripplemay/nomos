@@ -12,6 +12,7 @@
 mod camera;
 mod fps_mode;
 mod hud;
+mod living_world;
 mod qinghe_mode;
 
 use std::collections::BTreeSet;
@@ -49,7 +50,13 @@ use winit::window::{Window, WindowAttributes, WindowId};
 use crate::camera::CameraRigMode;
 use crate::fps_mode::{FpsShowcaseMode, FpsSubMode};
 use crate::hud::{render_hud_canvas, HUD_HEIGHT, HUD_WIDTH};
+use crate::living_world::{
+    build_qinghe_save_migration_registry, write_legacy_v1_save_fixture,
+    LIVING_WORLD_CAPTURE_DIR_REL, SAVE_SCHEMA_V3, TIME_TRAVEL_REWIND_TICKS,
+};
 use crate::qinghe_mode::QingheMode;
+use nomos_core::{Tick, WorldPos};
+use nomos_nav::{NavCorridorQuery, CURTAIN_BUFFER_BUDGET_US, DEFAULT_AGENT_RADIUS_UM};
 
 #[cfg(target_os = "macos")]
 const WINDOW_TITLE: &str =
@@ -98,6 +105,7 @@ pub struct PlayerConfig {
     pub height: u32,
     pub smoke_window: bool,
     pub smoke_rt: bool,
+    pub smoke_living_world: bool,
     pub headless_rt: bool,
     pub rt_enabled: bool,
     pub rt_pipeline: VulkanRtPipelineMode,
@@ -112,6 +120,7 @@ impl Default for PlayerConfig {
             height: 720,
             smoke_window: false,
             smoke_rt: false,
+            smoke_living_world: false,
             headless_rt: false,
             rt_enabled: false,
             rt_pipeline: VulkanRtPipelineMode::AutoFrontier,
@@ -150,6 +159,7 @@ fn parse_size_arg(spec: &str) -> Result<(u32, u32), String> {
 
 pub fn parse_cli_args(args: &[String]) -> Result<Option<PlayerConfig>, String> {
     let mut cfg = PlayerConfig::default();
+    let mut explicit_capture_dir = false;
     let mut i = 0_usize;
     while i < args.len() {
         match args[i].as_str() {
@@ -200,6 +210,10 @@ pub fn parse_cli_args(args: &[String]) -> Result<Option<PlayerConfig>, String> {
                 cfg.smoke_rt = true;
                 i += 1;
             }
+            "--smoke-living-world" => {
+                cfg.smoke_living_world = true;
+                i += 1;
+            }
             "--headless-rt" => {
                 cfg.headless_rt = true;
                 cfg.smoke_rt = true;
@@ -211,6 +225,7 @@ pub fn parse_cli_args(args: &[String]) -> Result<Option<PlayerConfig>, String> {
                     .get(i + 1)
                     .ok_or_else(|| "missing path after --capture-dir".to_owned())?;
                 cfg.capture_dir = PathBuf::from(val);
+                explicit_capture_dir = true;
                 i += 2;
             }
             other => {
@@ -219,6 +234,9 @@ pub fn parse_cli_args(args: &[String]) -> Result<Option<PlayerConfig>, String> {
                 ));
             }
         }
+    }
+    if cfg.smoke_living_world && !explicit_capture_dir {
+        cfg.capture_dir = PathBuf::from(LIVING_WORLD_CAPTURE_DIR_REL);
     }
     Ok(Some(cfg))
 }
@@ -239,6 +257,8 @@ fn print_help() {
     println!("  --smoke-rt                Run 8-frame Hardware RT + denoiser verification (Normal &");
     println!("                            BVH Roof-Cutaway), capture 2 HUD-composited PNGs, exit 0");
     println!("                            (auto-falls back to offscreen GPU capture in headless SSH/Session-0)");
+    println!("  --smoke-living-world      Headless Living-World verification: F6/F7 Save/Load v1->v3,");
+    println!("                            F8 Time-Travel Rewind, F9 CaMeL AI Director T+30, 4 PNGs");
     println!("  --headless-rt             Force offscreen Session-0 headless GPU capture for --smoke-rt");
     println!("  --capture-dir <dir>       Output directory for --smoke-window / --smoke-rt PNGs");
     println!("                            (default: target/nomos_preview/window_smoke)");
@@ -687,7 +707,7 @@ impl PlayerApp {
         let rt_shader = SlangCompiler::compile_vulkan_hw_rt_with_fallback(&rt_shader_path)
             .map_err(|e| format!("failed to compile Vulkan HW RT shader: {e}"))?;
 
-        let watcher = if config.smoke_window || config.smoke_rt {
+        let watcher = if config.smoke_window || config.smoke_rt || config.smoke_living_world {
             None
         } else {
             LiveAssetWatcher::start(&scene_dir, &shader_path, &rt_shader_path)
@@ -782,8 +802,9 @@ impl PlayerApp {
         let qinghe = QingheMode::new(scene_dir.clone());
         let fps_mode = FpsShowcaseMode::new();
         let active_cartridge = config.cartridge;
-        let smoke = (config.smoke_window && !config.smoke_rt).then(SmokeWindowDriver::new);
-        let smoke_rt = config.smoke_rt.then(SmokeRtDriver::new);
+        let smoke = (config.smoke_window && !config.smoke_rt && !config.smoke_living_world)
+            .then(SmokeWindowDriver::new);
+        let smoke_rt = (config.smoke_rt && !config.smoke_living_world).then(SmokeRtDriver::new);
         let rt_pipeline_mode = config.rt_pipeline;
 
         Ok(Self {
@@ -1055,12 +1076,20 @@ impl PlayerApp {
                         .camera
                         .step_free_flight((right as f32) * 10.0, up * 8.0, (fwd as f32) * 10.0, dt_f);
                     for _ in 0..sim_steps {
-                        self.qinghe.step_sim_tick(0, 0);
+                        if let Some(msg) = self.qinghe.step_sim_tick(0, 0) {
+                            self.reset_rt_history();
+                            println!("[ai-director] {msg}");
+                            self.clock.set_toast(msg, 3.0);
+                        }
                     }
                 } else {
                     let (mx, mz) = self.qinghe.camera.camera_relative_move_permille(right, fwd);
                     for _ in 0..sim_steps {
-                        self.qinghe.step_sim_tick(mx, mz);
+                        if let Some(msg) = self.qinghe.step_sim_tick(mx, mz) {
+                            self.reset_rt_history();
+                            println!("[ai-director] {msg}");
+                            self.clock.set_toast(msg, 3.0);
+                        }
                     }
                 }
                 self.qinghe.tick_visual_frame();
@@ -2224,6 +2253,318 @@ impl PlayerApp {
         }
         event_loop.exit();
     }
+
+    fn capture_living_world_frame(
+        &mut self,
+        out_dir: &Path,
+        file_name: &str,
+        w: u32,
+        h: u32,
+    ) -> Result<RenderedFrame, String> {
+        let (snap, hud_canvas) = self.build_current_snapshot_and_hud(w, h);
+        let frame = match self.backend.as_mut() {
+            Some(backend) => backend
+                .render_offscreen_with_hud(
+                    &self.shaders,
+                    &snap,
+                    Some((&hud_canvas.pixels, HUD_WIDTH, HUD_HEIGHT)),
+                )
+                .map_err(|e| format!("offscreen render failed for {file_name}: {e}"))?,
+            None => {
+                let base_rgba = [20_u8, 28, 38, 255].repeat((w * h) as usize);
+                let base = RenderedFrame::from_rgba8(
+                    RhiBackendTrack::WebGpuDistilled,
+                    w,
+                    h,
+                    base_rgba,
+                    [0_u8; 32],
+                );
+                composite_hud_over_rgba8_fallback(&base, &hud_canvas, RhiBackendTrack::WebGpuDistilled)
+            }
+        };
+        let out_path = out_dir.join(file_name);
+        frame
+            .write_png(&out_path)
+            .map_err(|e| format!("write PNG {} failed: {e}", out_path.display()))?;
+        Ok(frame)
+    }
+
+    /// Headless cross-platform verification suite for Milestone B (`--smoke-living-world`):
+    /// exercises `F6/F7` BLAKE3 Save/Load + `v1->v3` migration + tamper rejection, `F8` Time-Travel
+    /// Rewind + post-rewind continuation, and `F9` CaMeL 4-Gate AI Director defense + `T+30`
+    /// atomic dynamic barricade activation, writing 4 HUD-composited PNGs.
+    fn run_headless_smoke_living_world(&mut self) -> Result<(), String> {
+        let capture_dir = self.resolve_capture_dir();
+        fs::create_dir_all(&capture_dir)
+            .map_err(|e| format!("create capture dir '{}': {e}", capture_dir.display()))?;
+        let save_v3_path = capture_dir.join("smoke_quicksave_v3.ron");
+        let save_v1_path = capture_dir.join("smoke_legacy_v1.ron");
+        let (cap_w, cap_h) = (self.config.width, self.config.height);
+
+        let gpu_available = match WindowSurfaceBackend::new_offscreen(cap_w, cap_h) {
+            Ok(offscreen) => {
+                println!(
+                    "[smoke-living-world] Offscreen GPU ready :: {} ({}) | {}x{}",
+                    offscreen.adapter_name(),
+                    offscreen.backend_name(),
+                    cap_w,
+                    cap_h
+                );
+                self.backend = Some(offscreen);
+                true
+            }
+            Err(err) => {
+                println!(
+                    "[smoke-living-world] GPU adapter unavailable ({err}); using HUD compositor fallback."
+                );
+                false
+            }
+        };
+
+        self.active_cartridge = CartridgeKind::Qinghe;
+        self.rt_mode_active = false;
+        self.qinghe.reset();
+        self.qinghe.switch_camera_rig(CameraRigMode::Tactical);
+        self.qinghe.set_save_path(save_v3_path);
+
+        // Phase 1: F6 Save v3 + v1->v3 migration + tamper rejection + F7 bit-exact Load.
+        self.qinghe.queue_crouch_toggle();
+        for t in 0..40_u32 {
+            if t == 20 {
+                self.qinghe.queue_fire_suppressed();
+            }
+            let _ = self.qinghe.step_sim_tick(0, -400);
+            self.qinghe.tick_visual_frame();
+        }
+        let scout_pos_t40 = self.qinghe.session.scout_transform().position;
+        let (_, saved_tick, saved_blake3) = self.qinghe.quicksave_v3()?;
+        if saved_tick != Tick(40) || self.qinghe.session.scout_ammo().current_rounds != 29 {
+            return Err(format!(
+                "phase 1 save state mismatch: tick={} ammo={}",
+                saved_tick.0,
+                self.qinghe.session.scout_ammo().current_rounds
+            ));
+        }
+
+        // Verify v1->v3 chained migration and tampered-save BLAKE3 rejection.
+        let v1_env = write_legacy_v1_save_fixture(&save_v1_path, Tick(12), -2, 0, -4, 27)?;
+        let mig_reg = build_qinghe_save_migration_registry();
+        let mig_out = mig_reg
+            .migrate(&v1_env, SAVE_SCHEMA_V3)
+            .map_err(|e| format!("v1->v3 migration failed: {e}"))?;
+        if mig_out.applied_steps.len() != 2 {
+            return Err(format!(
+                "expected 2 migration hops (v1->v2->v3), got {}",
+                mig_out.applied_steps.len()
+            ));
+        }
+        let mut tampered = v1_env;
+        tampered.payload_ron = tampered.payload_ron.replace("27", "99");
+        if mig_reg.migrate(&tampered, SAVE_SCHEMA_V3).is_ok() {
+            return Err("tampered save envelope bypassed BLAKE3 integrity gate!".to_owned());
+        }
+
+        // Diverge forward to T=75, then F7 QuickLoad back to T=40 bit-exact!
+        for t in 0..35_u32 {
+            if t == 10 || t == 25 {
+                self.qinghe.queue_fire_suppressed();
+            }
+            let _ = self.qinghe.step_sim_tick(0, -300);
+        }
+        if self.qinghe.session.sim.tick() != Tick(75)
+            || self.qinghe.session.scout_ammo().current_rounds != 27
+        {
+            return Err("expected diverged state T=75 AMMO=27 before F7 load".to_owned());
+        }
+        let (src_ver, hops, restored_tick, bit_exact) = self.qinghe.quickload_with_migration()?;
+        if src_ver != SAVE_SCHEMA_V3
+            || hops != 0
+            || restored_tick != Tick(40)
+            || !bit_exact
+            || self.qinghe.session.scout_ammo().current_rounds != 29
+            || self.qinghe.session.scout_transform().position != scout_pos_t40
+            || self.qinghe.session.sim.state_hash_blake3() != saved_blake3
+        {
+            return Err("phase 1 F7 quickload failed bit-exact restoration invariant".to_owned());
+        }
+        self.clock
+            .set_toast("LW 1/4: F6/F7 V3 EXACT + V1->V3 OK", 5.0);
+        let f1 = self.capture_living_world_frame(
+            &capture_dir,
+            "01_living_world_save_load.png",
+            cap_w,
+            cap_h,
+        )?;
+        println!(
+            "[smoke-living-world] phase 1/4 PASS :: F6/F7 v3 bit-exact T=40 AMMO=29/30 | v1->v3 hops=2 tamper_rejected=true | non_bg_px={}",
+            f1.non_background_pixels
+        );
+
+        // Phase 2: Step T=40->110 (fire at T=85), F8 Rewind 60 ticks -> T=50 bit-exact, then branch +5 ticks -> T=55.
+        let mut recorded_hash_t50 = [0_u8; 32];
+        for t in 41..=110_u32 {
+            if t == 85 {
+                self.qinghe.queue_fire_suppressed();
+            }
+            let _ = self.qinghe.step_sim_tick(0, -200);
+            if t == 50 {
+                recorded_hash_t50 = self.qinghe.session.sim.state_hash_blake3();
+            }
+        }
+        let (from_t, to_t, replayed, rewound_hash) =
+            self.qinghe.rewind_time_travel(TIME_TRAVEL_REWIND_TICKS)?;
+        if from_t != Tick(110)
+            || to_t != Tick(50)
+            || rewound_hash != recorded_hash_t50
+            || self.qinghe.session.sim.state_hash_blake3() != recorded_hash_t50
+            || self.qinghe.session.scout_ammo().current_rounds != 29
+        {
+            return Err(format!(
+                "phase 2 F8 rewind mismatch: from={} to={} ammo={}",
+                from_t.0,
+                to_t.0,
+                self.qinghe.session.scout_ammo().current_rounds
+            ));
+        }
+        for _ in 0..5 {
+            let _ = self.qinghe.step_sim_tick(250, -250);
+            self.qinghe.tick_visual_frame();
+        }
+        if self.qinghe.session.sim.tick() != Tick(55) {
+            return Err("expected tick 55 after branching forward from F8 rewind".to_owned());
+        }
+        self.clock
+            .set_toast(format!("LW 2/4: F8 REWIND 110->50 ({replayed}R)"), 5.0);
+        let f2 = self.capture_living_world_frame(
+            &capture_dir,
+            "02_living_world_rewind.png",
+            cap_w,
+            cap_h,
+        )?;
+        println!(
+            "[smoke-living-world] phase 2/4 PASS :: F8 rewind T:110->50 replayed={replayed} bit_exact=true resumed->T:55 | non_bg_px={}",
+            f2.non_background_pixels
+        );
+
+        // Phase 3: CaMeL 4-Gate adversarial check + valid F9 T+30 AI Director proposal staged at T=55 -> T=85.
+        let audit = self
+            .qinghe
+            .living_world
+            .probe_camel_injection_defense(&self.qinghe.session)?;
+        if self.qinghe.session.scout_ammo().current_rounds != 29 {
+            return Err("adversarial CaMeL probe mutated player ammo!".to_owned());
+        }
+        let (staged, staged_toast) = self.qinghe.trigger_ai_director_event()?;
+        if staged.is_fallback
+            || staged.transaction.activate_at_tick != Tick(85)
+            || staged.curtain_elapsed_us >= CURTAIN_BUFFER_BUDGET_US
+        {
+            return Err(format!(
+                "phase 3 AI director staging invalid: fallback={} activate_at={} curtain_us={}",
+                staged.is_fallback, staged.transaction.activate_at_tick.0, staged.curtain_elapsed_us
+            ));
+        }
+        for _ in 0..12 {
+            if self.qinghe.step_sim_tick(0, 0).is_some() {
+                return Err("AI patch activated prematurely before T+30!".to_owned());
+            }
+            self.qinghe.tick_visual_frame();
+        }
+        self.clock.set_toast(staged_toast, 5.0);
+        let f3 = self.capture_living_world_frame(
+            &capture_dir,
+            "03_living_world_ai_staged.png",
+            cap_w,
+            cap_h,
+        )?;
+        println!(
+            "[smoke-living-world] phase 3/4 PASS :: CaMeL(g2_ammo={} g2_inv={} g3_raw={} g4_l2={}) | F9 staged TX#{} -> T:85 (curtain={}us) | at T:67 non_bg_px={}",
+            audit.gate2_grant_ammo_blocked,
+            audit.gate2_invincible_blocked,
+            audit.gate3_raw_text_rejected,
+            audit.gate4_l2_fallback_triggered,
+            staged.transaction.transaction_id,
+            staged.curtain_elapsed_us,
+            f3.non_background_pixels
+        );
+
+        // Phase 4: Step remaining 18 ticks to T=85 -> atomic barricade activation + valid navmesh detour.
+        let mut activated_msg = None;
+        for step in 0..18_u32 {
+            let msg = self.qinghe.step_sim_tick(0, 0);
+            self.qinghe.tick_visual_frame();
+            if step < 17 && msg.is_some() {
+                return Err(format!("AI patch activated early on tick {}", 68 + step));
+            }
+            if step == 17 {
+                activated_msg = msg;
+            }
+        }
+        let Some(act_msg) = activated_msg else {
+            return Err("AI patch failed to activate atomically at Tick(85)".to_owned());
+        };
+        if self.qinghe.living_world.active_barricades.len() != 1
+            || !self
+                .qinghe
+                .live_lockfile
+                .entities
+                .iter()
+                .any(|e| e.id.starts_with("ai_barricade_"))
+            || !self
+                .qinghe
+                .session
+                .occluders
+                .iter()
+                .any(|o| o.entity_id.starts_with("ai_barricade_"))
+        {
+            return Err("activated barricade missing from lockfile or occluders".to_owned());
+        }
+        let detour = self
+            .qinghe
+            .living_world
+            .live_nav_cache
+            .find_path(&NavCorridorQuery {
+                start: WorldPos::ZERO,
+                goal: WorldPos::from_meters_i64(0, 0, -17).expect("valid goal"),
+                agent_radius_um: DEFAULT_AGENT_RADIUS_UM,
+            })
+            .ok_or_else(|| "post-activation navmesh A* found no path around barricade".to_owned())?;
+        if detour.len() < 2 {
+            return Err("post-activation navmesh path degenerate".to_owned());
+        }
+        self.clock.set_toast(act_msg, 5.0);
+        let f4 = self.capture_living_world_frame(
+            &capture_dir,
+            "04_living_world_ai_activated.png",
+            cap_w,
+            cap_h,
+        )?;
+        println!(
+            "[smoke-living-world] phase 4/4 PASS :: T:85 atomic barricade ACTIVE | occluders={} nav_waypoints={} | non_bg_px={}",
+            self.qinghe.session.occluders.len(),
+            detour.len(),
+            f4.non_background_pixels
+        );
+
+        let mad_34 = f3.mean_abs_rgb_diff(&f4);
+        println!(
+            "[smoke-living-world] visual diff :: MAD(staged,activated)={:.4} ({:.2}/255)",
+            mad_34,
+            mad_34 * 255.0
+        );
+        if gpu_available
+            && [f1.non_background_pixels, f2.non_background_pixels, f3.non_background_pixels, f4.non_background_pixels]
+                .into_iter()
+                .any(|px| px <= 10_000)
+        {
+            return Err("living-world offscreen capture rendered <= 10,000 non-bg pixels".to_owned());
+        }
+        if f3.pixel_blake3 == f4.pixel_blake3 || f1.pixel_blake3 == f2.pixel_blake3 {
+            return Err("living-world phases produced identical framebuffer hashes".to_owned());
+        }
+        println!("[smoke-living-world] ALL 4 PHASES VERIFIED PASS!");
+        Ok(())
+    }
 }
 
 impl ApplicationHandler for PlayerApp {
@@ -2399,6 +2740,63 @@ impl ApplicationHandler for PlayerApp {
                         };
                         self.clock.set_toast(label, 2.5);
                     }
+                    KeyCode::F6 if self.active_cartridge == CartridgeKind::Qinghe => {
+                        match self.qinghe.quicksave_v3() {
+                            Ok((path, tick, _hash)) => {
+                                let msg = format!("SAVED V3 T:{}", tick.0);
+                                println!("[living-world] F6 {msg} -> {}", path.display());
+                                self.clock.set_toast(msg, 3.0);
+                            }
+                            Err(err) => {
+                                eprintln!("[living-world] F6 save failed: {err}");
+                                self.clock.set_toast("SAVE ERR", 3.0);
+                            }
+                        }
+                    }
+                    KeyCode::F7 if self.active_cartridge == CartridgeKind::Qinghe => {
+                        match self.qinghe.quickload_with_migration() {
+                            Ok((src_ver, hops, tick, exact)) => {
+                                self.reset_rt_history();
+                                let msg = if hops > 0 {
+                                    format!("MIGRATED V{src_ver}->V{SAVE_SCHEMA_V3} T:{}", tick.0)
+                                } else {
+                                    format!("LOADED V3 T:{} EXACT={exact}", tick.0)
+                                };
+                                println!("[living-world] F7 {msg}");
+                                self.clock.set_toast(msg, 3.0);
+                            }
+                            Err(err) => {
+                                eprintln!("[living-world] F7 load failed: {err}");
+                                self.clock.set_toast("LOAD ERR", 3.0);
+                            }
+                        }
+                    }
+                    KeyCode::F8 if self.active_cartridge == CartridgeKind::Qinghe => {
+                        match self.qinghe.rewind_time_travel(TIME_TRAVEL_REWIND_TICKS) {
+                            Ok((from_t, to_t, replayed, _)) => {
+                                self.reset_rt_history();
+                                let msg = format!("REWIND T:{}->{} ({}R)", from_t.0, to_t.0, replayed);
+                                println!("[living-world] F8 {msg}");
+                                self.clock.set_toast(msg, 3.0);
+                            }
+                            Err(err) => {
+                                eprintln!("[living-world] F8 rewind failed: {err}");
+                                self.clock.set_toast("REWIND ERR", 2.5);
+                            }
+                        }
+                    }
+                    KeyCode::F9 if self.active_cartridge == CartridgeKind::Qinghe => {
+                        match self.qinghe.trigger_ai_director_event() {
+                            Ok((_staged, toast)) => {
+                                println!("[living-world] F9 {toast}");
+                                self.clock.set_toast(toast, 3.0);
+                            }
+                            Err(err) => {
+                                eprintln!("[living-world] F9 AI director failed: {err}");
+                                self.clock.set_toast("AI DIRECTOR ERR", 3.0);
+                            }
+                        }
+                    }
                     KeyCode::KeyC if self.active_cartridge == CartridgeKind::Qinghe => {
                         self.qinghe.queue_crouch_toggle();
                     }
@@ -2564,6 +2962,16 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+
+    if app.config.smoke_living_world {
+        return match app.run_headless_smoke_living_world() {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => {
+                eprintln!("[smoke-living-world] FAIL: {err}");
+                ExitCode::FAILURE
+            }
+        };
+    }
 
     if app.config.smoke_rt {
         #[cfg(target_os = "macos")]
@@ -2779,6 +3187,7 @@ mod tests {
                 objective_complete: false,
                 sentries_alive: 3,
                 sentries_total: 3,
+                living_world_status: Some("AI:T-18 TX#2".to_owned()),
             }),
             fps_rifle: None,
             fps_warhorse: None,
@@ -2946,6 +3355,15 @@ mod tests {
         .unwrap()
         .unwrap();
         assert_eq!(pipe_cfg.rt_pipeline, VulkanRtPipelineMode::MeshShaderClasHybrid);
+
+        let lw_cfg = parse_cli_args(&["--smoke-living-world".to_owned()])
+            .unwrap()
+            .unwrap();
+        assert!(lw_cfg.smoke_living_world);
+        assert_eq!(
+            lw_cfg.capture_dir,
+            PathBuf::from(LIVING_WORLD_CAPTURE_DIR_REL)
+        );
         assert_eq!(
             hud::vulkan_rt_pipeline_hud_badge(
                 nomos_rhi::GpuVendorKind::Nvidia,

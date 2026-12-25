@@ -480,6 +480,13 @@ impl SimWorld {
         Ok(self.tick)
     }
 
+    /// Sets the authoritative simulation [`Tick`] directly when restoring a verified snapshot
+    /// or migrated savegame envelope.
+    #[inline]
+    pub fn set_tick_for_restore(&mut self, tick: Tick) {
+        self.tick = tick;
+    }
+
     /// Allocates a generational [`EntityId`], recycling freed slots deterministically (FIFO).
     pub fn spawn(&mut self) -> EntityId {
         self.alive_count += 1;

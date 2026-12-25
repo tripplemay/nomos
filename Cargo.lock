@@ -1564,6 +1564,7 @@ dependencies = [
 name = "nomos_player"
 version = "0.1.0"
 dependencies = [
+ "bytemuck",
  "cartridge_fps_showcase",
  "cartridge_tactical_stealth",
  "glam",
@@ -1573,10 +1574,15 @@ dependencies = [
  "nomos_ecs",
  "nomos_input",
  "nomos_mcp",
+ "nomos_nav",
+ "nomos_net",
  "nomos_physics",
  "nomos_rhi",
+ "nomos_save",
  "nomos_world_ir",
  "notify",
+ "ron",
+ "serde",
  "winit",
 ]
 

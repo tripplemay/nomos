@@ -58,6 +58,7 @@ pub struct QingheHudInfo {
     pub objective_complete: bool,
     pub sentries_alive: usize,
     pub sentries_total: usize,
+    pub living_world_status: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -284,6 +285,27 @@ pub fn render_hud_canvas(state: &HudState) -> RgbaCanvas {
 
     // 4. Bottom Bar: WorldPos, CellId, Toast, and Keybind Legend (y: 332..360)
     let bot_y = (HUD_HEIGHT as i32) - 28;
+    if let Some(lw_status) = state
+        .qinghe
+        .as_ref()
+        .and_then(|q| q.living_world_status.as_deref())
+    {
+        let (lw_w, lw_h) = RgbaCanvas::measure_badge_pill(lw_status, 1);
+        let is_countdown = lw_status.starts_with("AI:T-");
+        let (lw_bg, lw_border, lw_fg) = if is_countdown {
+            (Rgba8::rgba(14, 52, 68, 238), cyan_col, cyan_col)
+        } else {
+            (Rgba8::rgba(52, 36, 12, 238), amber_col, amber_col)
+        };
+        canvas.draw_badge_pill(
+            PixelRect::new(6, bot_y - lw_h - 4, lw_w, lw_h),
+            lw_status,
+            1,
+            lw_bg,
+            lw_border,
+            lw_fg,
+        );
+    }
     canvas.fill_rect(0, bot_y, HUD_WIDTH as i32, 28, bar_bg);
     canvas.fill_rect(0, bot_y, HUD_WIDTH as i32, 1, border_col);
 
@@ -312,7 +334,7 @@ pub fn render_hud_canvas(state: &HudState) -> RgbaCanvas {
     }
 
     let legend = if state.qinghe.is_some() {
-        "WASD:Move C:Crouch E:Takedown F:Fire R:Cut T:RT-GI 1-4:Cam SPC:Pause I:SoM H:Reset F12:PNG ESC:Quit"
+        "WASD:Move C:Crch E:TK F:Fire R:Cut T:RT 1-4:Cam SPC:SoM F6/7:Sav/Ld F8:Rwd F9:AI F12:PNG ESC:Quit"
     } else if state.fps_rifle.is_some() {
         "TAB:Warhorse T:RT-GI F/G:Bolt M:Mag R:Sway Drag/Arrows/QZ:Orbit +/-:Zoom F12:PNG ESC:Quit"
     } else {

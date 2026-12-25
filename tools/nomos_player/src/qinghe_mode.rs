@@ -32,6 +32,10 @@ use nomos_world_ir::{
 
 use crate::camera::{CameraRigMode, QingheCameraController};
 use crate::hud::{HudSelectedAnchor, HudState, QingheHudInfo};
+use crate::living_world::{
+    QingheLivingWorld, StagedDirectorPatch, DEFAULT_QUICKSAVE_REL, TIME_TRAVEL_REWIND_TICKS,
+};
+use nomos_net::WorldPatchPayload;
 
 /// Number of rays across each sentry's `[-half_fov, +half_fov]` fan (`16` sectors -> `17` rays).
 pub const VISION_CONE_SECTORS: usize = 16;
@@ -60,6 +64,8 @@ pub struct QingheMode {
     pub scene_dir: PathBuf,
     pub base_lockfile: ResolvedSceneLockfile,
     pub live_lockfile: ResolvedSceneLockfile,
+    pub base_occluders: Vec<OccluderAabb>,
+    pub living_world: QingheLivingWorld,
     pub camera: QingheCameraController,
     pub roof_cutaway_active: bool,
     pub paused: bool,
@@ -77,14 +83,25 @@ impl QingheMode {
     pub fn new(scene_dir: PathBuf) -> Self {
         let base_lockfile =
             resolve_scene_directory(&scene_dir).unwrap_or_else(|_| load_m01_resolved_scene());
+        let base_occluders = extract_scene_occluders(&base_lockfile);
         let mut session = Mission01Session::new();
-        session.occluders = extract_scene_occluders(&base_lockfile);
+        session.occluders = base_occluders.clone();
+        let save_path = if std::path::Path::new("shaders/pbr_basic.slang").exists() {
+            PathBuf::from(DEFAULT_QUICKSAVE_REL)
+        } else {
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../..")
+                .join(DEFAULT_QUICKSAVE_REL)
+        };
+        let living_world = QingheLivingWorld::new(&base_lockfile, &session.sim, save_path);
         let live_lockfile = base_lockfile.clone();
         let mut mode = Self {
             session,
             scene_dir,
             base_lockfile,
             live_lockfile,
+            base_occluders,
+            living_world,
             camera: QingheCameraController::new(),
             roof_cutaway_active: false,
             paused: false,
@@ -103,7 +120,8 @@ impl QingheMode {
     /// Hot-reloads architectural & prop `.ron` files from disk without losing live gameplay state.
     pub fn reload_scene_from_disk(&mut self) -> Result<String, String> {
         let reloaded = resolve_scene_directory(&self.scene_dir).map_err(|e| e.to_string())?;
-        self.session.occluders = extract_scene_occluders(&reloaded);
+        self.base_occluders = extract_scene_occluders(&reloaded);
+        self.living_world.rebuild_base_nav(&reloaded);
         self.base_lockfile = reloaded;
         self.sync_live_lockfile();
         Ok(format!(
@@ -115,7 +133,9 @@ impl QingheMode {
     /// Resets Mission 01 back to tick 0 with full 30/30 expedition rifle ammo.
     pub fn reset(&mut self) {
         self.session = Mission01Session::new();
-        self.session.occluders = extract_scene_occluders(&self.base_lockfile);
+        self.session.occluders = self.base_occluders.clone();
+        self.living_world
+            .reset(&self.base_lockfile, &self.session.sim);
         self.paused = false;
         self.selected_anchor = None;
         self.active_tracer = None;
@@ -124,6 +144,57 @@ impl QingheMode {
         self.pending_takedown = false;
         self.pending_interact = false;
         self.sync_live_lockfile();
+    }
+
+    /// Redirects the `F6` / `F7` quicksave file path (used by tests and `--smoke-living-world`).
+    pub fn set_save_path(&mut self, path: PathBuf) {
+        self.living_world.set_save_path(path);
+    }
+
+    /// Executes `F6` BLAKE3-sealed v3 quicksave.
+    pub fn quicksave_v3(&mut self) -> Result<(PathBuf, nomos_core::Tick, [u8; 32]), String> {
+        self.living_world.quicksave_v3(&self.session)
+    }
+
+    /// Executes `F7` BLAKE3-verified quickload with automatic `v1 -> v2 -> v3` migration.
+    pub fn quickload_with_migration(&mut self) -> Result<(u32, usize, nomos_core::Tick, bool), String> {
+        let res = self
+            .living_world
+            .quickload_with_migration(&mut self.session, &self.base_lockfile)?;
+        self.selected_anchor = None;
+        self.active_tracer = None;
+        self.pending_crouch = false;
+        self.pending_fire = false;
+        self.pending_takedown = false;
+        self.pending_interact = false;
+        self.sync_live_lockfile();
+        Ok(res)
+    }
+
+    /// Executes `F8` deterministic time-travel rewind by `rewind_ticks` ticks.
+    pub fn rewind_time_travel(
+        &mut self,
+        rewind_ticks: u64,
+    ) -> Result<(nomos_core::Tick, nomos_core::Tick, u64, [u8; 32]), String> {
+        let res = self
+            .living_world
+            .rewind_ticks(&mut self.session, &self.base_occluders, rewind_ticks)?;
+        self.active_tracer = None;
+        self.sync_live_lockfile();
+        Ok(res)
+    }
+
+    /// Executes `F8` default 60-tick rewind.
+    #[allow(dead_code)]
+    pub fn rewind_default(
+        &mut self,
+    ) -> Result<(nomos_core::Tick, nomos_core::Tick, u64, [u8; 32]), String> {
+        self.rewind_time_travel(TIME_TRAVEL_REWIND_TICKS)
+    }
+
+    /// Executes `F9` `CaMeL` 4-Gate Server-Authoritative AI Director proposal (`T + 30`).
+    pub fn trigger_ai_director_event(&mut self) -> Result<(StagedDirectorPatch, String), String> {
+        self.living_world.trigger_ai_director_proposal(&self.session)
     }
 
     pub fn queue_crouch_toggle(&mut self) {
@@ -164,9 +235,11 @@ impl QingheMode {
     }
 
     /// Steps one authoritative `20 Hz` simulation tick with quantized movement input.
-    pub fn step_sim_tick(&mut self, move_x_permille: i16, move_z_permille: i16) {
+    ///
+    /// Returns a toast string if a staged `T + 30` AI Director patch activated on this tick.
+    pub fn step_sim_tick(&mut self, move_x_permille: i16, move_z_permille: i16) -> Option<String> {
         if self.paused {
-            return;
+            return None;
         }
         let mut mask = 0_u32;
         if self.pending_crouch {
@@ -196,6 +269,15 @@ impl QingheMode {
             action_buttons_mask: mask,
         };
         let _ = self.session.step_frame(frame);
+        self.living_world.record_step(frame, &self.session.sim);
+        let activated = self
+            .living_world
+            .activate_due_patches(self.session.sim.tick());
+        let activated_toast = if activated.is_empty() {
+            None
+        } else {
+            Some(activated.join(" | "))
+        };
         let ammo_after = self.session.scout_ammo().current_rounds;
 
         if ammo_after < ammo_before {
@@ -225,6 +307,7 @@ impl QingheMode {
         }
 
         self.sync_live_lockfile();
+        activated_toast
     }
 
     /// Advances presentation-only render animation timers (objective pulse & tracer fade).
@@ -295,6 +378,13 @@ impl QingheMode {
                 });
             }
         }
+
+        let mut occs = self.base_occluders.clone();
+        for bar in &self.living_world.active_barricades {
+            occs.push(bar.to_occluder_aabb());
+            lock.entities.push(bar.to_resolved_entity_record());
+        }
+        self.session.occluders = occs;
 
         lock.resolved_blake3 = ResolvedSceneLockfile::compute_resolved_blake3(&lock.entities);
         self.live_lockfile = lock;
@@ -525,6 +615,79 @@ impl QingheMode {
             }
         }
 
+        // 5. Activated AI Director dynamic tactical barricades (amber/steel structural braces)
+        for bar in &self.living_world.active_barricades {
+            let cx = (bar.min_um[0] + bar.max_um[0]) / 2;
+            let cz = (bar.min_um[2] + bar.max_um[2]) / 2;
+            let sx = ((bar.max_um[0] - bar.min_um[0]) as f64 / 1e6) as f32;
+            let sy = ((bar.max_um[1] - bar.min_um[1]) as f64 / 1e6) as f32;
+            let sz = ((bar.max_um[2] - bar.min_um[2]) as f64 / 1e6) as f32;
+            let center = WorldPos::from_micrometers(cx, bar.min_um[1], cz);
+            snap.append_world_box(
+                cam.origin,
+                center,
+                0,
+                Vec3::new(sx + 0.04, sy, sz + 0.04),
+                Vec3::new(0.0, sy * 0.5, 0.0),
+                [0.88, 0.56, 0.18, 1.0],
+                [0.35, 0.58, 0.0, 15.0],
+            );
+            snap.append_world_box(
+                cam.origin,
+                center,
+                0,
+                Vec3::new(sx + 0.14, 0.14, sz + 0.14),
+                Vec3::new(0.0, sy + 0.07, 0.0),
+                [1.45, 0.96, 0.22, 1.0],
+                [0.25, 0.40, 0.0, 15.0],
+            );
+        }
+
+        // 6. Staged T+30 AI Director barricade preview footprint (cyan ground warning frame)
+        for staged in &self.living_world.staged_patches {
+            if let WorldPatchPayload::SpawnBarricade { min_um, max_um, .. } = &staged.payload {
+                let cx = (min_um[0] + max_um[0]) / 2;
+                let cz = (min_um[2] + max_um[2]) / 2;
+                let sx = ((max_um[0] - min_um[0]) as f64 / 1e6) as f32;
+                let sz = ((max_um[2] - min_um[2]) as f64 / 1e6) as f32;
+                let center = WorldPos::from_micrometers(cx, min_um[1], cz);
+                let rim_col = [0.22, 1.65, 1.85, 1.0];
+                for (ox, oz, bx, bz) in [
+                    (0.0_f32, -sz * 0.5, sx + 0.16, 0.16),
+                    (0.0, sz * 0.5, sx + 0.16, 0.16),
+                    (-sx * 0.5, 0.0, 0.16, sz + 0.16),
+                    (sx * 0.5, 0.0, 0.16, sz + 0.16),
+                ] {
+                    snap.append_world_box(
+                        cam.origin,
+                        center,
+                        0,
+                        Vec3::new(bx, 0.18, bz),
+                        Vec3::new(ox, 0.10, oz),
+                        rim_col,
+                        [0.05, 0.25, 0.0, 13.0],
+                    );
+                }
+                // Corner beacons making staged T+30 deployment unmistakable in top-down & OTS views.
+                for (ox, oz) in [
+                    (-sx * 0.5, -sz * 0.5),
+                    (sx * 0.5, -sz * 0.5),
+                    (-sx * 0.5, sz * 0.5),
+                    (sx * 0.5, sz * 0.5),
+                ] {
+                    snap.append_world_box(
+                        cam.origin,
+                        center,
+                        0,
+                        Vec3::new(0.20, 0.90, 0.20),
+                        Vec3::new(ox, 0.45, oz),
+                        rim_col,
+                        [0.05, 0.25, 0.0, 13.0],
+                    );
+                }
+            }
+        }
+
         (snap, cam)
     }
 
@@ -654,6 +817,7 @@ impl QingheMode {
                 objective_complete: state.objective_complete == 1,
                 sentries_alive,
                 sentries_total: self.session.sentry_entities.len(),
+                living_world_status: self.living_world.hud_status_pill(self.session.sim.tick()),
             }),
             fps_rifle: None,
             fps_warhorse: None,

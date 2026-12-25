@@ -433,6 +433,34 @@ impl<I> TimeTravelRecorder<I> {
         })
     }
 
+    /// Discards all recorded keyframes, inputs, and tick digests strictly after `target_tick`,
+    /// resetting the recorder tip to `target_tick` so simulation can branch forward cleanly.
+    pub fn truncate_after(&mut self, target_tick: Tick) -> Result<(), TimeTravelError> {
+        let (earliest, latest) = self
+            .scrubbable_range()
+            .ok_or(TimeTravelError::RecorderEmpty)?;
+        if target_tick < earliest || target_tick > latest {
+            return Err(TimeTravelError::TickOutOfRange {
+                target: target_tick,
+                earliest,
+                latest,
+            });
+        }
+        while self.keyframes.back().is_some_and(|kf| kf.tick > target_tick) {
+            self.keyframes.pop_back();
+        }
+        while self
+            .input_log
+            .back()
+            .is_some_and(|(t, _)| *t > target_tick)
+        {
+            self.input_log.pop_back();
+        }
+        self.tick_hashes.retain(|&t, _| t <= target_tick);
+        self.latest_tick = Some(target_tick);
+        Ok(())
+    }
+
     fn push_keyframe(&mut self, kf: TimeTravelKeyframe) {
         if self.keyframes.len() >= self.config.max_keyframes {
             self.keyframes.pop_front();
@@ -746,5 +774,73 @@ mod tests {
             }
             other => panic!("expected DeterminismDivergence at tick 53, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn truncate_after_supports_branched_recording_and_double_rewind_bit_exact() {
+        let mut world = SimWorld::new();
+        let actor = world.spawn();
+        world
+            .insert_component(
+                actor,
+                SimTransform {
+                    position: WorldPos::ZERO,
+                    yaw_micro_rad: 0,
+                    pitch_micro_rad: 0,
+                },
+            )
+            .unwrap();
+
+        let config = TimeTravelConfig {
+            keyframe_interval: 5,
+            max_keyframes: 16,
+            max_input_entries: 128,
+        };
+        let mut recorder = TimeTravelRecorder::with_initial_state(config, &world).unwrap();
+        let step_actor = |w: &mut SimWorld, dx_um: &i64| {
+            let mut tf = w.get_component::<SimTransform>(actor).unwrap();
+            tf.position = tf.position.saturating_translate(I64Vec3::new(*dx_um, 0, 0));
+            w.insert_component(actor, tf).unwrap();
+            w.advance_tick().unwrap();
+        };
+
+        let mut initial_hashes = BTreeMap::new();
+        initial_hashes.insert(Tick(0), world.state_hash_blake3());
+        for t in 1_u64..=20 {
+            recorder
+                .step_and_record(&mut world, 10_000, step_actor)
+                .unwrap();
+            initial_hashes.insert(Tick(t), world.state_hash_blake3());
+        }
+
+        // First rewind: 20 -> 12 and truncate.
+        let scrub_12 = recorder.scrub_to_tick(Tick(12), step_actor).unwrap();
+        assert_eq!(scrub_12.verified_blake3, initial_hashes[&Tick(12)]);
+        world = scrub_12.world;
+        recorder.truncate_after(Tick(12)).unwrap();
+        assert_eq!(recorder.scrubbable_range(), Some((Tick(0), Tick(12))));
+
+        // Branch forward with different inputs (25_000 um/tick) for 10 ticks -> Tick(22).
+        let mut branch_hashes = BTreeMap::new();
+        branch_hashes.insert(Tick(12), world.state_hash_blake3());
+        for t in 13_u64..=22 {
+            recorder
+                .step_and_record(&mut world, 25_000, step_actor)
+                .unwrap();
+            branch_hashes.insert(Tick(t), world.state_hash_blake3());
+        }
+        assert_ne!(branch_hashes[&Tick(20)], initial_hashes[&Tick(20)]);
+
+        // Second rewind across branch boundary: 22 -> 17 and 22 -> 7 must both be bit-exact!
+        let scrub_17 = recorder.scrub_to_tick(Tick(17), step_actor).unwrap();
+        assert_eq!(scrub_17.verified_blake3, branch_hashes[&Tick(17)]);
+        let scrub_7 = recorder.scrub_to_tick(Tick(7), step_actor).unwrap();
+        assert_eq!(scrub_7.verified_blake3, initial_hashes[&Tick(7)]);
+
+        // Out-of-range truncate fails cleanly.
+        assert!(matches!(
+            recorder.truncate_after(Tick(99)),
+            Err(TimeTravelError::TickOutOfRange { .. })
+        ));
     }
 }
