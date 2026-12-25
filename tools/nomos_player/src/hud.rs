@@ -41,6 +41,7 @@ pub const fn vulkan_rt_pipeline_hud_badge(
         VulkanRtPipelineMode::MeshShaderHybrid => "RT:VK1.4-MESH",
         VulkanRtPipelineMode::MeshShaderClasHybrid => "RT:VK1.4-M+C",
         VulkanRtPipelineMode::NvSerHitObject => "RT:VK1.4-SER",
+        VulkanRtPipelineMode::NvSerClasHitObject => "RT:VK1.4-S+C",
         VulkanRtPipelineMode::AutoFrontier | VulkanRtPipelineMode::StandardRayQuery => {
             vulkan_rt_hud_badge(vendor)
         }

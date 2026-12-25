@@ -2975,6 +2975,13 @@ mod tests {
             "RT:VK1.4-SER"
         );
         assert_eq!(
+            hud::vulkan_rt_pipeline_hud_badge(
+                nomos_rhi::GpuVendorKind::Nvidia,
+                VulkanRtPipelineMode::NvSerClasHitObject
+            ),
+            "RT:VK1.4-S+C"
+        );
+        assert_eq!(
             headless_rt_cfg.capture_dir,
             PathBuf::from("target/custom_headless_rt")
         );

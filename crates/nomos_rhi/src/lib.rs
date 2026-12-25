@@ -278,16 +278,19 @@ pub enum VulkanRtPipelineMode {
     MeshShaderClasHybrid,
     /// Minimal static HitObject `VK_KHR_ray_tracing_pipeline` with `VK_NV_ray_tracing_invocation_reorder` (SER).
     NvSerHitObject,
+    /// Combined `VK_NV_ray_tracing_invocation_reorder` (SER) HitObject pipeline + `VK_NV_cluster_acceleration_structure` (CLAS).
+    NvSerClasHitObject,
 }
 
 impl VulkanRtPipelineMode {
-    /// Ordered list of the 5 concrete GPU execution modes (excluding `AutoFrontier`).
-    pub const ALL_CONCRETE: [Self; 5] = [
+    /// Ordered list of the 6 concrete GPU execution modes (excluding `AutoFrontier`).
+    pub const ALL_CONCRETE: [Self; 6] = [
         Self::StandardRayQuery,
         Self::NvClasRayQuery,
         Self::MeshShaderHybrid,
         Self::MeshShaderClasHybrid,
         Self::NvSerHitObject,
+        Self::NvSerClasHitObject,
     ];
 
     /// Canonical CLI identifier.
@@ -299,6 +302,7 @@ impl VulkanRtPipelineMode {
             Self::MeshShaderHybrid => "mesh-hybrid",
             Self::MeshShaderClasHybrid => "mesh-clas",
             Self::NvSerHitObject => "ser",
+            Self::NvSerClasHitObject => "ser-clas",
         }
     }
 
@@ -311,6 +315,7 @@ impl VulkanRtPipelineMode {
             Self::MeshShaderHybrid => "Mesh Shader Hybrid (Dynamic Rendering + Deferred RQ)",
             Self::MeshShaderClasHybrid => "Mesh Shader + NV CLAS Hybrid",
             Self::NvSerHitObject => "NV SER HitObject (Hardware Reorder)",
+            Self::NvSerClasHitObject => "NV SER + CLAS HitObject (Blackwell Mega+Reorder)",
         }
     }
 
@@ -323,6 +328,7 @@ impl VulkanRtPipelineMode {
             Self::MeshShaderHybrid => "MESH",
             Self::MeshShaderClasHybrid => "M+C",
             Self::NvSerHitObject => "SER",
+            Self::NvSerClasHitObject => "S+C",
         }
     }
 
@@ -335,8 +341,9 @@ impl VulkanRtPipelineMode {
             "mesh" | "mesh-hybrid" => Ok(Self::MeshShaderHybrid),
             "mesh-clas" | "mesh+clas" => Ok(Self::MeshShaderClasHybrid),
             "ser" | "nv-ser" | "hitobject" => Ok(Self::NvSerHitObject),
+            "ser-clas" | "ser+clas" | "nv-ser-clas" => Ok(Self::NvSerClasHitObject),
             other => Err(format!(
-                "unknown Vulkan RT pipeline mode '{other}' (expected: auto, rayquery, clas, mesh-hybrid, mesh-clas, ser)"
+                "unknown Vulkan RT pipeline mode '{other}' (expected: auto, rayquery, clas, mesh-hybrid, mesh-clas, ser, ser-clas)"
             )),
         }
     }
@@ -348,7 +355,8 @@ impl VulkanRtPipelineMode {
             Self::NvClasRayQuery => Self::MeshShaderHybrid,
             Self::MeshShaderHybrid => Self::MeshShaderClasHybrid,
             Self::MeshShaderClasHybrid => Self::NvSerHitObject,
-            Self::NvSerHitObject => Self::StandardRayQuery,
+            Self::NvSerHitObject => Self::NvSerClasHitObject,
+            Self::NvSerClasHitObject => Self::StandardRayQuery,
         }
     }
 
@@ -362,6 +370,7 @@ impl VulkanRtPipelineMode {
             Self::MeshShaderHybrid => base_rt && mesh_ok,
             Self::MeshShaderClasHybrid => base_rt && mesh_ok && caps.supports_nv_clas,
             Self::NvSerHitObject => base_rt && caps.supports_nv_ser,
+            Self::NvSerClasHitObject => base_rt && caps.supports_nv_ser && caps.supports_nv_clas,
         }
     }
 
@@ -394,6 +403,17 @@ impl VulkanRtPipelineMode {
                     Self::StandardRayQuery
                 }
             }
+            Self::NvSerClasHitObject => {
+                if self.is_supported_by(caps) {
+                    Self::NvSerClasHitObject
+                } else if Self::NvSerHitObject.is_supported_by(caps) {
+                    Self::NvSerHitObject
+                } else if Self::NvClasRayQuery.is_supported_by(caps) {
+                    Self::NvClasRayQuery
+                } else {
+                    Self::StandardRayQuery
+                }
+            }
             explicit => {
                 if explicit.is_supported_by(caps) {
                     explicit
@@ -410,6 +430,7 @@ impl VulkanRtPipelineMode {
 pub struct VulkanRtCapabilities {
     pub device_name: String,
     pub pci_vendor_id: u32,
+    pub pci_device_id: u32,
     pub vendor: GpuVendorKind,
     pub api_version_major: u32,
     pub api_version_minor: u32,
@@ -428,6 +449,8 @@ pub struct VulkanRtCapabilities {
     pub supports_opacity_micromap: bool,
     pub supports_rt_motion_blur: bool,
     pub supports_linear_swept_spheres: bool,
+    pub supports_lss_spheres: bool,
+    pub supports_lss_linear_swept_spheres: bool,
     pub supports_dynamic_rendering: bool,
     pub clas_max_vertices_per_cluster: u32,
     pub clas_max_triangles_per_cluster: u32,

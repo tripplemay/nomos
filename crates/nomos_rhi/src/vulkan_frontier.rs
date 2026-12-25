@@ -62,6 +62,31 @@ impl Default for VkPhysicalDeviceRayTracingInvocationReorderPropertiesNV {
     }
 }
 
+/// `VkStructureType` constant for `VK_NV_ray_tracing_linear_swept_spheres` (Blackwell LSS).
+pub const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_LINEAR_SWEPT_SPHERES_FEATURES_NV: i32 =
+    1_000_429_008;
+
+/// `VkPhysicalDeviceRayTracingLinearSweptSpheresFeaturesNV`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct VkPhysicalDeviceRayTracingLinearSweptSpheresFeaturesNV {
+    pub s_type: i32,
+    pub p_next: *mut c_void,
+    pub spheres: u32,
+    pub linear_swept_spheres: u32,
+}
+
+impl Default for VkPhysicalDeviceRayTracingLinearSweptSpheresFeaturesNV {
+    fn default() -> Self {
+        Self {
+            s_type: VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_LINEAR_SWEPT_SPHERES_FEATURES_NV,
+            p_next: core::ptr::null_mut(),
+            spheres: 0,
+            linear_swept_spheres: 0,
+        }
+    }
+}
+
 /// GPU meshlet draw descriptor consumed directly by `ms_meshlet_gbuffer` (Set 0 binding 3).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Pod, Zeroable)]

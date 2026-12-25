@@ -93,6 +93,14 @@ fn vulkan_clas_abi_sizes_and_bitfields_match_khronos_spec() {
         VK_STRUCTURE_TYPE_RAY_TRACING_PIPELINE_CLUSTER_ACCELERATION_STRUCTURE_CREATE_INFO_NV,
         1_000_569_007
     );
+    assert_eq!(
+        size_of::<nomos_rhi::vulkan_frontier::VkPhysicalDeviceRayTracingLinearSweptSpheresFeaturesNV>(),
+        24
+    );
+    assert_eq!(
+        nomos_rhi::vulkan_frontier::VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_LINEAR_SWEPT_SPHERES_FEATURES_NV,
+        1_000_429_008
+    );
 
     let packed = pack_clas_triangle_counts(12, 36, 0, VK_CLUSTER_AS_INDEX_FORMAT_16BIT_NV, 0);
     assert_eq!(packed & 0x1FF, 12);
@@ -108,6 +116,9 @@ fn vulkan_clas_abi_sizes_and_bitfields_match_khronos_spec() {
 
     let chunks = partition_triangles_into_clas_chunks(10, 150);
     assert_eq!(chunks, vec![(10, 63), (73, 63), (136, 24)]);
+
+    let adaptive = partition_triangles_into_clas_chunks_with_limit(0, 600, 85);
+    assert_eq!(adaptive, vec![(0, 255), (255, 255), (510, 90)]);
 }
 
 #[test]
@@ -128,6 +139,7 @@ fn vulkan_pipeline_mode_resolution_and_meshlet_partitioning() {
     let mut caps = VulkanRtCapabilities {
         device_name: "Mock L4".to_owned(),
         pci_vendor_id: 0x10DE,
+        pci_device_id: 0x27B8,
         vendor: GpuVendorKind::Nvidia,
         api_version_major: 1,
         api_version_minor: 4,
@@ -146,6 +158,8 @@ fn vulkan_pipeline_mode_resolution_and_meshlet_partitioning() {
         supports_opacity_micromap: false,
         supports_rt_motion_blur: false,
         supports_linear_swept_spheres: false,
+        supports_lss_spheres: false,
+        supports_lss_linear_swept_spheres: false,
         supports_dynamic_rendering: false,
         clas_max_vertices_per_cluster: 0,
         clas_max_triangles_per_cluster: 0,
@@ -169,7 +183,7 @@ fn vulkan_pipeline_mode_resolution_and_meshlet_partitioning() {
         VulkanRtPipelineMode::AutoFrontier.resolve_for_capabilities(&caps),
         VulkanRtPipelineMode::MeshShaderClasHybrid
     );
-    assert_eq!(caps.supported_pipeline_modes().len(), 5);
+    assert_eq!(caps.supported_pipeline_modes().len(), 6);
 
     let meshlets = build_meshlet_draw_descs(&[(0, 150, 3), (200, 36, 2)]);
     assert_eq!(meshlets.len(), 4);
@@ -487,9 +501,10 @@ fn vulkan_hw_rt_and_roof_cutaway_zero_light_leak_when_gpu_available() {
     }
 
     println!(
-        "[VULKAN_HW_RT] gpu='{}' ({:?}) vk={}.{}.{} vk14={} nv_clas={} mesh={} ser={} coop_mat={} sl_loaded={} noisy_var={:.6} denoised_var={:.6} reduction={:.1}% cutaway_ratio={:.2}% (opaque_luma={:.3})",
+        "[VULKAN_HW_RT] gpu='{}' ({:?} dev_id=0x{:04X}) vk={}.{}.{} vk14={} nv_clas={} mesh={} ser={} (hint={}) lss={} (sph={}, lss={}) coop_mat={} sl_loaded={} noisy_var={:.6} denoised_var={:.6} reduction={:.1}% cutaway_ratio={:.2}% (opaque_luma={:.3})",
         caps.device_name,
         caps.vendor,
+        caps.pci_device_id,
         caps.api_version_major,
         caps.api_version_minor,
         caps.api_version_patch,
@@ -497,6 +512,10 @@ fn vulkan_hw_rt_and_roof_cutaway_zero_light_leak_when_gpu_available() {
         caps.supports_nv_clas,
         caps.supports_mesh_shader,
         caps.supports_nv_ser,
+        caps.nv_ser_reordering_hint,
+        caps.supports_linear_swept_spheres,
+        caps.supports_lss_spheres,
+        caps.supports_lss_linear_swept_spheres,
         caps.supports_cooperative_matrix,
         caps.vendor_accelerators.streamline_dll_loaded,
         out.noisy_luma_variance,
@@ -578,7 +597,9 @@ fn vulkan_frontier_all_supported_modes_match_reference_and_cutaway_when_gpu_avai
         assert!(out.denoised_luma_variance <= out.noisy_luma_variance);
         if matches!(
             mode,
-            VulkanRtPipelineMode::NvClasRayQuery | VulkanRtPipelineMode::MeshShaderClasHybrid
+            VulkanRtPipelineMode::NvClasRayQuery
+                | VulkanRtPipelineMode::MeshShaderClasHybrid
+                | VulkanRtPipelineMode::NvSerClasHitObject
         ) {
             assert!(out.clas_cluster_count >= 1, "{mode:?} expected clas_cluster_count >= 1");
         }
@@ -588,7 +609,10 @@ fn vulkan_frontier_all_supported_modes_match_reference_and_cutaway_when_gpu_avai
         ) {
             assert!(out.meshlet_draw_count >= 1, "{mode:?} expected meshlet_draw_count >= 1");
         }
-        if mode == VulkanRtPipelineMode::NvSerHitObject {
+        if matches!(
+            mode,
+            VulkanRtPipelineMode::NvSerHitObject | VulkanRtPipelineMode::NvSerClasHitObject
+        ) {
             assert_eq!(out.ser_reordered_passes, 2, "{mode:?} expected 2 SER reorder passes");
         }
 

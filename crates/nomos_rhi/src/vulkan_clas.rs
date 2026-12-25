@@ -12,8 +12,11 @@ use core::ffi::{c_void, CStr};
 pub const VK_NV_CLUSTER_ACCELERATION_STRUCTURE_EXTENSION_NAME: &CStr =
     c"VK_NV_cluster_acceleration_structure";
 
-/// Maximum unindexed triangles packed into one Nomos CLAS cluster (`21 * 3 = 63 <= 64` verts).
+/// Maximum unindexed triangles packed into one baseline Nomos CLAS cluster (`21 * 3 = 63 <= 64` verts).
 pub const CLAS_MAX_TRIS_PER_CLUSTER: u32 = 21;
+
+/// Maximum unindexed triangles packed into an adaptive Ada/Blackwell CLAS cluster (`85 * 3 = 255 <= 256` verts).
+pub const CLAS_MAX_ADAPTIVE_TRIS_PER_CLUSTER: u32 = 85;
 
 /// `VkStructureType` constants from Khronos `vulkan_core.h`.
 pub const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CLUSTER_ACCELERATION_STRUCTURE_FEATURES_NV: i32 =
@@ -77,20 +80,35 @@ pub const fn pack_clas_geometry_index_and_flags(geometry_index: u32, geometry_fl
 }
 
 /// Partitions an unindexed triangle vertex range `(vertex_start, vertex_count)` into CLAS
-/// cluster chunks of at most [`CLAS_MAX_TRIS_PER_CLUSTER`] triangles (`<= 63` vertices).
-pub fn partition_triangles_into_clas_chunks(vertex_start: u32, vertex_count: u32) -> Vec<(u32, u32)> {
+/// cluster chunks of at most `max_tris_per_cluster` triangles (`>= 1`).
+pub fn partition_triangles_into_clas_chunks_with_limit(
+    vertex_start: u32,
+    vertex_count: u32,
+    max_tris_per_cluster: u32,
+) -> Vec<(u32, u32)> {
     let total_tris = vertex_count / 3;
     if total_tris == 0 {
         return Vec::new();
     }
-    let mut chunks = Vec::with_capacity(total_tris.div_ceil(CLAS_MAX_TRIS_PER_CLUSTER) as usize);
+    let limit = max_tris_per_cluster.max(1);
+    let mut chunks = Vec::with_capacity(total_tris.div_ceil(limit) as usize);
     let mut tri_off = 0_u32;
     while tri_off < total_tris {
-        let tris = (total_tris - tri_off).min(CLAS_MAX_TRIS_PER_CLUSTER);
+        let tris = (total_tris - tri_off).min(limit);
         chunks.push((vertex_start + tri_off * 3, tris * 3));
         tri_off += tris;
     }
     chunks
+}
+
+/// Partitions an unindexed triangle vertex range `(vertex_start, vertex_count)` into CLAS
+/// cluster chunks of at most [`CLAS_MAX_TRIS_PER_CLUSTER`] triangles (`<= 63` vertices).
+pub fn partition_triangles_into_clas_chunks(vertex_start: u32, vertex_count: u32) -> Vec<(u32, u32)> {
+    partition_triangles_into_clas_chunks_with_limit(
+        vertex_start,
+        vertex_count,
+        CLAS_MAX_TRIS_PER_CLUSTER,
+    )
 }
 
 #[repr(C)]
@@ -282,13 +300,14 @@ mod native_clas {
 
     use super::{
         pack_clas_geometry_index_and_flags, pack_clas_triangle_counts,
-        partition_triangles_into_clas_chunks, VkClasStridedAddressRegion,
+        partition_triangles_into_clas_chunks_with_limit, VkClasStridedAddressRegion,
         VkClusterAccelerationStructureBuildClustersBottomLevelInfoNV,
         VkClusterAccelerationStructureBuildTriangleClusterInfoNV,
         VkClusterAccelerationStructureClustersBottomLevelInputNV,
         VkClusterAccelerationStructureCommandsInfoNV, VkClusterAccelerationStructureInputInfoNV,
         VkClusterAccelerationStructureTriangleClusterInputNV,
-        VkPhysicalDeviceClusterAccelerationStructurePropertiesNV, CLAS_MAX_TRIS_PER_CLUSTER,
+        VkPhysicalDeviceClusterAccelerationStructurePropertiesNV,
+        CLAS_MAX_ADAPTIVE_TRIS_PER_CLUSTER, CLAS_MAX_TRIS_PER_CLUSTER,
         VK_CLUSTER_AS_GEOMETRY_CULL_DISABLE_BIT_NV, VK_CLUSTER_AS_GEOMETRY_OPAQUE_BIT_NV,
         VK_CLUSTER_AS_INDEX_FORMAT_16BIT_NV, VK_CLUSTER_AS_OP_MODE_IMPLICIT_DESTINATIONS_NV,
         VK_CLUSTER_AS_OP_TYPE_BUILD_CLUSTERS_BOTTOM_LEVEL_NV,
@@ -321,6 +340,8 @@ mod native_clas {
         pub scratch_align: vk::DeviceSize,
         pub cluster_align: vk::DeviceSize,
         pub blas_align: vk::DeviceSize,
+        pub max_vertices_per_cluster: u32,
+        pub max_triangles_per_cluster: u32,
     }
 
     impl ClasDeviceLoader {
@@ -363,6 +384,8 @@ mod native_clas {
                 scratch_align: vk::DeviceSize::from(props.cluster_scratch_byte_alignment.max(128)),
                 cluster_align: vk::DeviceSize::from(props.cluster_byte_alignment.max(128)),
                 blas_align: vk::DeviceSize::from(props.cluster_bottom_level_byte_alignment.max(128)),
+                max_vertices_per_cluster: props.max_vertices_per_cluster,
+                max_triangles_per_cluster: props.max_triangles_per_cluster,
             })
         }
     }
@@ -408,10 +431,17 @@ mod native_clas {
                 "cannot build CLAS from empty triangle list".to_owned(),
             ));
         }
-        let chunk_ranges = partition_triangles_into_clas_chunks(0, valid_verts as u32);
+        let max_tris_per_cluster = (clas.max_vertices_per_cluster / 3)
+            .min(clas.max_triangles_per_cluster)
+            .clamp(CLAS_MAX_TRIS_PER_CLUSTER, CLAS_MAX_ADAPTIVE_TRIS_PER_CLUSTER);
+        let chunk_ranges = partition_triangles_into_clas_chunks_with_limit(
+            0,
+            valid_verts as u32,
+            max_tris_per_cluster,
+        );
         let cluster_count = chunk_ranges.len() as u32;
         let max_chunk_verts = chunk_ranges.iter().map(|(_, vc)| *vc).max().unwrap_or(3);
-        let max_chunk_tris = (max_chunk_verts / 3).min(CLAS_MAX_TRIS_PER_CLUSTER);
+        let max_chunk_tris = (max_chunk_verts / 3).min(max_tris_per_cluster);
         let total_tris = (valid_verts / 3) as u32;
 
         // Shared identity 16-bit index buffer `[0, 1, 2, ..., max_chunk_verts - 1]`.

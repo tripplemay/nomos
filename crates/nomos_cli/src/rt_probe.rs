@@ -24,6 +24,8 @@ pub(crate) const DEFAULT_RT_PROBE_OUT_DIR: &str = "target/nomos_preview/vulkan_r
 pub(crate) const DEFAULT_RT_PROBE_WIDTH: u32 = 640;
 pub(crate) const DEFAULT_RT_PROBE_HEIGHT: u32 = 360;
 pub(crate) const DEFAULT_RT_PROBE_FRAMES: u32 = 8;
+pub(crate) const DEFAULT_RT_PROBE_HEAVY_WIDTH: u32 = 2560;
+pub(crate) const DEFAULT_RT_PROBE_HEAVY_HEIGHT: u32 = 1440;
 
 /// Resolves `shaders/metal_hw_raytrace.slang` from workspace root or crate-relative fallback.
 #[cfg(target_os = "macos")]
@@ -72,6 +74,12 @@ pub(crate) struct RtProbeOptions {
     pub height: u32,
     pub frames: u32,
     pub pipeline: RtProbePipelineArg,
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
+    pub heavy: bool,
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
+    pub heavy_width: u32,
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
+    pub heavy_height: u32,
     pub allow_no_gpu: bool,
 }
 
@@ -84,6 +92,9 @@ impl Default for RtProbeOptions {
             height: DEFAULT_RT_PROBE_HEIGHT,
             frames: DEFAULT_RT_PROBE_FRAMES,
             pipeline: RtProbePipelineArg::Single(VulkanRtPipelineMode::AutoFrontier),
+            heavy: false,
+            heavy_width: DEFAULT_RT_PROBE_HEAVY_WIDTH,
+            heavy_height: DEFAULT_RT_PROBE_HEAVY_HEIGHT,
             allow_no_gpu: false,
         }
     }
@@ -134,7 +145,25 @@ pub(crate) fn parse_rt_probe_args(args: &[String]) -> Result<RtProbeOptions, Str
                 let val = args
                     .get(idx + 1)
                     .ok_or_else(|| "Missing value for --pipeline".to_owned())?;
-                opts.pipeline = RtProbePipelineArg::parse(val)?;
+                if val.trim().eq_ignore_ascii_case("compare-heavy") {
+                    opts.pipeline = RtProbePipelineArg::CompareAll;
+                    opts.heavy = true;
+                } else {
+                    opts.pipeline = RtProbePipelineArg::parse(val)?;
+                }
+                idx += 2;
+            }
+            "--heavy" => {
+                opts.heavy = true;
+                idx += 1;
+            }
+            "--heavy-size" => {
+                let val = args
+                    .get(idx + 1)
+                    .ok_or_else(|| "Missing value for --heavy-size".to_owned())?;
+                let (w, h) = parse_size_arg(val)?;
+                opts.heavy_width = w;
+                opts.heavy_height = h;
                 idx += 2;
             }
             "--allow-no-gpu" => {
@@ -143,7 +172,7 @@ pub(crate) fn parse_rt_probe_args(args: &[String]) -> Result<RtProbeOptions, Str
             }
             other => {
                 return Err(format!(
-                    "Unknown option '{other}' for `nomos rt-probe`.\nUsage: nomos rt-probe [--scene <dir>] [--out <dir>] [--size <WxH>] [--frames <N>] [--pipeline <auto|rayquery|clas|mesh-hybrid|mesh-clas|ser|compare-all>] [--allow-no-gpu]"
+                    "Unknown option '{other}' for `nomos rt-probe`.\nUsage: nomos rt-probe [--scene <dir>] [--out <dir>] [--size <WxH>] [--frames <N>] [--pipeline <auto|rayquery|clas|mesh-hybrid|mesh-clas|ser|ser-clas|compare-all|compare-heavy>] [--heavy] [--heavy-size <WxH>] [--allow-no-gpu]"
                 ));
             }
         }
@@ -693,6 +722,7 @@ mod vulkan_probe {
     use std::process::ExitCode;
 
     use glam::{Mat4, Vec3};
+    use nomos_core::math::DetMath;
     use nomos_core::WorldPos;
     use nomos_mcp::{Rgba8, RgbaCanvas};
     use nomos_rhi::{
@@ -798,12 +828,150 @@ mod vulkan_probe {
         snap
     }
 
+    fn downsample_frame_box(src: &RenderedFrame, max_w: u32) -> RenderedFrame {
+        if src.width <= max_w || max_w == 0 {
+            return src.clone();
+        }
+        let dst_w = max_w;
+        let dst_h = ((u64::from(src.height) * u64::from(max_w)) / u64::from(src.width)).max(1) as u32;
+        let mut dst = vec![0_u8; (dst_w as usize) * (dst_h as usize) * 4];
+        let sw = u64::from(src.width);
+        let sh = u64::from(src.height);
+        let dw = u64::from(dst_w);
+        let dh = u64::from(dst_h);
+        for dy in 0..dst_h {
+            let sy0 = ((u64::from(dy) * sh) / dh) as u32;
+            let sy1 = (((u64::from(dy) + 1) * sh) / dh).max(u64::from(sy0) + 1).min(sh) as u32;
+            for dx in 0..dst_w {
+                let sx0 = ((u64::from(dx) * sw) / dw) as u32;
+                let sx1 = (((u64::from(dx) + 1) * sw) / dw).max(u64::from(sx0) + 1).min(sw) as u32;
+                let mut sum = [0_u64; 4];
+                let mut cnt = 0_u64;
+                for sy in sy0..sy1 {
+                    for sx in sx0..sx1 {
+                        let i = ((sy * src.width + sx) * 4) as usize;
+                        sum[0] += u64::from(src.rgba8[i]);
+                        sum[1] += u64::from(src.rgba8[i + 1]);
+                        sum[2] += u64::from(src.rgba8[i + 2]);
+                        sum[3] += u64::from(src.rgba8[i + 3]);
+                        cnt += 1;
+                    }
+                }
+                let o = ((dy * dst_w + dx) * 4) as usize;
+                let div = cnt.max(1);
+                dst[o] = (sum[0] / div) as u8;
+                dst[o + 1] = (sum[1] / div) as u8;
+                dst[o + 2] = (sum[2] / div) as u8;
+                dst[o + 3] = (sum[3] / div) as u8;
+            }
+        }
+        RenderedFrame::from_rgba8(
+            RhiBackendTrack::WindowsVulkan14,
+            dst_w,
+            dst_h,
+            dst,
+            src.render_graph_blake3,
+        )
+    }
+
+    fn build_heavy_crossover_stress_snapshot(width: u32, height: u32) -> SceneRenderSnapshot {
+        let cam = SceneCameraView {
+            origin: WorldPos::from_micrometers(0, 22_000_000, 30_000_000),
+            target: WorldPos::from_micrometers(0, 2_000_000, 0),
+            fov_y_rad: 0.78,
+            z_near: 0.1,
+            z_far: 260.0,
+        };
+        let mut snap = SceneRenderSnapshot::build_empty_with_camera(cam, width, height);
+        snap.frame_uniforms.sun_dir_intensity = [0.38, 0.80, 0.46, 4.4];
+        snap.frame_uniforms.sun_color = [1.0, 0.94, 0.84, 0.34];
+
+        // 1) Heavy 128x128 undulating terrain grid (32,768 unindexed triangles, 98,304 verts).
+        let (mut grid_verts, grid_indices) = generate_subdivided_grid_mesh(128, 128, 0.36);
+        for v in &mut grid_verts {
+            let x = v.pos_u[0] - 23.04;
+            let z = v.pos_u[2] + 23.04;
+            v.pos_u[1] = 0.65 * DetMath::sin_f32(x * 0.22) * DetMath::cos_f32(z * 0.22)
+                + 0.25 * DetMath::sin_f32((x + z) * 0.45);
+        }
+        let mut unindexed = Vec::with_capacity(grid_indices.len());
+        for &idx in &grid_indices {
+            unindexed.push(grid_verts[idx as usize]);
+        }
+        let grid_model = (WorldPos::ZERO.camera_relative_transform_f32(cam.origin, 0, 0)
+            * Mat4::from_translation(Vec3::new(-23.04, 0.0, 23.04)))
+        .to_cols_array_2d();
+        snap.append_custom_mesh(
+            &unindexed,
+            DrawUniforms {
+                model: grid_model,
+                base_color: [0.54, 0.52, 0.47, 1.0],
+                metallic_roughness_mat_id: [0.06, 0.84, 0.55, 1.0],
+            },
+        );
+
+        // 2) 256 pillars/monoliths/emissive beacons in a 16x16 courtyard across 16 material IDs
+        //    (mirror metallic, satin lacquer, matte stone, and emissive > 1.0).
+        let palette: [[f32; 4]; 16] = [
+            [0.84, 0.26, 0.20, 1.0],
+            [0.20, 0.54, 0.88, 1.0],
+            [0.90, 0.70, 0.20, 1.0],
+            [0.20, 0.74, 0.48, 1.0],
+            [0.74, 0.30, 0.80, 1.0],
+            [0.90, 0.90, 0.92, 1.0],
+            [0.28, 0.26, 0.25, 1.0],
+            [0.94, 0.44, 0.14, 1.0],
+            [0.16, 0.70, 0.74, 1.0],
+            [0.64, 0.42, 0.26, 1.0],
+            [0.42, 0.48, 0.62, 1.0],
+            [0.58, 0.66, 0.34, 1.0],
+            [0.86, 0.52, 0.58, 1.0],
+            [0.34, 0.38, 0.32, 1.0],
+            [1.75, 1.18, 0.40, 1.0],
+            [0.38, 1.45, 1.65, 1.0],
+        ];
+        for r in 0..16_u32 {
+            for c in 0..16_u32 {
+                let idx = (r * 16 + c) as usize;
+                let mat_bucket = idx % 16;
+                let mat_id = mat_bucket as f32 + 2.0;
+                let x = (c as f32 - 7.5) * 2.55;
+                let z = (r as f32 - 7.5) * 2.55;
+                let h = 1.2 + ((idx * 11) % 7) as f32 * 0.72;
+                let (metallic, roughness) = match mat_bucket % 4 {
+                    0 => (0.95, 0.06),
+                    1 => (0.55, 0.28),
+                    2 => (0.04, 0.86),
+                    _ => (0.20, 0.18),
+                };
+                let col = palette[mat_bucket];
+                let sx = if mat_bucket >= 14 { 0.68 } else { 0.96 };
+                let ground_y = 0.65 * DetMath::sin_f32(x * 0.22) * DetMath::cos_f32(z * 0.22)
+                    + 0.25 * DetMath::sin_f32((x + z) * 0.45);
+                snap.append_world_box(
+                    cam.origin,
+                    WorldPos::ZERO,
+                    0,
+                    Vec3::new(sx, h, sx),
+                    Vec3::new(x, ground_y + h * 0.5, z),
+                    col,
+                    [metallic, roughness, 0.35, mat_id],
+                );
+            }
+        }
+        snap
+    }
+
     fn compose_frontier_compare_grid(rows: &[ModeBenchmarkRow]) -> RenderedFrame {
         let count = rows.len().max(1);
         let cols = count.min(3);
         let grid_rows = count.div_ceil(cols);
-        let pw = rows[0].frame.width;
-        let ph = rows[0].frame.height;
+        let thumbs: Vec<RenderedFrame> = rows
+            .iter()
+            .map(|r| downsample_frame_box(&r.frame, 640))
+            .collect();
+        let pw = thumbs[0].width;
+        let ph = thumbs[0].height;
         let cw = pw * (cols as u32);
         let ch = ph * (grid_rows as u32);
         let mut canvas = RgbaCanvas::new(cw, ch, Rgba8::rgb(10, 14, 22));
@@ -813,7 +981,7 @@ mod vulkan_probe {
         let amber = Rgba8::rgb(248, 178, 56);
         let row_bytes = (pw * 4) as usize;
 
-        for (idx, row) in rows.iter().enumerate() {
+        for (idx, (row, thumb)) in rows.iter().zip(thumbs.iter()).enumerate() {
             let gx = (idx % cols) as u32;
             let gy = (idx / cols) as u32;
             let ox = gx * pw;
@@ -822,7 +990,7 @@ mod vulkan_probe {
                 let src = (y as usize) * row_bytes;
                 let dst = (((oy + y) * cw + ox) * 4) as usize;
                 canvas.pixels[dst..dst + row_bytes]
-                    .copy_from_slice(&row.frame.rgba8[src..src + row_bytes]);
+                    .copy_from_slice(&thumb.rgba8[src..src + row_bytes]);
             }
             canvas.stroke_rect(ox as i32, oy as i32, pw as i32, ph as i32, 1, cyan);
             canvas.fill_rect(ox as i32, oy as i32, pw as i32, 22, bar_bg);
@@ -889,13 +1057,18 @@ mod vulkan_probe {
         println!("================================================================");
         println!(" Nomos RT-Probe — Frontier Pipeline Compare-All Benchmark");
         println!("================================================================");
-        println!("  Vulkan Device     : {} ({})", caps.device_name, caps.vendor.display_name());
+        println!(
+            "  Vulkan Device     : {} ({}, dev_id=0x{:04X})",
+            caps.device_name,
+            caps.vendor.display_name(),
+            caps.pci_device_id
+        );
         println!(
             "  Supported Modes   : {}",
             modes.iter().map(|m| m.as_str()).collect::<Vec<_>>().join(", ")
         );
         println!(
-            "  Frontier Flags    : CLAS={} (max {}v/{}t) | Mesh={} (max {}v/{}p) | SER={} (hint={}) | OMM={} | MotionBlur={} | LSS={}",
+            "  Frontier Flags    : CLAS={} (max {}v/{}t) | Mesh={} (max {}v/{}p) | SER={} (hint={}) | OMM={} | MotionBlur={} | LSS={} (spheres={}, lss={})",
             caps.supports_nv_clas,
             caps.clas_max_vertices_per_cluster,
             caps.clas_max_triangles_per_cluster,
@@ -906,7 +1079,9 @@ mod vulkan_probe {
             caps.nv_ser_reordering_hint,
             caps.supports_opacity_micromap,
             caps.supports_rt_motion_blur,
-            caps.supports_linear_swept_spheres
+            caps.supports_linear_swept_spheres,
+            caps.supports_lss_spheres,
+            caps.supports_lss_linear_swept_spheres
         );
         println!("----------------------------------------------------------------");
 
@@ -1129,12 +1304,14 @@ mod vulkan_probe {
                 0.0
             };
             let parity_ok = mad_u8 < 8.0;
+            let gpu_fps = 1000.0 / avg_tot.max(1e-6);
             println!(
-                "  [stress:{:<11}] gpu_p1={:>6.3}ms ({:>4.2}x) gpu_tot={:>6.3}ms wall={:>6.2}ms | var {:>+6.1}% | MAD={:>4.2}/255 | clas={} mesh={} ser={} | {}",
+                "  [stress:{:<11}] gpu_p1={:>6.3}ms ({:>4.2}x) gpu_tot={:>6.3}ms ({:>5.0}fps) wall={:>6.2}ms | var {:>+6.1}% | MAD={:>4.2}/255 | clas={} mesh={} ser={} | {}",
                 mode.as_str(),
                 avg_p1,
                 speedup,
                 avg_tot,
+                gpu_fps,
                 avg_wall,
                 var_red,
                 mad_u8,
@@ -1167,7 +1344,126 @@ mod vulkan_probe {
             return ExitCode::FAILURE;
         }
 
-        let all_ok = qinghe_ok && stress_rows.iter().all(|r| r.parity_ok);
+        let mut heavy_ok = true;
+        let heavy_path = opts.out_dir.join("rt_heavy_1440p_compare.png");
+        if opts.heavy {
+            println!("----------------------------------------------------------------");
+            println!(
+                "  Suite C — Heavy {}x{} Crossover (32,768t wavy terrain + 256 pillars / 16 materials)",
+                opts.heavy_width, opts.heavy_height
+            );
+            println!("----------------------------------------------------------------");
+            let heavy_snap =
+                build_heavy_crossover_stress_snapshot(opts.heavy_width, opts.heavy_height);
+            let mut heavy_rows: Vec<ModeBenchmarkRow> = Vec::with_capacity(modes.len());
+            let mut heavy_ref: Option<RenderedFrame> = None;
+            let mut heavy_rq_p1_ms = 0.0_f64;
+
+            for &mode in &modes {
+                rt.reset_temporal_history();
+                let mut sum_p1 = 0.0_f64;
+                let mut sum_tot = 0.0_f64;
+                let mut wall_ms = 0.0_f64;
+                let mut last_out: Option<VulkanRtRenderedFrame> = None;
+                for frame_idx in 0..10_u32 {
+                    let t0 = std::time::Instant::now();
+                    let cfg = VulkanRtFrameConfig {
+                        frame_index: frame_idx,
+                        reset_history: frame_idx == 0,
+                        enable_denoiser: true,
+                        capture_noisy_comparison: frame_idx == 9,
+                        sun_softness_rad: 0.061,
+                        gi_bounce_intensity: 1.0,
+                        pipeline_mode: mode,
+                        cutaway_roof_boxes: Vec::new(),
+                    };
+                    match rt.render_scene(shader, &heavy_snap, &cfg) {
+                        Ok(out) => {
+                            if frame_idx >= 2 {
+                                sum_p1 += f64::from(out.gpu_pass1_ms);
+                                sum_tot += f64::from(out.gpu_total_ms);
+                                wall_ms += t0.elapsed().as_secs_f64() * 1000.0;
+                            }
+                            if frame_idx == 9 {
+                                last_out = Some(out);
+                            }
+                        }
+                        Err(err) => {
+                            eprintln!(
+                                "[nomos rt-probe] Heavy mode '{}' failed on frame {frame_idx}: {err}",
+                                mode.as_str()
+                            );
+                            return ExitCode::FAILURE;
+                        }
+                    }
+                }
+                let Some(out) = last_out else {
+                    eprintln!("[nomos rt-probe] Heavy mode '{}' produced no frame.", mode.as_str());
+                    return ExitCode::FAILURE;
+                };
+                let avg_p1 = sum_p1 / 8.0;
+                let avg_tot = sum_tot / 8.0;
+                let avg_wall = wall_ms / 8.0;
+                if heavy_ref.is_none() {
+                    heavy_rq_p1_ms = avg_p1;
+                    heavy_ref = Some(out.frame.clone());
+                }
+                let mad_u8 = heavy_ref
+                    .as_ref()
+                    .map_or(0.0, |rf| rf.mean_abs_rgb_diff(&out.frame) * 255.0);
+                let speedup = if avg_p1 > 1e-6 && heavy_rq_p1_ms > 1e-6 {
+                    heavy_rq_p1_ms / avg_p1
+                } else {
+                    1.0
+                };
+                let gpu_fps = 1000.0 / avg_tot.max(1e-6);
+                let var_red = if out.noisy_luma_variance > 1e-9 {
+                    (1.0 - (out.denoised_luma_variance / out.noisy_luma_variance)) * 100.0
+                } else {
+                    0.0
+                };
+                let parity_ok = mad_u8 < 8.0;
+                println!(
+                    "  [heavy:{:<11}] gpu_p1={:>6.3}ms ({:>4.2}x) gpu_tot={:>6.3}ms ({:>5.0}fps) wall={:>6.2}ms | var {:>+6.1}% | MAD={:>4.2}/255 | clas={} mesh={} ser={} | {}",
+                    mode.as_str(),
+                    avg_p1,
+                    speedup,
+                    avg_tot,
+                    gpu_fps,
+                    avg_wall,
+                    var_red,
+                    mad_u8,
+                    out.clas_cluster_count,
+                    out.meshlet_draw_count,
+                    out.ser_reordered_passes,
+                    if parity_ok { "PASS" } else { "FAIL" }
+                );
+                heavy_rows.push(ModeBenchmarkRow {
+                    mode,
+                    frame: out.frame,
+                    avg_frame_ms: avg_wall,
+                    avg_gpu_pass1_ms: avg_p1,
+                    avg_gpu_total_ms: avg_tot,
+                    variance_reduction_pct: var_red,
+                    mad_vs_ref_u8: mad_u8,
+                    cutaway_ratio_pct: 0.0,
+                    clas_clusters: out.clas_cluster_count,
+                    meshlet_draws: out.meshlet_draw_count,
+                    ser_passes: out.ser_reordered_passes,
+                    zero_leak_ok: true,
+                    parity_ok,
+                });
+            }
+
+            let heavy_grid = compose_frontier_compare_grid(&heavy_rows);
+            if let Err(err) = heavy_grid.write_png(&heavy_path) {
+                eprintln!("[nomos rt-probe] Failed writing '{}': {err}", heavy_path.display());
+                return ExitCode::FAILURE;
+            }
+            heavy_ok = heavy_rows.iter().all(|r| r.parity_ok);
+        }
+
+        let all_ok = qinghe_ok && stress_rows.iter().all(|r| r.parity_ok) && heavy_ok;
         println!("----------------------------------------------------------------");
         println!(
             "  Compare Grid      : {} ({} B)",
@@ -1179,8 +1475,23 @@ mod vulkan_probe {
             stress_path.display(),
             fs::metadata(&stress_path).map_or(0, |m| m.len())
         );
+        if opts.heavy {
+            println!(
+                "  Heavy Grid        : {} ({} B)",
+                heavy_path.display(),
+                fs::metadata(&heavy_path).map_or(0, |m| m.len())
+            );
+        }
         if all_ok {
-            println!("  VERDICT: ALL {} VULKAN FRONTIER PIPELINE MODES VERIFIED PASS (QINGHE + STRESS).", rows.len());
+            let scope = if opts.heavy {
+                "QINGHE + STRESS + HEAVY"
+            } else {
+                "QINGHE + STRESS"
+            };
+            println!(
+                "  VERDICT: ALL {} VULKAN FRONTIER PIPELINE MODES VERIFIED PASS ({scope}).",
+                rows.len()
+            );
             ExitCode::SUCCESS
         } else {
             eprintln!("  VERDICT: ONE OR MORE FRONTIER PIPELINE MODES FAILED PARITY/CUTAWAY CHECK.");
@@ -1419,9 +1730,10 @@ mod vulkan_probe {
         println!("================================================================");
         println!("  Vulkan Device                     : {}", caps.device_name);
         println!(
-            "  PCI Vendor                        : {} (0x{:04X})",
+            "  PCI Vendor / Device               : {} (0x{:04X} / 0x{:04X})",
             caps.vendor.display_name(),
-            caps.pci_vendor_id
+            caps.pci_vendor_id,
+            caps.pci_device_id
         );
         println!("  Driver Name                       : {}", caps.driver_name);
         println!(
@@ -1457,10 +1769,12 @@ mod vulkan_probe {
             caps.supports_nv_ser, caps.nv_ser_reordering_hint
         );
         println!(
-            "  VK_EXT_opacity_micromap / MotionBlur / LSS  : {} / {} / {}",
+            "  VK_EXT_opacity_micromap / MotionBlur / LSS  : {} / {} / {} (spheres={}, lss={})",
             caps.supports_opacity_micromap,
             caps.supports_rt_motion_blur,
-            caps.supports_linear_swept_spheres
+            caps.supports_linear_swept_spheres,
+            caps.supports_lss_spheres,
+            caps.supports_lss_linear_swept_spheres
         );
         println!(
             "  VK_KHR_cooperative_matrix         : {}",
@@ -1640,6 +1954,25 @@ mod tests {
             ser.pipeline,
             RtProbePipelineArg::Single(VulkanRtPipelineMode::NvSerHitObject)
         );
+        let ser_clas = parse_rt_probe_args(&["--pipeline".to_owned(), "ser-clas".to_owned()])
+            .expect("ser-clas pipeline arg");
+        assert_eq!(
+            ser_clas.pipeline,
+            RtProbePipelineArg::Single(VulkanRtPipelineMode::NvSerClasHitObject)
+        );
+        let heavy = parse_rt_probe_args(&[
+            "--pipeline".to_owned(),
+            "compare-heavy".to_owned(),
+            "--heavy-size".to_owned(),
+            "1920x1080".to_owned(),
+        ])
+        .expect("compare-heavy pipeline arg");
+        assert_eq!(heavy.pipeline, RtProbePipelineArg::CompareAll);
+        assert!(heavy.heavy);
+        assert_eq!((heavy.heavy_width, heavy.heavy_height), (1920, 1080));
+        let heavy_flag = parse_rt_probe_args(&["--heavy".to_owned()]).expect("--heavy flag");
+        assert!(heavy_flag.heavy);
+        assert_eq!((heavy_flag.heavy_width, heavy_flag.heavy_height), (2560, 1440));
         assert!(parse_rt_probe_args(&["--pipeline".to_owned(), "invalid-pipe".to_owned()]).is_err());
 
         assert!(parse_rt_probe_args(&["--frames".to_owned(), "0".to_owned()]).is_err());

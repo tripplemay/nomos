@@ -115,6 +115,7 @@ mod native_vulkan {
         build_meshlet_draw_descs, MeshShaderGBufferTargets, MeshShaderHybridPipelines,
         SerHitObjectPipeline, VkPhysicalDeviceRayTracingInvocationReorderFeaturesNV,
         VkPhysicalDeviceRayTracingInvocationReorderPropertiesNV,
+        VkPhysicalDeviceRayTracingLinearSweptSpheresFeaturesNV,
     };
     use crate::{
         GeometryVisibilityMask, RhiBackendTrack, RhiError, VulkanRtCapabilities,
@@ -1027,6 +1028,21 @@ mod native_vulkan {
         // Clear dangling stack `p_next` pointer before storing `rt_pipe_props` in `CandidateGpu`.
         rt_pipe_props.p_next = core::ptr::null_mut();
 
+        let mut supports_lss_spheres = false;
+        let mut supports_lss_linear_swept_spheres = false;
+        if supports_linear_swept_spheres {
+            let mut lss_feat = VkPhysicalDeviceRayTracingLinearSweptSpheresFeaturesNV::default();
+            let mut f2 = vk::PhysicalDeviceFeatures2 {
+                p_next: (&mut lss_feat as *mut VkPhysicalDeviceRayTracingLinearSweptSpheresFeaturesNV)
+                    .cast(),
+                ..Default::default()
+            };
+            // SAFETY: Extension `VK_NV_ray_tracing_linear_swept_spheres` is advertised by `pdev`.
+            unsafe { instance.get_physical_device_features2(pdev, &mut f2) };
+            supports_lss_spheres = lss_feat.spheres != 0;
+            supports_lss_linear_swept_spheres = lss_feat.linear_swept_spheres != 0;
+        }
+
         let mut score = match props.device_type {
             vk::PhysicalDeviceType::DISCRETE_GPU => 1000,
             vk::PhysicalDeviceType::INTEGRATED_GPU => 500,
@@ -1044,6 +1060,7 @@ mod native_vulkan {
         let capabilities = VulkanRtCapabilities {
             device_name,
             pci_vendor_id: props.vendor_id,
+            pci_device_id: props.device_id,
             vendor,
             api_version_major: api_major,
             api_version_minor: api_minor,
@@ -1062,6 +1079,8 @@ mod native_vulkan {
             supports_opacity_micromap,
             supports_rt_motion_blur,
             supports_linear_swept_spheres,
+            supports_lss_spheres,
+            supports_lss_linear_swept_spheres,
             supports_dynamic_rendering,
             clas_max_vertices_per_cluster: clas_props.max_vertices_per_cluster,
             clas_max_triangles_per_cluster: clas_props.max_triangles_per_cluster,
@@ -1853,13 +1872,18 @@ mod native_vulkan {
             let active_mode = config.pipeline_mode.resolve_for_capabilities(&self.capabilities);
             let use_clas = matches!(
                 active_mode,
-                VulkanRtPipelineMode::NvClasRayQuery | VulkanRtPipelineMode::MeshShaderClasHybrid
+                VulkanRtPipelineMode::NvClasRayQuery
+                    | VulkanRtPipelineMode::MeshShaderClasHybrid
+                    | VulkanRtPipelineMode::NvSerClasHitObject
             );
             let use_mesh = matches!(
                 active_mode,
                 VulkanRtPipelineMode::MeshShaderHybrid | VulkanRtPipelineMode::MeshShaderClasHybrid
             );
-            let use_ser = active_mode == VulkanRtPipelineMode::NvSerHitObject;
+            let use_ser = matches!(
+                active_mode,
+                VulkanRtPipelineMode::NvSerHitObject | VulkanRtPipelineMode::NvSerClasHitObject
+            );
 
             self.ensure_pipelines(shaders)?;
             let cube_verts = unit_cube_vertices();
