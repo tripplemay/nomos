@@ -47,7 +47,7 @@ try {
 # Directory & Logging Setup
 # -----------------------------------------------------------------------------
 $LogsDir       = Join-Path $OutDir 'logs'
-$RtProbeOutDir = Join-Path $OutDir 'metal_or_vk_rt'
+$RtProbeOutDir = Join-Path $OutDir 'vulkan_rt'
 $SmokeOutDir   = Join-Path $OutDir 'window_smoke'
 $DownloadsDir  = Join-Path $WorkDir '_downloads'
 $RepoDir       = Join-Path $WorkDir 'nomos'
@@ -226,40 +226,50 @@ if (-not $nvidiaSmiOk -and -not $SkipDriverInstall) {
     Write-WarnLine 'nvidia-smi not yet active; attempting idempotent NVIDIA GRID/vWS driver install...'
     $installed = $false
 
-    # Primary: GCP official public GRID bucket (gs://nvidia-drivers-us-public/GRID/)
+    # Primary: Google Cloud official install_gpu_driver.ps1 helper (GRID/vWS driver from compute-gpu-installation-*)
     try {
-        Write-Info 'Querying gs://nvidia-drivers-us-public/GRID/ for latest Windows Server 2022 vWS driver...'
-        $gridIndex = Invoke-RestMethod -UseBasicParsing `
-            -Uri 'https://storage.googleapis.com/storage/v1/b/nvidia-drivers-us-public/o?prefix=GRID/' `
-            -TimeoutSec 60
-        $pkg = $gridIndex.items |
-            Where-Object { $_.name -match 'win10.*win11.*server2022.*64bit.*\.exe$|server2022.*64bit.*\.exe$|grid.*win.*\.exe$' } |
-            Sort-Object -Property updated -Descending |
-            Select-Object -First 1
-        if ($pkg) {
-            $driverUrl = "https://storage.googleapis.com/nvidia-drivers-us-public/$($pkg.name)"
-            $driverExe = Join-Path $DownloadsDir 'nvidia_grid_vws_driver.exe'
-            Write-Info "Downloading NVIDIA GRID/vWS installer: $driverUrl"
-            Invoke-WebRequest -UseBasicParsing -Uri $driverUrl -OutFile $driverExe -TimeoutSec 600
-            $proc = Start-Process -FilePath $driverExe -ArgumentList '/s', '/noreboot' -Wait -PassThru
-            Write-Info "GRID installer exited with code $($proc.ExitCode)"
-            if ($proc.ExitCode -eq 0 -or $proc.ExitCode -eq 3010) { $installed = $true }
+        $gcpScript = Join-Path $DownloadsDir 'install_gpu_driver.ps1'
+        Write-Info 'Downloading & running GCP official install_gpu_driver.ps1 (NVIDIA GRID/vWS driver)...'
+        Invoke-WebRequest -UseBasicParsing `
+            -Uri 'https://raw.githubusercontent.com/GoogleCloudPlatform/compute-gpu-installation/main/windows/install_gpu_driver.ps1' `
+            -OutFile $gcpScript -TimeoutSec 60
+        & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $gcpScript
+        Refresh-SessionPath
+        $smiPost = Find-Executable @(
+            'nvidia-smi',
+            'C:\Windows\System32\nvidia-smi.exe',
+            'C:\Program Files\NVIDIA Corporation\NVSMI\nvidia-smi.exe'
+        )
+        if ($smiPost) {
+            & $smiPost --query-gpu=name,driver_version,memory.total --format=csv,noheader | Out-Null
+            if ($LASTEXITCODE -eq 0) { $installed = $true }
         }
     } catch {
-        Write-WarnLine "GCS GRID bucket query failed: $($_.Exception.Message)"
+        Write-WarnLine "GCP official install_gpu_driver.ps1 failed: $($_.Exception.Message)"
     }
 
-    # Secondary: Google Cloud official install_gpu_driver.ps1 helper
+    # Secondary: Legacy GCS public GRID bucket fallback (gs://nvidia-drivers-us-public/GRID/)
     if (-not $installed) {
         try {
-            $gcpScript = Join-Path $DownloadsDir 'install_gpu_driver.ps1'
-            Write-Info 'Falling back to GoogleCloudPlatform/compute-gpu-installation install_gpu_driver.ps1...'
-            Invoke-WebRequest -UseBasicParsing `
-                -Uri 'https://raw.githubusercontent.com/GoogleCloudPlatform/compute-gpu-installation/main/windows/install_gpu_driver.ps1' `
-                -OutFile $gcpScript -TimeoutSec 60
-            & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $gcpScript
+            Write-Info 'Falling back to legacy gs://nvidia-drivers-us-public/GRID/ bucket query...'
+            $gridIndex = Invoke-RestMethod -UseBasicParsing `
+                -Uri 'https://storage.googleapis.com/storage/v1/b/nvidia-drivers-us-public/o?prefix=GRID/' `
+                -TimeoutSec 60
+            $pkg = $gridIndex.items |
+                Where-Object { $_.name -match 'win10.*win11.*server2022.*64bit.*\.exe$|server2022.*64bit.*\.exe$|grid.*win.*\.exe$' } |
+                Sort-Object -Property updated -Descending |
+                Select-Object -First 1
+            if ($pkg) {
+                $driverUrl = "https://storage.googleapis.com/nvidia-drivers-us-public/$($pkg.name)"
+                $driverExe = Join-Path $DownloadsDir 'nvidia_grid_vws_driver.exe'
+                Write-Info "Downloading NVIDIA GRID/vWS installer: $driverUrl"
+                Invoke-WebRequest -UseBasicParsing -Uri $driverUrl -OutFile $driverExe -TimeoutSec 600
+                $proc = Start-Process -FilePath $driverExe -ArgumentList '/s', '/noreboot' -Wait -PassThru
+                Write-Info "GRID installer exited with code $($proc.ExitCode)"
+                if ($proc.ExitCode -eq 0 -or $proc.ExitCode -eq 3010) { $installed = $true }
+            }
         } catch {
-            Write-WarnLine "GCP GPU driver helper error: $($_.Exception.Message)"
+            Write-WarnLine "Legacy GCS GRID bucket fallback failed: $($_.Exception.Message)"
         }
     }
 
@@ -413,8 +423,8 @@ $interposerPath = Join-Path $StreamlineDir 'sl.interposer.dll'
 if (-not (Test-Path $interposerPath)) {
     $releaseJson = $null
     $apiCandidates = @(
-        'https://api.github.com/repos/NVIDIAGameWorks/Streamline/releases/latest',
-        'https://api.github.com/repos/NVIDIA-RTX/Streamline/releases/latest'
+        'https://api.github.com/repos/NVIDIA-RTX/Streamline/releases/latest',
+        'https://api.github.com/repos/NVIDIAGameWorks/Streamline/releases/latest'
     )
     foreach ($apiUrl in $apiCandidates) {
         try {
@@ -428,9 +438,15 @@ if (-not (Test-Path $interposerPath)) {
     }
 
     if ($releaseJson -and $releaseJson.assets) {
+        # Exclude ARM64/AArch64 bundles (GitHub lists streamline-sdk-*-aarch64.zip before x64 streamline-sdk-v*.zip).
         $zipAsset = $releaseJson.assets |
-            Where-Object { $_.name -match 'streamline.*sdk.*\.zip$|\.zip$' } |
+            Where-Object { $_.name -match 'streamline.*sdk.*\.zip$' -and $_.name -notmatch 'aarch64|arm64' } |
             Select-Object -First 1
+        if (-not $zipAsset) {
+            $zipAsset = $releaseJson.assets |
+                Where-Object { $_.name -match '\.zip$' -and $_.name -notmatch 'aarch64|arm64' } |
+                Select-Object -First 1
+        }
         if ($zipAsset) {
             $slZip = Join-Path $DownloadsDir $zipAsset.name
             $slExtract = Join-Path $DownloadsDir 'streamline_extracted'
@@ -614,19 +630,13 @@ $stepRtProbe = Invoke-LoggedStep -Name 'nomos_cli_rt_probe' -Exe $cargoExe `
     -LogFileName '06_nomos_rt_probe.log'
 [void]$steps.Add($stepRtProbe)
 
-# Windowed swapchain + RT smoke capture: graceful fallback if headless SSH/RDP session lacks Win32 display
+# Offscreen Vulkan 1.4 HW RT + HUD smoke capture (--headless-rt works cleanly in headless SSH sessions)
 $stepPlayerSmoke = Invoke-LoggedStep -Name 'nomos_player_smoke_rt' -Exe $cargoExe `
-    -Arguments @('run', '-p', 'nomos_player', '--', '--smoke-rt', '--capture-dir', $SmokeOutDir) `
-    -LogFileName '07_nomos_player_smoke_rt.log' -Optional
+    -Arguments @('run', '-p', 'nomos_player', '--', '--smoke-rt', '--headless-rt', '--capture-dir', $SmokeOutDir) `
+    -LogFileName '07_nomos_player_smoke_rt.log'
 
 if ($stepPlayerSmoke.exit_code -ne 0) {
-    if ($stepPlayerSmoke.output_text -match 'display|window|EventLoop|swapchain|surface|headless|not supported|adapter|OpenGL|desktop|Access is denied') {
-        $stepPlayerSmoke.status = 'skipped_headless_display'
-        $stepPlayerSmoke.note   = 'Headless SSH/RDP session lacked interactive Win32 display surface; graceful fallback engaged.'
-        Write-WarnLine $stepPlayerSmoke.note
-    } else {
-        $stepPlayerSmoke.note = 'nomos_player --smoke-rt returned non-zero (see 07_nomos_player_smoke_rt.log).'
-    }
+    $stepPlayerSmoke.note = 'nomos_player --smoke-rt --headless-rt returned non-zero (see 07_nomos_player_smoke_rt.log).'
 }
 [void]$steps.Add($stepPlayerSmoke)
 
@@ -678,7 +688,8 @@ $requiredStepNames = @(
     'build_wasm_parity_guest',
     'nomos_cli_parity',
     'nomos_cli_doctor',
-    'nomos_cli_rt_probe'
+    'nomos_cli_rt_probe',
+    'nomos_player_smoke_rt'
 )
 
 $overallPassed = $true
