@@ -6,6 +6,7 @@ use bytemuck::Zeroable;
 use wgpu::util::{BufferInitDescriptor, DeviceExt};
 use wgpu::*;
 
+use crate::material_bank::PbrMaterialBank;
 use crate::scene_renderer::{
     DrawUniforms, RenderedFrame, SceneRenderSnapshot, VertexData, CLEAR_COLOR_RGBA,
     UNIT_CUBE_VERTEX_COUNT,
@@ -52,6 +53,13 @@ struct CachedTex {
     view: TextureView,
 }
 
+struct CachedBankTex {
+    blake3: [u8; 32],
+    albedo_view: TextureView,
+    normal_view: TextureView,
+    orm_view: TextureView,
+}
+
 struct PipeSpec<'a> {
     label: &'a str,
     wgsl: &'a str,
@@ -79,6 +87,7 @@ pub struct WindowSurfaceBackend {
     albedo_sampler: Sampler,
     hud_sampler: Sampler,
     albedo_cache: Option<CachedTex>,
+    bank_cache: Option<CachedBankTex>,
     hud_cache: Option<CachedTex>,
     frame_cache: Option<CachedTex>,
     pbr_pipe: Option<CachedPipe>,
@@ -159,14 +168,15 @@ fn build_pipe(device: &Device, spec: PipeSpec<'_>) -> CachedPipe {
 fn build_pbr_pipe(device: &Device, shaders: &CompiledShaderPair, fmt: TextureFormat) -> CachedPipe {
     let ubo = BindingType::Buffer { ty: BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None };
     let ssbo = BindingType::Buffer { ty: BufferBindingType::Storage { read_only: true }, has_dynamic_offset: false, min_binding_size: None };
-    let tex = BindingType::Texture { sample_type: TextureSampleType::Float { filterable: true }, view_dimension: TextureViewDimension::D2, multisampled: false };
+    let tex_arr = BindingType::Texture { sample_type: TextureSampleType::Float { filterable: true }, view_dimension: TextureViewDimension::D2Array, multisampled: false };
     let smp = BindingType::Sampler(SamplerBindingType::Filtering);
     build_pipe(device, PipeSpec {
         label: "nomos_surface_pbr", wgsl: &shaders.wgsl_source, vs: "vs_main", fs: "fs_main", fmt, with_depth: true, blend: None,
         key: shaders.source_blake3.clone(),
         entries: &[
             bgl(0, ShaderStages::VERTEX_FRAGMENT, ubo), bgl(1, ShaderStages::VERTEX_FRAGMENT, ubo),
-            bgl(2, ShaderStages::VERTEX, ssbo), bgl(3, ShaderStages::FRAGMENT, tex), bgl(4, ShaderStages::FRAGMENT, smp),
+            bgl(2, ShaderStages::VERTEX, ssbo), bgl(3, ShaderStages::FRAGMENT, tex_arr), bgl(4, ShaderStages::FRAGMENT, smp),
+            bgl(5, ShaderStages::FRAGMENT, tex_arr), bgl(6, ShaderStages::FRAGMENT, tex_arr),
         ],
     })
 }
@@ -183,6 +193,23 @@ fn build_quad_pipe(device: &Device, label: &str, fmt: TextureFormat, blend: Opti
         blend, key: String::new(),
         entries: &[bgl(0, ShaderStages::FRAGMENT, tex), bgl(1, ShaderStages::FRAGMENT, smp)],
     })
+}
+
+fn upload_bank_array(device: &Device, queue: &Queue, label: &str, bank: &PbrMaterialBank, data: &[u8]) -> TextureView {
+    let tex = device.create_texture(&TextureDescriptor {
+        label: Some(label),
+        size: Extent3d { width: bank.tex_size, height: bank.tex_size, depth_or_array_layers: bank.layer_count },
+        mip_level_count: 1, sample_count: 1, dimension: TextureDimension::D2,
+        format: TextureFormat::Rgba8Unorm, usage: TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST,
+        view_formats: &[], texture_binding_view_dimension: Some(TextureViewDimension::D2Array),
+    });
+    queue.write_texture(
+        TexelCopyTextureInfo { texture: &tex, mip_level: 0, origin: Origin3d::ZERO, aspect: TextureAspect::All },
+        data,
+        TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(bank.tex_size * 4), rows_per_image: Some(bank.tex_size) },
+        Extent3d { width: bank.tex_size, height: bank.tex_size, depth_or_array_layers: bank.layer_count },
+    );
+    tex.create_view(&TextureViewDescriptor { dimension: Some(TextureViewDimension::D2Array), ..Default::default() })
 }
 
 fn upload_rgba8_cached<'a>(
@@ -243,7 +270,7 @@ impl WindowSurfaceBackend {
             hud_sampler: mk_smp("nomos_hud_smp", AddressMode::ClampToEdge),
             device, queue, surface, surface_config, target_format, width: w, height: h,
             adapter_name: info.name, backend_name: format!("{:?}", info.backend),
-            depth_view, albedo_cache: None, hud_cache: None, frame_cache: None, pbr_pipe: None, hud_pipe, blit_pipe,
+            depth_view, albedo_cache: None, bank_cache: None, hud_cache: None, frame_cache: None, pbr_pipe: None, hud_pipe, blit_pipe,
         })
     }
 
@@ -383,7 +410,17 @@ impl WindowSurfaceBackend {
         let verts: &[VertexData] = if snapshot.vertices.is_empty() { &fallback } else { &snapshot.vertices };
         let vbuf = self.device.create_buffer_init(&BufferInitDescriptor { label: Some("nomos_verts"), contents: bytemuck::cast_slice(verts), usage: BufferUsages::STORAGE });
         let fbuf = self.device.create_buffer_init(&BufferInitDescriptor { label: Some("nomos_frame"), contents: bytemuck::bytes_of(&snapshot.frame_uniforms), usage: BufferUsages::UNIFORM });
-        let albedo_view = upload_rgba8_cached(&self.device, &self.queue, &mut self.albedo_cache, "nomos_albedo", snapshot.albedo_size.max(1), snapshot.albedo_size.max(1), &snapshot.albedo_rgba8)?;
+        if self.bank_cache.as_ref().is_none_or(|b| b.blake3 != snapshot.material_bank.content_blake3) {
+            let bank = &snapshot.material_bank;
+            self.bank_cache = Some(CachedBankTex {
+                blake3: bank.content_blake3,
+                albedo_view: upload_bank_array(&self.device, &self.queue, "nomos_surf_albedo_arr", bank, &bank.albedo_layers_rgba8),
+                normal_view: upload_bank_array(&self.device, &self.queue, "nomos_surf_normal_arr", bank, &bank.normal_layers_rgba8),
+                orm_view: upload_bank_array(&self.device, &self.queue, "nomos_surf_orm_arr", bank, &bank.orm_layers_rgba8),
+            });
+        }
+        let bank_tex = self.bank_cache.as_ref().expect("bank cached");
+        let _ = &self.albedo_cache;
 
         let pbr = self.pbr_pipe.as_ref().expect("PBR cached");
         let cube_verts = UNIT_CUBE_VERTEX_COUNT.min(snapshot.vertices.len() as u32);
@@ -396,8 +433,10 @@ impl WindowSurfaceBackend {
                     BindGroupEntry { binding: 0, resource: fbuf.as_entire_binding() },
                     BindGroupEntry { binding: 1, resource: dbuf.as_entire_binding() },
                     BindGroupEntry { binding: 2, resource: vbuf.as_entire_binding() },
-                    BindGroupEntry { binding: 3, resource: BindingResource::TextureView(albedo_view) },
+                    BindGroupEntry { binding: 3, resource: BindingResource::TextureView(&bank_tex.albedo_view) },
                     BindGroupEntry { binding: 4, resource: BindingResource::Sampler(&self.albedo_sampler) },
+                    BindGroupEntry { binding: 5, resource: BindingResource::TextureView(&bank_tex.normal_view) },
+                    BindGroupEntry { binding: 6, resource: BindingResource::TextureView(&bank_tex.orm_view) },
                 ],
             })
         };

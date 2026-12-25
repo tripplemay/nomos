@@ -19,10 +19,11 @@ use objc2_metal::{
     MTLDevice, MTLLibrary, MTLLoadAction, MTLOrigin, MTLPixelFormat, MTLPrimitiveType, MTLRegion,
     MTLRenderCommandEncoder, MTLRenderPassDescriptor, MTLRenderPipelineDescriptor,
     MTLResourceOptions, MTLSamplerAddressMode, MTLSamplerDescriptor, MTLSamplerMinMagFilter,
-    MTLSize, MTLStorageMode, MTLStoreAction, MTLTexture, MTLTextureDescriptor, MTLTextureUsage,
-    MTLWinding,
+    MTLSize, MTLStorageMode, MTLStoreAction, MTLTexture, MTLTextureDescriptor, MTLTextureType,
+    MTLTextureUsage, MTLWinding,
 };
 
+use crate::material_bank::PbrMaterialBank;
 use crate::scene_renderer::{
     DrawUniforms, RenderedFrame, SceneRenderSnapshot, CLEAR_COLOR_RGBA, UNIT_CUBE_VERTEX_COUNT,
 };
@@ -39,12 +40,20 @@ struct CachedMetalPipeline {
     sampler: Retained<ProtocolObject<dyn objc2_metal::MTLSamplerState>>,
 }
 
+struct CachedMetalMaterialBank {
+    blake3: [u8; 32],
+    albedo: Retained<ProtocolObject<dyn MTLTexture>>,
+    normal: Retained<ProtocolObject<dyn MTLTexture>>,
+    orm: Retained<ProtocolObject<dyn MTLTexture>>,
+}
+
 /// Persistent headless native macOS Metal backend.
 pub struct MetalBackend {
     device: Retained<ProtocolObject<dyn MTLDevice>>,
     queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
     device_name: String,
     pipeline_cache: Mutex<Option<CachedMetalPipeline>>,
+    bank_cache: Mutex<Option<CachedMetalMaterialBank>>,
 }
 
 impl std::fmt::Debug for MetalBackend {
@@ -69,6 +78,7 @@ impl MetalBackend {
             queue,
             device_name,
             pipeline_cache: Mutex::new(None),
+            bank_cache: Mutex::new(None),
         })
     }
 
@@ -204,39 +214,64 @@ impl MetalBackend {
         }
         .ok_or_else(|| RhiError::Backend("failed creating Metal frame buffer".to_owned()))?;
 
-        // Upload 64x64 procedural Song timber albedo texture ([[texture(0)]]).
-        let albedo_desc = MTLTextureDescriptor::new();
-        albedo_desc.setPixelFormat(MTLPixelFormat::RGBA8Unorm);
-        // SAFETY: texture dimensions are strictly positive (64x64).
-        unsafe {
-            albedo_desc.setWidth(snapshot.albedo_size as usize);
-            albedo_desc.setHeight(snapshot.albedo_size as usize);
-        }
-        albedo_desc.setStorageMode(MTLStorageMode::Shared);
-        albedo_desc.setUsage(MTLTextureUsage::ShaderRead);
-        let albedo_tex = self
-            .device
-            .newTextureWithDescriptor(&albedo_desc)
-            .ok_or_else(|| RhiError::Backend("failed creating Metal albedo texture".to_owned()))?;
-        let albedo_region = MTLRegion {
-            origin: MTLOrigin { x: 0, y: 0, z: 0 },
-            size: MTLSize {
-                width: snapshot.albedo_size as usize,
-                height: snapshot.albedo_size as usize,
-                depth: 1,
-            },
+        // Upload/cache 16-layer OpenPBR Texture2DArray bank (`[[texture(0..2)]]`).
+        let upload_array = |bank: &PbrMaterialBank, data: &[u8]| -> Result<Retained<ProtocolObject<dyn MTLTexture>>, RhiError> {
+            let desc = MTLTextureDescriptor::new();
+            desc.setTextureType(MTLTextureType::Type2DArray);
+            desc.setPixelFormat(MTLPixelFormat::RGBA8Unorm);
+            // SAFETY: dimensions and layer count are strictly positive.
+            unsafe {
+                desc.setWidth(bank.tex_size as usize);
+                desc.setHeight(bank.tex_size as usize);
+                desc.setArrayLength(bank.layer_count as usize);
+            }
+            desc.setStorageMode(MTLStorageMode::Shared);
+            desc.setUsage(MTLTextureUsage::ShaderRead);
+            let tex = self
+                .device
+                .newTextureWithDescriptor(&desc)
+                .ok_or_else(|| RhiError::Backend("failed creating Metal 2DArray texture".to_owned()))?;
+            let sz = bank.tex_size as usize;
+            let bpr = sz * 4;
+            let bpi = bpr * sz;
+            let region = MTLRegion {
+                origin: MTLOrigin { x: 0, y: 0, z: 0 },
+                size: MTLSize { width: sz, height: sz, depth: 1 },
+            };
+            for slice in 0..(bank.layer_count as usize) {
+                let slice_bytes = &data[slice * bpi..(slice + 1) * bpi];
+                // SAFETY: `slice_bytes` holds exactly `sz * sz * 4` RGBA8 bytes for layer `slice`.
+                unsafe {
+                    let ptr = NonNull::new(slice_bytes.as_ptr().cast_mut().cast::<c_void>())
+                        .ok_or_else(|| RhiError::Backend("null texture array slice ptr".to_owned()))?;
+                    tex.replaceRegion_mipmapLevel_slice_withBytes_bytesPerRow_bytesPerImage(
+                        region, 0, slice, ptr, bpr, bpi,
+                    );
+                }
+            }
+            Ok(tex)
         };
-        // SAFETY: albedo_rgba8 holds exactly albedo_size * albedo_size * 4 RGBA8 bytes.
-        unsafe {
-            let ptr = NonNull::new(snapshot.albedo_rgba8.as_ptr().cast_mut().cast::<c_void>())
-                .ok_or_else(|| RhiError::Backend("null albedo ptr".to_owned()))?;
-            albedo_tex.replaceRegion_mipmapLevel_withBytes_bytesPerRow(
-                albedo_region,
-                0,
-                ptr,
-                (snapshot.albedo_size * 4) as usize,
-            );
+
+        let mut bank_guard = self
+            .bank_cache
+            .lock()
+            .map_err(|_| RhiError::Backend("Metal material bank mutex poisoned".to_owned()))?;
+        if bank_guard
+            .as_ref()
+            .is_none_or(|b| b.blake3 != snapshot.material_bank.content_blake3)
+        {
+            let bank = &snapshot.material_bank;
+            *bank_guard = Some(CachedMetalMaterialBank {
+                blake3: bank.content_blake3,
+                albedo: upload_array(bank, &bank.albedo_layers_rgba8)?,
+                normal: upload_array(bank, &bank.normal_layers_rgba8)?,
+                orm: upload_array(bank, &bank.orm_layers_rgba8)?,
+            });
         }
+        let bank_cached = bank_guard.as_ref().expect("Metal material bank cached");
+        let albedo_tex = &bank_cached.albedo;
+        let normal_tex = &bank_cached.normal;
+        let orm_tex = &bank_cached.orm;
 
         // Create color & depth attachments.
         let color_desc = MTLTextureDescriptor::new();
@@ -301,16 +336,21 @@ impl MetalBackend {
         encoder.setCullMode(MTLCullMode::Back);
 
         // Exact buffer/texture/sampler indices emitted by `slangc -target metal`:
-        // buffer(0) = g_frame, buffer(1) = g_draw, buffer(2) = g_vertices,
-        // texture(0) = g_albedo_tex, sampler(0) = g_linear_sampler.
+        // buffer(0) = g_frame (688B), buffer(1) = g_draw (96B), buffer(2) = g_vertices,
+        // texture(0) = g_albedo_array, texture(1) = g_normal_array, texture(2) = g_orm_array,
+        // sampler(0) = g_linear_sampler.
         // SAFETY: all bound resources live until waitUntilCompleted() returns below.
         unsafe {
             encoder.setVertexBuffer_offset_atIndex(Some(&frame_buf), 0, 0);
             encoder.setFragmentBuffer_offset_atIndex(Some(&frame_buf), 0, 0);
             encoder.setVertexBuffer_offset_atIndex(Some(&vertex_buf), 0, 2);
             encoder.setFragmentBuffer_offset_atIndex(Some(&vertex_buf), 0, 2);
-            encoder.setVertexTexture_atIndex(Some(&albedo_tex), 0);
-            encoder.setFragmentTexture_atIndex(Some(&albedo_tex), 0);
+            encoder.setVertexTexture_atIndex(Some(albedo_tex), 0);
+            encoder.setFragmentTexture_atIndex(Some(albedo_tex), 0);
+            encoder.setVertexTexture_atIndex(Some(normal_tex), 1);
+            encoder.setFragmentTexture_atIndex(Some(normal_tex), 1);
+            encoder.setVertexTexture_atIndex(Some(orm_tex), 2);
+            encoder.setFragmentTexture_atIndex(Some(orm_tex), 2);
             encoder.setVertexSamplerState_atIndex(Some(sampler), 0);
             encoder.setFragmentSamplerState_atIndex(Some(sampler), 0);
         }

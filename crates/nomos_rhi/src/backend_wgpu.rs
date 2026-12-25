@@ -4,6 +4,7 @@ use std::sync::Mutex;
 
 use wgpu::util::DeviceExt;
 
+use crate::material_bank::PbrMaterialBank;
 use crate::scene_renderer::{
     RenderedFrame, SceneRenderSnapshot, CLEAR_COLOR_RGBA, UNIT_CUBE_VERTEX_COUNT,
 };
@@ -16,6 +17,14 @@ struct CachedWgpuPipeline {
     pipeline: wgpu::RenderPipeline,
 }
 
+struct CachedWgpuMaterialBank {
+    blake3: [u8; 32],
+    albedo_view: wgpu::TextureView,
+    normal_view: wgpu::TextureView,
+    orm_view: wgpu::TextureView,
+    sampler: wgpu::Sampler,
+}
+
 /// Persistent headless `wgpu` rendering backend matching the WebGPU binding contract.
 pub struct WgpuBackend {
     device: wgpu::Device,
@@ -23,6 +32,7 @@ pub struct WgpuBackend {
     adapter_name: String,
     backend_name: String,
     pipeline_cache: Mutex<Option<CachedWgpuPipeline>>,
+    bank_cache: Mutex<Option<CachedWgpuMaterialBank>>,
 }
 
 impl std::fmt::Debug for WgpuBackend {
@@ -57,6 +67,7 @@ impl WgpuBackend {
             adapter_name: info.name,
             backend_name: format!("{:?}", info.backend),
             pipeline_cache: Mutex::new(None),
+            bank_cache: Mutex::new(None),
         })
     }
 
@@ -119,8 +130,9 @@ impl WgpuBackend {
                 });
 
             // Exact @group(0) @binding(N) layout emitted by `slangc -target wgsl`:
-            // 0: g_frame (uniform), 1: g_draw (uniform), 2: g_vertices (storage read),
-            // 3: g_albedo_tex (texture_2d), 4: g_linear_sampler (sampler).
+            // 0: g_frame (uniform 688B), 1: g_draw (uniform 96B), 2: g_vertices (storage read),
+            // 3: g_albedo_array (2d-array), 4: g_linear_sampler (sampler),
+            // 5: g_normal_array (2d-array), 6: g_orm_array (2d-array).
             let bind_group_layout =
                 self.device
                     .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -163,7 +175,7 @@ impl WgpuBackend {
                                     sample_type: wgpu::TextureSampleType::Float {
                                         filterable: true,
                                     },
-                                    view_dimension: wgpu::TextureViewDimension::D2,
+                                    view_dimension: wgpu::TextureViewDimension::D2Array,
                                     multisampled: false,
                                 },
                                 count: None,
@@ -174,6 +186,30 @@ impl WgpuBackend {
                                 ty: wgpu::BindingType::Sampler(
                                     wgpu::SamplerBindingType::Filtering,
                                 ),
+                                count: None,
+                            },
+                            wgpu::BindGroupLayoutEntry {
+                                binding: 5,
+                                visibility: wgpu::ShaderStages::FRAGMENT,
+                                ty: wgpu::BindingType::Texture {
+                                    sample_type: wgpu::TextureSampleType::Float {
+                                        filterable: true,
+                                    },
+                                    view_dimension: wgpu::TextureViewDimension::D2Array,
+                                    multisampled: false,
+                                },
+                                count: None,
+                            },
+                            wgpu::BindGroupLayoutEntry {
+                                binding: 6,
+                                visibility: wgpu::ShaderStages::FRAGMENT,
+                                ty: wgpu::BindingType::Texture {
+                                    sample_type: wgpu::TextureSampleType::Float {
+                                        filterable: true,
+                                    },
+                                    view_dimension: wgpu::TextureViewDimension::D2Array,
+                                    multisampled: false,
+                                },
                                 count: None,
                             },
                         ],
@@ -254,49 +290,80 @@ impl WgpuBackend {
                 usage: wgpu::BufferUsages::UNIFORM,
             });
 
-        let albedo_tex = self.device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("nomos_albedo_tex"),
-            size: wgpu::Extent3d {
-                width: snapshot.albedo_size,
-                height: snapshot.albedo_size,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba8Unorm,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-            view_formats: &[],
-            texture_binding_view_dimension: None,
-        });
-        self.queue.write_texture(
-            wgpu::TexelCopyTextureInfo {
-                texture: &albedo_tex,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
-            &snapshot.albedo_rgba8,
-            wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(snapshot.albedo_size * 4),
-                rows_per_image: Some(snapshot.albedo_size),
-            },
-            wgpu::Extent3d {
-                width: snapshot.albedo_size,
-                height: snapshot.albedo_size,
-                depth_or_array_layers: 1,
-            },
-        );
-        let albedo_view = albedo_tex.create_view(&wgpu::TextureViewDescriptor::default());
-        let sampler = self.device.create_sampler(&wgpu::SamplerDescriptor {
-            label: Some("nomos_linear_sampler"),
-            address_mode_u: wgpu::AddressMode::Repeat,
-            address_mode_v: wgpu::AddressMode::Repeat,
-            mag_filter: wgpu::FilterMode::Linear,
-            min_filter: wgpu::FilterMode::Linear,
-            ..Default::default()
-        });
+        let upload_array = |label: &str, bank: &PbrMaterialBank, data: &[u8]| {
+            let tex = self.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some(label),
+                size: wgpu::Extent3d {
+                    width: bank.tex_size,
+                    height: bank.tex_size,
+                    depth_or_array_layers: bank.layer_count,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+                texture_binding_view_dimension: Some(wgpu::TextureViewDimension::D2Array),
+            });
+            self.queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &tex,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                data,
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(bank.tex_size * 4),
+                    rows_per_image: Some(bank.tex_size),
+                },
+                wgpu::Extent3d {
+                    width: bank.tex_size,
+                    height: bank.tex_size,
+                    depth_or_array_layers: bank.layer_count,
+                },
+            );
+            tex.create_view(&wgpu::TextureViewDescriptor {
+                dimension: Some(wgpu::TextureViewDimension::D2Array),
+                ..Default::default()
+            })
+        };
+
+        let mut bank_guard = self
+            .bank_cache
+            .lock()
+            .map_err(|_| RhiError::Backend("wgpu material bank mutex poisoned".to_owned()))?;
+        if bank_guard
+            .as_ref()
+            .is_none_or(|b| b.blake3 != snapshot.material_bank.content_blake3)
+        {
+            let bank = &snapshot.material_bank;
+            let albedo_view = upload_array("nomos_albedo_array", bank, &bank.albedo_layers_rgba8);
+            let normal_view = upload_array("nomos_normal_array", bank, &bank.normal_layers_rgba8);
+            let orm_view = upload_array("nomos_orm_array", bank, &bank.orm_layers_rgba8);
+            let sampler = self.device.create_sampler(&wgpu::SamplerDescriptor {
+                label: Some("nomos_linear_sampler"),
+                address_mode_u: wgpu::AddressMode::Repeat,
+                address_mode_v: wgpu::AddressMode::Repeat,
+                mag_filter: wgpu::FilterMode::Linear,
+                min_filter: wgpu::FilterMode::Linear,
+                ..Default::default()
+            });
+            *bank_guard = Some(CachedWgpuMaterialBank {
+                blake3: bank.content_blake3,
+                albedo_view,
+                normal_view,
+                orm_view,
+                sampler,
+            });
+        }
+        let bank_cached = bank_guard.as_ref().expect("material bank cached");
+        let albedo_view = &bank_cached.albedo_view;
+        let normal_view = &bank_cached.normal_view;
+        let orm_view = &bank_cached.orm_view;
+        let sampler = &bank_cached.sampler;
 
         let color_tex = self.device.create_texture(&wgpu::TextureDescriptor {
             label: Some("nomos_color_rt"),
@@ -362,11 +429,19 @@ impl WgpuBackend {
                     },
                     wgpu::BindGroupEntry {
                         binding: 3,
-                        resource: wgpu::BindingResource::TextureView(&albedo_view),
+                        resource: wgpu::BindingResource::TextureView(albedo_view),
                     },
                     wgpu::BindGroupEntry {
                         binding: 4,
-                        resource: wgpu::BindingResource::Sampler(&sampler),
+                        resource: wgpu::BindingResource::Sampler(sampler),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 5,
+                        resource: wgpu::BindingResource::TextureView(normal_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 6,
+                        resource: wgpu::BindingResource::TextureView(orm_view),
                     },
                 ],
             })

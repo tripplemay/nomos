@@ -227,6 +227,8 @@ mod native_frontier {
                 make_binding_stages(3, vk::DescriptorType::STORAGE_BUFFER, vk::ShaderStageFlags::MESH_EXT),
                 make_binding_stages(4, vk::DescriptorType::SAMPLED_IMAGE, vk::ShaderStageFlags::FRAGMENT),
                 make_binding_stages(5, vk::DescriptorType::SAMPLER, vk::ShaderStageFlags::FRAGMENT),
+                make_binding_stages(19, vk::DescriptorType::SAMPLED_IMAGE, vk::ShaderStageFlags::FRAGMENT),
+                make_binding_stages(20, vk::DescriptorType::SAMPLED_IMAGE, vk::ShaderStageFlags::FRAGMENT),
             ];
             let cs = vk::ShaderStageFlags::COMPUTE;
             let def_bindings = [
@@ -249,6 +251,8 @@ mod native_frontier {
                 make_binding_stages(16, vk::DescriptorType::SAMPLED_IMAGE, cs),
                 make_binding_stages(17, vk::DescriptorType::SAMPLED_IMAGE, cs),
                 make_binding_stages(18, vk::DescriptorType::SAMPLED_IMAGE, cs),
+                make_binding_stages(19, vk::DescriptorType::SAMPLED_IMAGE, cs),
+                make_binding_stages(20, vk::DescriptorType::SAMPLED_IMAGE, cs),
             ];
 
             // SAFETY: Creating descriptor set layouts & pipeline layouts on valid `device`.
@@ -376,7 +380,7 @@ mod native_frontier {
                 vk::DescriptorPoolSize { ty: vk::DescriptorType::UNIFORM_BUFFER, descriptor_count: 4 },
                 vk::DescriptorPoolSize { ty: vk::DescriptorType::ACCELERATION_STRUCTURE_KHR, descriptor_count: 2 },
                 vk::DescriptorPoolSize { ty: vk::DescriptorType::STORAGE_BUFFER, descriptor_count: 8 },
-                vk::DescriptorPoolSize { ty: vk::DescriptorType::SAMPLED_IMAGE, descriptor_count: 10 },
+                vk::DescriptorPoolSize { ty: vk::DescriptorType::SAMPLED_IMAGE, descriptor_count: 18 },
                 vk::DescriptorPoolSize { ty: vk::DescriptorType::SAMPLER, descriptor_count: 4 },
                 vk::DescriptorPoolSize { ty: vk::DescriptorType::STORAGE_IMAGE, descriptor_count: 12 },
             ];
@@ -443,6 +447,8 @@ mod native_frontier {
             gpu_inst_buf: &GpuBuffer,
             meshlet_buf: &GpuBuffer,
             albedo_view: vk::ImageView,
+            normal_view: vk::ImageView,
+            orm_view: vk::ImageView,
             sampler: vk::Sampler,
             gbuf: &mut MeshShaderGBufferTargets,
             rt_out_views: &[vk::ImageView; 9],
@@ -462,6 +468,12 @@ mod native_frontier {
             let img_alb = [vk::DescriptorImageInfo::default()
                 .image_view(albedo_view)
                 .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
+            let img_nrm = [vk::DescriptorImageInfo::default()
+                .image_view(normal_view)
+                .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
+            let img_orm = [vk::DescriptorImageInfo::default()
+                .image_view(orm_view)
+                .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
             let img_samp = [vk::DescriptorImageInfo::default().sampler(sampler)];
 
             let ms_writes = [
@@ -471,6 +483,8 @@ mod native_frontier {
                 vk::WriteDescriptorSet::default().dst_set(self.ms_set).dst_binding(3).descriptor_type(vk::DescriptorType::STORAGE_BUFFER).buffer_info(&buf_meshlets),
                 vk::WriteDescriptorSet::default().dst_set(self.ms_set).dst_binding(4).descriptor_type(vk::DescriptorType::SAMPLED_IMAGE).image_info(&img_alb),
                 vk::WriteDescriptorSet::default().dst_set(self.ms_set).dst_binding(5).descriptor_type(vk::DescriptorType::SAMPLER).image_info(&img_samp),
+                vk::WriteDescriptorSet::default().dst_set(self.ms_set).dst_binding(19).descriptor_type(vk::DescriptorType::SAMPLED_IMAGE).image_info(&img_nrm),
+                vk::WriteDescriptorSet::default().dst_set(self.ms_set).dst_binding(20).descriptor_type(vk::DescriptorType::SAMPLED_IMAGE).image_info(&img_orm),
             ];
             // SAFETY: Descriptor targets outlive fence completion.
             unsafe { device.update_descriptor_sets(&ms_writes, &[]) };
@@ -583,6 +597,8 @@ mod native_frontier {
                 vk::WriteDescriptorSet::default().dst_set(self.def_set).dst_binding(16).descriptor_type(vk::DescriptorType::SAMPLED_IMAGE).image_info(&gb_infos[1]),
                 vk::WriteDescriptorSet::default().dst_set(self.def_set).dst_binding(17).descriptor_type(vk::DescriptorType::SAMPLED_IMAGE).image_info(&gb_infos[2]),
                 vk::WriteDescriptorSet::default().dst_set(self.def_set).dst_binding(18).descriptor_type(vk::DescriptorType::SAMPLED_IMAGE).image_info(&gb_infos[3]),
+                vk::WriteDescriptorSet::default().dst_set(self.def_set).dst_binding(19).descriptor_type(vk::DescriptorType::SAMPLED_IMAGE).image_info(&img_nrm),
+                vk::WriteDescriptorSet::default().dst_set(self.def_set).dst_binding(20).descriptor_type(vk::DescriptorType::SAMPLED_IMAGE).image_info(&img_orm),
             ];
             let gx = width.div_ceil(8);
             let gy = height.div_ceil(8);
@@ -645,6 +661,8 @@ mod native_frontier {
                 make_binding_stages(12, vk::DescriptorType::STORAGE_IMAGE, rg),
                 make_binding_stages(13, vk::DescriptorType::STORAGE_IMAGE, rg),
                 make_binding_stages(14, vk::DescriptorType::STORAGE_IMAGE, rg),
+                make_binding_stages(19, vk::DescriptorType::SAMPLED_IMAGE, rg),
+                make_binding_stages(20, vk::DescriptorType::SAMPLED_IMAGE, rg),
             ];
 
             // SAFETY: Creating descriptor set layout & pipeline layout on valid `device`.
@@ -809,7 +827,7 @@ mod native_frontier {
                 vk::DescriptorPoolSize { ty: vk::DescriptorType::UNIFORM_BUFFER, descriptor_count: 2 },
                 vk::DescriptorPoolSize { ty: vk::DescriptorType::ACCELERATION_STRUCTURE_KHR, descriptor_count: 2 },
                 vk::DescriptorPoolSize { ty: vk::DescriptorType::STORAGE_BUFFER, descriptor_count: 4 },
-                vk::DescriptorPoolSize { ty: vk::DescriptorType::SAMPLED_IMAGE, descriptor_count: 2 },
+                vk::DescriptorPoolSize { ty: vk::DescriptorType::SAMPLED_IMAGE, descriptor_count: 8 },
                 vk::DescriptorPoolSize { ty: vk::DescriptorType::SAMPLER, descriptor_count: 2 },
                 vk::DescriptorPoolSize { ty: vk::DescriptorType::STORAGE_IMAGE, descriptor_count: 12 },
             ];
@@ -870,6 +888,8 @@ mod native_frontier {
             vertex_buf: &GpuBuffer,
             gpu_inst_buf: &GpuBuffer,
             albedo_view: vk::ImageView,
+            normal_view: vk::ImageView,
+            orm_view: vk::ImageView,
             sampler: vk::Sampler,
             rt_out_views: &[vk::ImageView; 9],
         ) {
@@ -887,6 +907,12 @@ mod native_frontier {
                 .range(gpu_inst_buf.size)];
             let img_alb = [vk::DescriptorImageInfo::default()
                 .image_view(albedo_view)
+                .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
+            let img_nrm = [vk::DescriptorImageInfo::default()
+                .image_view(normal_view)
+                .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
+            let img_orm = [vk::DescriptorImageInfo::default()
+                .image_view(orm_view)
                 .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
             let img_samp = [vk::DescriptorImageInfo::default().sampler(sampler)];
             let out_infos: [[vk::DescriptorImageInfo; 1]; 9] = core::array::from_fn(|i| {
@@ -910,6 +936,8 @@ mod native_frontier {
                 vk::WriteDescriptorSet::default().dst_set(self.set).dst_binding(12).descriptor_type(vk::DescriptorType::STORAGE_IMAGE).image_info(&out_infos[6]),
                 vk::WriteDescriptorSet::default().dst_set(self.set).dst_binding(13).descriptor_type(vk::DescriptorType::STORAGE_IMAGE).image_info(&out_infos[7]),
                 vk::WriteDescriptorSet::default().dst_set(self.set).dst_binding(14).descriptor_type(vk::DescriptorType::STORAGE_IMAGE).image_info(&out_infos[8]),
+                vk::WriteDescriptorSet::default().dst_set(self.set).dst_binding(19).descriptor_type(vk::DescriptorType::SAMPLED_IMAGE).image_info(&img_nrm),
+                vk::WriteDescriptorSet::default().dst_set(self.set).dst_binding(20).descriptor_type(vk::DescriptorType::SAMPLED_IMAGE).image_info(&img_orm),
             ];
             // SAFETY: Descriptor targets, static 3-record SBT, and pipeline match `vulkan_frontier_ser_rgen.spv`.
             unsafe {

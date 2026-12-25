@@ -95,8 +95,10 @@ mod native_vulkan {
     use glam::Mat4;
 
     use super::{compute_gpu_timestamp_delta_ms, local_3x3_luma_variance, mat4_cols_to_vk_transform_3x4};
+    use crate::material_bank::PbrMaterialBank;
     use crate::scene_renderer::{
-        unit_cube_vertices, RenderedFrame, SceneRenderSnapshot, VertexData, UNIT_CUBE_VERTEX_COUNT,
+        unit_cube_vertices, PointLightGpu, RenderedFrame, SceneRenderSnapshot, VertexData,
+        MAX_POINT_LIGHTS, UNIT_CUBE_VERTEX_COUNT,
     };
     use crate::shader::{
         validate_spirv_binary, CompiledVulkanFrontierShaders, CompiledVulkanHwRtShaders,
@@ -133,6 +135,28 @@ mod native_vulkan {
         sun_color_ambient: [f32; 4],
         rt_params: [f32; 4],
         frame_dims_masks: [u32; 4],
+        fog_color_density: [f32; 4],
+        sky_zenith_exposure: [f32; 4],
+        sky_horizon_wetness: [f32; 4],
+        light_counts_flags: [u32; 4],
+        point_lights: [PointLightGpu; MAX_POINT_LIGHTS],
+    }
+
+    const _: () = assert!(core::mem::size_of::<RtFrameUniforms>() == 848);
+
+    struct CachedVkMaterialBank {
+        blake3: [u8; 32],
+        albedo: GpuImage,
+        normal: GpuImage,
+        orm: GpuImage,
+    }
+
+    impl CachedVkMaterialBank {
+        fn destroy(self, device: &ash::Device) {
+            self.orm.destroy(device);
+            self.normal.destroy(device);
+            self.albedo.destroy(device);
+        }
     }
 
     #[repr(C)]
@@ -321,6 +345,7 @@ mod native_vulkan {
         cube_blas: Option<(BuiltAccelStruct, GpuBuffer)>,
         clas_mesh_cache: BTreeMap<[u8; 32], BuiltClasMeshCacheEntry>,
         targets: Option<CachedVkTargets>,
+        bank_cache: Option<CachedVkMaterialBank>,
         prev_view_proj: Option<[[f32; 4]; 4]>,
         has_history: bool,
     }
@@ -344,6 +369,9 @@ mod native_vulkan {
             }
             if let Some(targets) = self.targets.take() {
                 targets.destroy(&self.device);
+            }
+            if let Some(bank) = self.bank_cache.take() {
+                bank.destroy(&self.device);
             }
             if let Some(mt) = self.mesh_targets.take() {
                 mt.destroy(&self.device);
@@ -591,6 +619,128 @@ mod native_vulkan {
             view,
             layout: vk::ImageLayout::UNDEFINED,
         })
+    }
+
+    pub(crate) fn create_image_2d_array(
+        device: &ash::Device,
+        mem_props: &vk::PhysicalDeviceMemoryProperties,
+        width: u32,
+        height: u32,
+        layer_count: u32,
+        format: vk::Format,
+        usage: vk::ImageUsageFlags,
+    ) -> Result<GpuImage, RhiError> {
+        let layers = layer_count.max(1);
+        let img_info = vk::ImageCreateInfo::default()
+            .image_type(vk::ImageType::TYPE_2D)
+            .format(format)
+            .extent(vk::Extent3D {
+                width: width.max(1),
+                height: height.max(1),
+                depth: 1,
+            })
+            .mip_levels(1)
+            .array_layers(layers)
+            .samples(vk::SampleCountFlags::TYPE_1)
+            .tiling(vk::ImageTiling::OPTIMAL)
+            .usage(usage)
+            .sharing_mode(vk::SharingMode::EXCLUSIVE)
+            .initial_layout(vk::ImageLayout::UNDEFINED);
+        // SAFETY: Valid 2D array single-mip color image descriptor.
+        let image = unsafe { device.create_image(&img_info, None) }
+            .map_err(|e| vk_err("create_image(2d_array)", e))?;
+        // SAFETY: `image` was just created on `device`.
+        let reqs = unsafe { device.get_image_memory_requirements(image) };
+        let mem_type = match find_memory_type(
+            mem_props,
+            reqs.memory_type_bits,
+            vk::MemoryPropertyFlags::DEVICE_LOCAL,
+        ) {
+            Ok(idx) => idx,
+            Err(err) => {
+                // SAFETY: Clean up `image` on error.
+                unsafe { device.destroy_image(image, None) };
+                return Err(err);
+            }
+        };
+        let alloc_info = vk::MemoryAllocateInfo::default()
+            .allocation_size(reqs.size)
+            .memory_type_index(mem_type);
+        // SAFETY: `alloc_info` matches `reqs`.
+        let memory = match unsafe { device.allocate_memory(&alloc_info, None) } {
+            Ok(m) => m,
+            Err(e) => {
+                // SAFETY: Clean up `image` on allocation failure.
+                unsafe { device.destroy_image(image, None) };
+                return Err(vk_err("allocate_memory(image_2d_array)", e));
+            }
+        };
+        // SAFETY: Binding dedicated `memory` at offset 0 to `image`.
+        if let Err(e) = unsafe { device.bind_image_memory(image, memory, 0) } {
+            unsafe {
+                device.destroy_image(image, None);
+                device.free_memory(memory, None);
+            }
+            return Err(vk_err("bind_image_memory(2d_array)", e));
+        }
+        let view_info = vk::ImageViewCreateInfo::default()
+            .image(image)
+            .view_type(vk::ImageViewType::TYPE_2D_ARRAY)
+            .format(format)
+            .subresource_range(vk::ImageSubresourceRange {
+                aspect_mask: vk::ImageAspectFlags::COLOR,
+                base_mip_level: 0,
+                level_count: 1,
+                base_array_layer: 0,
+                layer_count: layers,
+            });
+        // SAFETY: `image` is bound and `view_info` matches its color format and array layers.
+        let view = match unsafe { device.create_image_view(&view_info, None) } {
+            Ok(v) => v,
+            Err(e) => {
+                unsafe {
+                    device.destroy_image(image, None);
+                    device.free_memory(memory, None);
+                }
+                return Err(vk_err("create_image_view(2d_array)", e));
+            }
+        };
+        Ok(GpuImage {
+            image,
+            memory,
+            view,
+            layout: vk::ImageLayout::UNDEFINED,
+        })
+    }
+
+    pub(crate) fn make_img_array_barrier(
+        img: &mut GpuImage,
+        layer_count: u32,
+        new_layout: vk::ImageLayout,
+        src_stage: vk::PipelineStageFlags2,
+        src_access: vk::AccessFlags2,
+        dst_stage: vk::PipelineStageFlags2,
+        dst_access: vk::AccessFlags2,
+    ) -> vk::ImageMemoryBarrier2<'static> {
+        let old_layout = img.layout;
+        img.layout = new_layout;
+        vk::ImageMemoryBarrier2::default()
+            .src_stage_mask(src_stage)
+            .src_access_mask(src_access)
+            .dst_stage_mask(dst_stage)
+            .dst_access_mask(dst_access)
+            .old_layout(old_layout)
+            .new_layout(new_layout)
+            .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .image(img.image)
+            .subresource_range(vk::ImageSubresourceRange {
+                aspect_mask: vk::ImageAspectFlags::COLOR,
+                base_mip_level: 0,
+                level_count: 1,
+                base_array_layer: 0,
+                layer_count: layer_count.max(1),
+            })
     }
 
     pub(crate) fn create_depth_image_2d(
@@ -1378,6 +1528,7 @@ mod native_vulkan {
                 cube_blas: None,
                 clas_mesh_cache: BTreeMap::new(),
                 targets: None,
+                bank_cache: None,
                 prev_view_proj: None,
                 has_history: false,
             })
@@ -1535,6 +1686,8 @@ mod native_vulkan {
                 make_binding(12, vk::DescriptorType::STORAGE_IMAGE),
                 make_binding(13, vk::DescriptorType::STORAGE_IMAGE),
                 make_binding(14, vk::DescriptorType::STORAGE_IMAGE),
+                make_binding(19, vk::DescriptorType::SAMPLED_IMAGE),
+                make_binding(20, vk::DescriptorType::SAMPLED_IMAGE),
             ];
             let dn_bindings = [
                 make_binding(0, vk::DescriptorType::UNIFORM_BUFFER),
@@ -1606,7 +1759,7 @@ mod native_vulkan {
                 vk::DescriptorPoolSize { ty: vk::DescriptorType::UNIFORM_BUFFER, descriptor_count: 8 },
                 vk::DescriptorPoolSize { ty: vk::DescriptorType::ACCELERATION_STRUCTURE_KHR, descriptor_count: 2 },
                 vk::DescriptorPoolSize { ty: vk::DescriptorType::STORAGE_BUFFER, descriptor_count: 4 },
-                vk::DescriptorPoolSize { ty: vk::DescriptorType::SAMPLED_IMAGE, descriptor_count: 16 },
+                vk::DescriptorPoolSize { ty: vk::DescriptorType::SAMPLED_IMAGE, descriptor_count: 24 },
                 vk::DescriptorPoolSize { ty: vk::DescriptorType::SAMPLER, descriptor_count: 2 },
                 vk::DescriptorPoolSize { ty: vk::DescriptorType::STORAGE_IMAGE, descriptor_count: 16 },
             ];
@@ -1802,6 +1955,98 @@ mod native_vulkan {
             ))
         }
 
+        fn ensure_material_bank_cached(&mut self, bank: &PbrMaterialBank) -> Result<(), RhiError> {
+            if self
+                .bank_cache
+                .as_ref()
+                .is_some_and(|c| c.blake3 == bank.content_blake3)
+            {
+                return Ok(());
+            }
+            if let Some(old) = self.bank_cache.take() {
+                // SAFETY: Ensure no in-flight GPU work reads previous texture arrays.
+                unsafe { let _ = self.device.device_wait_idle(); }
+                old.destroy(&self.device);
+            }
+            let sz = bank.tex_size.max(1);
+            let layers = bank.layer_count.max(1);
+            let usage = vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::SAMPLED;
+            let mut albedo = create_image_2d_array(&self.device, &self.mem_props, sz, sz, layers, vk::Format::R8G8B8A8_UNORM, usage)?;
+            let mut normal = create_image_2d_array(&self.device, &self.mem_props, sz, sz, layers, vk::Format::R8G8B8A8_UNORM, usage)?;
+            let mut orm = create_image_2d_array(&self.device, &self.mem_props, sz, sz, layers, vk::Format::R8G8B8A8_UNORM, usage)?;
+
+            let staging_alb = create_host_buffer_with_bytes(&self.device, &self.mem_props, &bank.albedo_layers_rgba8, vk::BufferUsageFlags::TRANSFER_SRC)?;
+            let staging_nrm = create_host_buffer_with_bytes(&self.device, &self.mem_props, &bank.normal_layers_rgba8, vk::BufferUsageFlags::TRANSFER_SRC)?;
+            let staging_orm = create_host_buffer_with_bytes(&self.device, &self.mem_props, &bank.orm_layers_rgba8, vk::BufferUsageFlags::TRANSFER_SRC)?;
+
+            // SAFETY: One-shot upload command buffer transitioning all 3 texture arrays into SHADER_READ_ONLY_OPTIMAL.
+            unsafe {
+                self.device.reset_command_buffer(self.cmd_buf, vk::CommandBufferResetFlags::empty()).map_err(|e| vk_err("reset_cmd(bank)", e))?;
+                self.device.begin_command_buffer(
+                    self.cmd_buf,
+                    &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
+                ).map_err(|e| vk_err("begin_cmd(bank)", e))?;
+            }
+            let to_dst = [
+                make_img_array_barrier(&mut albedo, layers, vk::ImageLayout::TRANSFER_DST_OPTIMAL, vk::PipelineStageFlags2::TOP_OF_PIPE, vk::AccessFlags2::NONE, vk::PipelineStageFlags2::TRANSFER, vk::AccessFlags2::TRANSFER_WRITE),
+                make_img_array_barrier(&mut normal, layers, vk::ImageLayout::TRANSFER_DST_OPTIMAL, vk::PipelineStageFlags2::TOP_OF_PIPE, vk::AccessFlags2::NONE, vk::PipelineStageFlags2::TRANSFER, vk::AccessFlags2::TRANSFER_WRITE),
+                make_img_array_barrier(&mut orm, layers, vk::ImageLayout::TRANSFER_DST_OPTIMAL, vk::PipelineStageFlags2::TOP_OF_PIPE, vk::AccessFlags2::NONE, vk::PipelineStageFlags2::TRANSFER, vk::AccessFlags2::TRANSFER_WRITE),
+            ];
+            cmd_img_barriers2(&self.device, self.cmd_buf, &to_dst);
+            let copy_region = [vk::BufferImageCopy::default()
+                .image_subresource(vk::ImageSubresourceLayers {
+                    aspect_mask: vk::ImageAspectFlags::COLOR,
+                    mip_level: 0,
+                    base_array_layer: 0,
+                    layer_count: layers,
+                })
+                .image_extent(vk::Extent3D { width: sz, height: sz, depth: 1 })];
+            // SAFETY: All 3 staging buffers contain `sz * sz * layers * 4` tightly packed RGBA8 bytes.
+            unsafe {
+                self.device.cmd_copy_buffer_to_image(self.cmd_buf, staging_alb.buffer, albedo.image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &copy_region);
+                self.device.cmd_copy_buffer_to_image(self.cmd_buf, staging_nrm.buffer, normal.image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &copy_region);
+                self.device.cmd_copy_buffer_to_image(self.cmd_buf, staging_orm.buffer, orm.image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &copy_region);
+            }
+            let dst_stage = vk::PipelineStageFlags2::COMPUTE_SHADER
+                | vk::PipelineStageFlags2::FRAGMENT_SHADER
+                | if self.rt_pipe_loader.is_some() {
+                    vk::PipelineStageFlags2::RAY_TRACING_SHADER_KHR
+                } else {
+                    vk::PipelineStageFlags2::NONE
+                };
+            let to_ro = [
+                make_img_array_barrier(&mut albedo, layers, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL, vk::PipelineStageFlags2::TRANSFER, vk::AccessFlags2::TRANSFER_WRITE, dst_stage, vk::AccessFlags2::SHADER_SAMPLED_READ),
+                make_img_array_barrier(&mut normal, layers, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL, vk::PipelineStageFlags2::TRANSFER, vk::AccessFlags2::TRANSFER_WRITE, dst_stage, vk::AccessFlags2::SHADER_SAMPLED_READ),
+                make_img_array_barrier(&mut orm, layers, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL, vk::PipelineStageFlags2::TRANSFER, vk::AccessFlags2::TRANSFER_WRITE, dst_stage, vk::AccessFlags2::SHADER_SAMPLED_READ),
+            ];
+            cmd_img_barriers2(&self.device, self.cmd_buf, &to_ro);
+            // SAFETY: Ending command buffer, submitting, and waiting until staging buffers can be freed.
+            let res: Result<(), RhiError> = unsafe {
+                self.device.end_command_buffer(self.cmd_buf).map_err(|e| vk_err("end_cmd(bank)", e))?;
+                self.device.reset_fences(&[self.fence]).map_err(|e| vk_err("reset_fences(bank)", e))?;
+                let cbs = [self.cmd_buf];
+                let submit = [vk::SubmitInfo::default().command_buffers(&cbs)];
+                self.device.queue_submit(self.compute_queue, &submit, self.fence).map_err(|e| vk_err("queue_submit(bank)", e))?;
+                self.device.wait_for_fences(&[self.fence], true, u64::MAX).map_err(|e| vk_err("wait_for_fences(bank)", e))
+            };
+            staging_orm.destroy(&self.device);
+            staging_nrm.destroy(&self.device);
+            staging_alb.destroy(&self.device);
+            if let Err(err) = res {
+                orm.destroy(&self.device);
+                normal.destroy(&self.device);
+                albedo.destroy(&self.device);
+                return Err(err);
+            }
+            self.bank_cache = Some(CachedVkMaterialBank {
+                blake3: bank.content_blake3,
+                albedo,
+                normal,
+                orm,
+            });
+            Ok(())
+        }
+
         fn ensure_cube_blas(&mut self) -> Result<vk::DeviceAddress, RhiError> {
             if let Some((blas, _)) = &self.cube_blas {
                 return Ok(blas.device_address);
@@ -1903,6 +2148,7 @@ mod native_vulkan {
                 self.ensure_ser_pipeline()?;
             }
             self.ensure_targets(width, height)?;
+            self.ensure_material_bank_cached(&snapshot.material_bank)?;
 
             let vert_slice: &[VertexData] = if snapshot.vertices.is_empty() {
                 &cube_verts[..]
@@ -1916,24 +2162,10 @@ mod native_vulkan {
                 vk::BufferUsageFlags::STORAGE_BUFFER,
             )?;
 
-            let albedo_sz = snapshot.albedo_size.max(1);
-            let albedo_bytes_len = (albedo_sz * albedo_sz * 4) as usize;
-            let mut albedo_padded = snapshot.albedo_rgba8.clone();
-            albedo_padded.resize(albedo_bytes_len, 255);
-            let albedo_staging = create_host_buffer_with_bytes(
-                &self.device,
-                &self.mem_props,
-                &albedo_padded[..albedo_bytes_len],
-                vk::BufferUsageFlags::TRANSFER_SRC,
-            )?;
-            let mut albedo_img = create_image_2d(
-                &self.device,
-                &self.mem_props,
-                albedo_sz,
-                albedo_sz,
-                vk::Format::R8G8B8A8_UNORM,
-                vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::SAMPLED,
-            )?;
+            let (bank_albedo_view, bank_normal_view, bank_orm_view) = {
+                let bank = self.bank_cache.as_ref().expect("material bank cached");
+                (bank.albedo.view, bank.normal.view, bank.orm.view)
+            };
 
             // Collect unique custom mesh BLAS vertex ranges deterministically (BTreeMap, no HashMap).
             let mut custom_blas_map: BTreeMap<(u32, u32), usize> = BTreeMap::new();
@@ -2010,59 +2242,6 @@ mod native_vulkan {
                     self.device.cmd_reset_query_pool(self.cmd_buf, qp, 0, 4);
                 }
             }
-
-            // Upload albedo texture via staging buffer + Synchronization2 transitions.
-            let b_alb_dst = [make_img_barrier(
-                &mut albedo_img,
-                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                vk::PipelineStageFlags2::TOP_OF_PIPE,
-                vk::AccessFlags2::NONE,
-                vk::PipelineStageFlags2::TRANSFER,
-                vk::AccessFlags2::TRANSFER_WRITE,
-            )];
-            cmd_img_barriers2(&self.device, self.cmd_buf, &b_alb_dst);
-            let copy_alb = [vk::BufferImageCopy::default()
-                .image_subresource(vk::ImageSubresourceLayers {
-                    aspect_mask: vk::ImageAspectFlags::COLOR,
-                    mip_level: 0,
-                    base_array_layer: 0,
-                    layer_count: 1,
-                })
-                .image_extent(vk::Extent3D {
-                    width: albedo_sz,
-                    height: albedo_sz,
-                    depth: 1,
-                })];
-            // SAFETY: `albedo_staging` contains `albedo_sz * albedo_sz * 4` bytes matching `R8G8B8A8_UNORM`.
-            unsafe {
-                self.device.cmd_copy_buffer_to_image(
-                    self.cmd_buf,
-                    albedo_staging.buffer,
-                    albedo_img.image,
-                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                    &copy_alb,
-                );
-            }
-            let albedo_dst_stage = vk::PipelineStageFlags2::COMPUTE_SHADER
-                | if use_mesh {
-                    vk::PipelineStageFlags2::FRAGMENT_SHADER
-                } else {
-                    vk::PipelineStageFlags2::NONE
-                }
-                | if use_ser {
-                    vk::PipelineStageFlags2::RAY_TRACING_SHADER_KHR
-                } else {
-                    vk::PipelineStageFlags2::NONE
-                };
-            let b_alb_ro = [make_img_barrier(
-                &mut albedo_img,
-                vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
-                vk::PipelineStageFlags2::TRANSFER,
-                vk::AccessFlags2::TRANSFER_WRITE,
-                albedo_dst_stage,
-                vk::AccessFlags2::SHADER_SAMPLED_READ,
-            )];
-            cmd_img_barriers2(&self.device, self.cmd_buf, &b_alb_ro);
 
             // Build per-frame custom standard BLASes when not using CLAS.
             let mut blas_addrs = vec![cube_blas_addr];
@@ -2422,6 +2601,11 @@ mod native_vulkan {
                     0.0,
                 ],
                 frame_dims_masks: [width, height, config.frame_index, masks_packed],
+                fog_color_density: snapshot.frame_uniforms.fog_color_density,
+                sky_zenith_exposure: snapshot.frame_uniforms.sky_zenith_exposure,
+                sky_horizon_wetness: snapshot.frame_uniforms.sky_horizon_wetness,
+                light_counts_flags: snapshot.frame_uniforms.light_counts_flags,
+                point_lights: snapshot.frame_uniforms.point_lights,
             };
             let frame_ubo_buf = create_host_buffer_with_bytes(
                 &self.device,
@@ -2473,7 +2657,13 @@ mod native_vulkan {
                 .buffer(gpu_inst_buf.buffer)
                 .range(gpu_inst_buf.size)];
             let img_alb = [vk::DescriptorImageInfo::default()
-                .image_view(albedo_img.view)
+                .image_view(bank_albedo_view)
+                .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
+            let img_nrm = [vk::DescriptorImageInfo::default()
+                .image_view(bank_normal_view)
+                .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
+            let img_orm = [vk::DescriptorImageInfo::default()
+                .image_view(bank_orm_view)
                 .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
             let img_samp = [vk::DescriptorImageInfo::default().sampler(self.sampler)];
             let rt_out_infos = [
@@ -2503,6 +2693,8 @@ mod native_vulkan {
                 vk::WriteDescriptorSet::default().dst_set(pipes.rt_set).dst_binding(12).descriptor_type(vk::DescriptorType::STORAGE_IMAGE).image_info(&rt_out_infos[6]),
                 vk::WriteDescriptorSet::default().dst_set(pipes.rt_set).dst_binding(13).descriptor_type(vk::DescriptorType::STORAGE_IMAGE).image_info(&rt_out_infos[7]),
                 vk::WriteDescriptorSet::default().dst_set(pipes.rt_set).dst_binding(14).descriptor_type(vk::DescriptorType::STORAGE_IMAGE).image_info(&rt_out_infos[8]),
+                vk::WriteDescriptorSet::default().dst_set(pipes.rt_set).dst_binding(19).descriptor_type(vk::DescriptorType::SAMPLED_IMAGE).image_info(&img_nrm),
+                vk::WriteDescriptorSet::default().dst_set(pipes.rt_set).dst_binding(20).descriptor_type(vk::DescriptorType::SAMPLED_IMAGE).image_info(&img_orm),
             ];
             // SAFETY: All buffers, TLAS, and image views outlive fence completion.
             unsafe { self.device.update_descriptor_sets(&rt_writes, &[]) };
@@ -2572,7 +2764,9 @@ mod native_vulkan {
                     &vertex_buf,
                     &gpu_inst_buf,
                     mbuf,
-                    albedo_img.view,
+                    bank_albedo_view,
+                    bank_normal_view,
+                    bank_orm_view,
                     self.sampler,
                     mt,
                     &rt_out_views,
@@ -2590,7 +2784,9 @@ mod native_vulkan {
                     tlas.handle,
                     &vertex_buf,
                     &gpu_inst_buf,
-                    albedo_img.view,
+                    bank_albedo_view,
+                    bank_normal_view,
+                    bank_orm_view,
                     self.sampler,
                     &rt_out_views,
                 );
@@ -2875,8 +3071,6 @@ mod native_vulkan {
             for buf in temp_bufs {
                 buf.destroy(&self.device);
             }
-            albedo_img.destroy(&self.device);
-            albedo_staging.destroy(&self.device);
             vertex_buf.destroy(&self.device);
             submit_res?;
 

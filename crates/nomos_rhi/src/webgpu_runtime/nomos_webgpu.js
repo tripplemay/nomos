@@ -678,7 +678,8 @@ class NomosWebGpuRuntime {
     this.depthW = 0;
     this.depthH = 0;
     this.drawStride = 256;
-    this.frameStaging = new Float32Array(28); // 112 bytes
+    this.frameStaging = new Float32Array(172); // 688 bytes
+    this.frameStagingU32 = new Uint32Array(this.frameStaging.buffer);
     this.drawStaging = null;
     this.customVertsStaging = new Float32Array((MAX_VERTICES - UNIT_CUBE_VERTS) * 8);
     this.drawQueue = [];
@@ -915,11 +916,13 @@ class NomosWebGpuRuntime {
     const bgl = device.createBindGroupLayout({
       label: "nomos_pbr_bgl",
       entries: [
-        { binding: 0, visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT, buffer: { type: "uniform", minBindingSize: 112 } },
+        { binding: 0, visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT, buffer: { type: "uniform", minBindingSize: 688 } },
         { binding: 1, visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT, buffer: { type: "uniform", hasDynamicOffset: true, minBindingSize: 96 } },
         { binding: 2, visibility: GPUShaderStage.VERTEX, buffer: { type: "read-only-storage" } },
-        { binding: 3, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: "float", viewDimension: "2d" } },
+        { binding: 3, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: "float", viewDimension: "2d-array" } },
         { binding: 4, visibility: GPUShaderStage.FRAGMENT, sampler: { type: "filtering" } },
+        { binding: 5, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: "float", viewDimension: "2d-array" } },
+        { binding: 6, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: "float", viewDimension: "2d-array" } },
       ],
     });
 
@@ -939,7 +942,7 @@ class NomosWebGpuRuntime {
 
     this.frameBuf = device.createBuffer({
       label: "g_frame",
-      size: 128,
+      size: 704,
       usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
     });
     this.drawBuf = device.createBuffer({
@@ -955,7 +958,7 @@ class NomosWebGpuRuntime {
     device.queue.writeBuffer(this.vertexBuf, 0, buildUnitCubeVerticesF32());
 
     const albedoTex = device.createTexture({
-      label: "g_albedo_tex_ktx2",
+      label: "g_albedo_array_ktx2",
       size: { width: atlas.width, height: atlas.height, depthOrArrayLayers: 1 },
       format: "rgba8unorm",
       usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
@@ -964,8 +967,25 @@ class NomosWebGpuRuntime {
       { texture: albedoTex },
       atlas.rgba,
       { bytesPerRow: atlas.width * 4, rowsPerImage: atlas.height },
-      { width: atlas.width, height: atlas.height }
+      { width: atlas.width, height: atlas.height, depthOrArrayLayers: 1 }
     );
+    const makeFlat1x1 = (label, rgba) => {
+      const t = device.createTexture({
+        label,
+        size: { width: 1, height: 1, depthOrArrayLayers: 1 },
+        format: "rgba8unorm",
+        usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
+      });
+      device.queue.writeTexture(
+        { texture: t },
+        new Uint8Array(rgba),
+        { bytesPerRow: 4, rowsPerImage: 1 },
+        { width: 1, height: 1, depthOrArrayLayers: 1 }
+      );
+      return t;
+    };
+    const normalTex = makeFlat1x1("g_normal_array_flat", [128, 128, 255, 255]);
+    const ormTex = makeFlat1x1("g_orm_array_neutral", [255, 175, 0, 0]);
     const linearSampler = device.createSampler({
       label: "g_linear_sampler",
       magFilter: "linear",
@@ -978,11 +998,13 @@ class NomosWebGpuRuntime {
       label: "nomos_pbr_bg",
       layout: bgl,
       entries: [
-        { binding: 0, resource: { buffer: this.frameBuf, offset: 0, size: 112 } },
+        { binding: 0, resource: { buffer: this.frameBuf, offset: 0, size: 688 } },
         { binding: 1, resource: { buffer: this.drawBuf, offset: 0, size: 96 } },
         { binding: 2, resource: { buffer: this.vertexBuf } },
-        { binding: 3, resource: albedoTex.createView() },
+        { binding: 3, resource: albedoTex.createView({ dimension: "2d-array" }) },
         { binding: 4, resource: linearSampler },
+        { binding: 5, resource: normalTex.createView({ dimension: "2d-array" }) },
+        { binding: 6, resource: ormTex.createView({ dimension: "2d-array" }) },
       ],
     });
   }
@@ -1497,8 +1519,9 @@ class NomosWebGpuRuntime {
       this.visibleMeshlets = this.meshletsInfo.meshletCount;
     }
 
-    // Populate g_frame (112 bytes: view_proj, sun_dir_intensity, sun_color, camera_pos_rel).
+    // Populate g_frame (688 bytes: view_proj, sun, camera, fog, sky, lights).
     const sunDir = normalize3(0.55, 0.72, 0.42);
+    this.frameStaging.fill(0);
     this.frameStaging.set(viewProj, 0);
     this.frameStaging[16] = sunDir[0];
     this.frameStaging[17] = sunDir[1];
@@ -1512,12 +1535,32 @@ class NomosWebGpuRuntime {
     this.frameStaging[25] = 0;
     this.frameStaging[26] = 0;
     this.frameStaging[27] = 1;
+    // fog_color_density (0 = off)
+    this.frameStaging[28] = 0.065;
+    this.frameStaging[29] = 0.085;
+    this.frameStaging[30] = 0.135;
+    this.frameStaging[31] = 0.0;
+    // sky_zenith_exposure
+    this.frameStaging[32] = 0.24;
+    this.frameStaging[33] = 0.31;
+    this.frameStaging[34] = 0.45;
+    this.frameStaging[35] = 1.0;
+    // sky_horizon_wetness
+    this.frameStaging[36] = 0.065;
+    this.frameStaging[37] = 0.085;
+    this.frameStaging[38] = 0.135;
+    this.frameStaging[39] = 0.0;
+    // light_counts_flags (u32): point_lights=0, material_layers=1
+    this.frameStagingU32[40] = 0;
+    this.frameStagingU32[41] = 1;
+    this.frameStagingU32[42] = 0;
+    this.frameStagingU32[43] = 0;
 
     this.beginFrameDraws();
     if (this.mode === "qinghe") this.buildQingheDraws(cam);
     else this.buildFpsCarbineDraws(cam);
 
-    this.device.queue.writeBuffer(this.frameBuf, 0, this.frameStaging, 0, 28);
+    this.device.queue.writeBuffer(this.frameBuf, 0, this.frameStaging, 0, 172);
     if (this.drawQueue.length > 0) {
       this.device.queue.writeBuffer(this.drawBuf, 0, this.drawStaging, 0, (this.drawQueue.length * this.drawStride) / 4);
     }

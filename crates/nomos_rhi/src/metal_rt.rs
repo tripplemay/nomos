@@ -20,8 +20,10 @@ use objc2::{msg_send, sel, Encode, Encoding};
 use objc2_foundation::{NSArray, NSString};
 use objc2_metal::*;
 
+use crate::material_bank::PbrMaterialBank;
 use crate::scene_renderer::{
-    unit_cube_vertices, RenderedFrame, SceneRenderSnapshot, VertexData, UNIT_CUBE_VERTEX_COUNT,
+    unit_cube_vertices, PointLightGpu, RenderedFrame, SceneRenderSnapshot, VertexData,
+    MAX_POINT_LIGHTS, UNIT_CUBE_VERTEX_COUNT,
 };
 use crate::shader::CompiledMetalHwRtShader;
 use crate::{GeometryVisibilityMask, RhiBackendTrack, RhiError};
@@ -83,7 +85,14 @@ struct RtFrameUniforms {
     sun_color_ambient: [f32; 4],
     rt_params: [f32; 4],
     frame_dims_masks: [u32; 4],
+    fog_color_density: [f32; 4],
+    sky_zenith_exposure: [f32; 4],
+    sky_horizon_wetness: [f32; 4],
+    light_counts_flags: [u32; 4],
+    point_lights: [PointLightGpu; MAX_POINT_LIGHTS],
 }
+
+const _: () = assert!(core::mem::size_of::<RtFrameUniforms>() == 848);
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -119,6 +128,13 @@ struct CachedRtTargets {
     ldr_noisy: Retained<ProtocolObject<dyn MTLTexture>>,
 }
 
+struct CachedRtBank {
+    blake3: [u8; 32],
+    albedo: Retained<ProtocolObject<dyn MTLTexture>>,
+    normal: Retained<ProtocolObject<dyn MTLTexture>>,
+    orm: Retained<ProtocolObject<dyn MTLTexture>>,
+}
+
 /// Persistent native Apple Silicon Metal 4 Hardware Ray Tracing + MetalFX Denoiser backend.
 pub struct MetalRayTracingBackend {
     device: Retained<ProtocolObject<dyn MTLDevice>>,
@@ -128,6 +144,7 @@ pub struct MetalRayTracingBackend {
     pipelines: Option<CachedRtPipelines>,
     cube_blas: Option<Retained<ProtocolObject<dyn MTLAccelerationStructure>>>,
     targets: Option<CachedRtTargets>,
+    bank_cache: Option<CachedRtBank>,
     prev_view_proj: Option<[[f32; 4]; 4]>,
     has_history: bool,
 }
@@ -332,7 +349,7 @@ impl MetalRayTracingBackend {
             capabilities: MetalRtCapabilities {
                 device_name, supports_raytracing, supports_metalfx_temporal_denoiser, supports_metal4_fx,
             },
-            pipelines: None, cube_blas: None, targets: None, prev_view_proj: None, has_history: false,
+            pipelines: None, cube_blas: None, targets: None, bank_cache: None, prev_view_proj: None, has_history: false,
         })
     }
 
@@ -457,17 +474,50 @@ impl MetalRayTracingBackend {
         let vert_slice = if snapshot.vertices.is_empty() { &fallback_verts[..] } else { &snapshot.vertices[..] };
         let vertex_buf = new_shared_buffer(&self.device, bytemuck::cast_slice(vert_slice), "rt_vertices")?;
 
-        let albedo_sz = snapshot.albedo_size.max(1);
-        let albedo_tex = new_tex_2d(&self.device, albedo_sz, albedo_sz, MTLPixelFormat::RGBA8Unorm, MTLStorageMode::Shared, MTLTextureUsage::ShaderRead, "rt_albedo")?;
-        // SAFETY: `snapshot.albedo_rgba8` has `albedo_sz * albedo_sz * 4` RGBA8 bytes.
-        unsafe {
-            let ptr = NonNull::new(snapshot.albedo_rgba8.as_ptr().cast_mut().cast::<c_void>())
-                .ok_or_else(|| RhiError::Backend("null albedo ptr".to_owned()))?;
-            albedo_tex.replaceRegion_mipmapLevel_withBytes_bytesPerRow(
-                MTLRegion { origin: MTLOrigin { x: 0, y: 0, z: 0 }, size: MTLSize { width: albedo_sz as usize, height: albedo_sz as usize, depth: 1 } },
-                0, ptr, (albedo_sz * 4) as usize,
-            );
+        let upload_array = |bank: &PbrMaterialBank, data: &[u8]| -> Result<Retained<ProtocolObject<dyn MTLTexture>>, RhiError> {
+            let desc = MTLTextureDescriptor::new();
+            desc.setTextureType(MTLTextureType::Type2DArray);
+            desc.setPixelFormat(MTLPixelFormat::RGBA8Unorm);
+            // SAFETY: dimensions and layer count are strictly positive.
+            unsafe {
+                desc.setWidth(bank.tex_size as usize);
+                desc.setHeight(bank.tex_size as usize);
+                desc.setArrayLength(bank.layer_count as usize);
+            }
+            desc.setStorageMode(MTLStorageMode::Shared);
+            desc.setUsage(MTLTextureUsage::ShaderRead);
+            let tex = self.device.newTextureWithDescriptor(&desc)
+                .ok_or_else(|| RhiError::Backend("failed creating Metal RT 2DArray texture".to_owned()))?;
+            let sz = bank.tex_size as usize;
+            let bpr = sz * 4;
+            let bpi = bpr * sz;
+            let region = MTLRegion {
+                origin: MTLOrigin { x: 0, y: 0, z: 0 },
+                size: MTLSize { width: sz, height: sz, depth: 1 },
+            };
+            for slice in 0..(bank.layer_count as usize) {
+                let slice_bytes = &data[slice * bpi..(slice + 1) * bpi];
+                // SAFETY: `slice_bytes` holds `sz * sz * 4` RGBA8 bytes for layer `slice`.
+                unsafe {
+                    let ptr = NonNull::new(slice_bytes.as_ptr().cast_mut().cast::<c_void>())
+                        .ok_or_else(|| RhiError::Backend("null RT texture array slice ptr".to_owned()))?;
+                    tex.replaceRegion_mipmapLevel_slice_withBytes_bytesPerRow_bytesPerImage(
+                        region, 0, slice, ptr, bpr, bpi,
+                    );
+                }
+            }
+            Ok(tex)
+        };
+        if self.bank_cache.as_ref().is_none_or(|b| b.blake3 != snapshot.material_bank.content_blake3) {
+            let bank = &snapshot.material_bank;
+            self.bank_cache = Some(CachedRtBank {
+                blake3: bank.content_blake3,
+                albedo: upload_array(bank, &bank.albedo_layers_rgba8)?,
+                normal: upload_array(bank, &bank.normal_layers_rgba8)?,
+                orm: upload_array(bank, &bank.orm_layers_rgba8)?,
+            });
         }
+        let bank_tex = self.bank_cache.as_ref().expect("RT material bank cached");
 
         let cmd_buf = self.queue.commandBuffer().ok_or_else(|| RhiError::Backend("commandBuffer returned None".to_owned()))?;
         let mut blas_list: Vec<Retained<ProtocolObject<dyn MTLAccelerationStructure>>> = vec![cube_blas];
@@ -570,6 +620,11 @@ impl MetalRayTracingBackend {
             sun_color_ambient: snapshot.frame_uniforms.sun_color,
             rt_params: [config.sun_softness_rad.max(0.0), config.gi_bounce_intensity.max(0.0), 0.0, 0.0],
             frame_dims_masks: [width, height, config.frame_index, masks_packed],
+            fog_color_density: snapshot.frame_uniforms.fog_color_density,
+            sky_zenith_exposure: snapshot.frame_uniforms.sky_zenith_exposure,
+            sky_horizon_wetness: snapshot.frame_uniforms.sky_horizon_wetness,
+            light_counts_flags: snapshot.frame_uniforms.light_counts_flags,
+            point_lights: snapshot.frame_uniforms.point_lights,
         };
         let frame_buf = new_shared_buffer(&self.device, bytemuck::bytes_of(&frame_ubo), "rt_frame")?;
 
@@ -589,7 +644,7 @@ impl MetalRayTracingBackend {
                 enc.setAccelerationStructure_atBufferIndex(Some(&tlas), 1);
                 enc.setBuffer_offset_atIndex(Some(&vertex_buf), 0, 2);
                 enc.setBuffer_offset_atIndex(Some(&gpu_inst_buf), 0, 3);
-                enc.setTexture_atIndex(Some(&albedo_tex), 0);
+                enc.setTexture_atIndex(Some(&bank_tex.albedo), 0);
                 enc.setTexture_atIndex(Some(&targets.noisy_radiance), 1);
                 enc.setTexture_atIndex(Some(&targets.depth), 2);
                 enc.setTexture_atIndex(Some(&targets.motion), 3);
@@ -599,6 +654,8 @@ impl MetalRayTracingBackend {
                 enc.setTexture_atIndex(Some(&targets.roughness), 7);
                 enc.setTexture_atIndex(Some(&targets.spec_hit_dist), 8);
                 enc.setTexture_atIndex(Some(&targets.reactive), 9);
+                enc.setTexture_atIndex(Some(&bank_tex.normal), 10);
+                enc.setTexture_atIndex(Some(&bank_tex.orm), 11);
                 enc.setSamplerState_atIndex(Some(&self.sampler), 0);
             }
             enc.dispatchThreads_threadsPerThreadgroup(grid, tg);
@@ -655,17 +712,17 @@ impl MetalRayTracingBackend {
         {
             let enc = cmd_buf.computeCommandEncoder().ok_or_else(|| RhiError::Backend("computeCommandEncoder (tonemap) None".to_owned()))?;
             enc.setComputePipelineState(&pipes.tonemap_pso);
-            // SAFETY: `cs_tonemap_to_rgba8` binds `g_hdr_in` at texture(10) and `g_ldr_out` at texture(11).
+            // SAFETY: `cs_tonemap_to_rgba8` binds `g_hdr_in` at texture(12) and `g_ldr_out` at texture(13).
             unsafe {
-                enc.setTexture_atIndex(Some(final_hdr_tex), 10);
-                enc.setTexture_atIndex(Some(&targets.ldr_denoised), 11);
+                enc.setTexture_atIndex(Some(final_hdr_tex), 12);
+                enc.setTexture_atIndex(Some(&targets.ldr_denoised), 13);
             }
             enc.dispatchThreads_threadsPerThreadgroup(grid, tg);
             if config.capture_noisy_comparison {
                 // SAFETY: Second dispatch tonemaps pre-denoiser radiance for honest A/B comparison.
                 unsafe {
-                    enc.setTexture_atIndex(Some(&targets.noisy_radiance), 10);
-                    enc.setTexture_atIndex(Some(&targets.ldr_noisy), 11);
+                    enc.setTexture_atIndex(Some(&targets.noisy_radiance), 12);
+                    enc.setTexture_atIndex(Some(&targets.ldr_noisy), 13);
                 }
                 enc.dispatchThreads_threadsPerThreadgroup(grid, tg);
             }

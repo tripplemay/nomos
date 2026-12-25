@@ -3,6 +3,7 @@
 use std::fs::File;
 use std::io::BufWriter;
 use std::path::Path;
+use std::sync::Arc;
 
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Vec3, Vec4};
@@ -10,10 +11,15 @@ use nomos_core::{math::DetMath, WorldPos, MICROMETERS_PER_METER};
 use nomos_world_ir::{IrValue, ResolvedEntityRecord, ResolvedSceneLockfile};
 use serde::{Deserialize, Serialize};
 
+use crate::gltf_loader::CasAssetRegistry;
 use crate::graph::{
     CompiledRenderGraph, RenderGraphBuilder, RenderPassDecl, ResourceAccess, ResourceKind,
 };
+use crate::material_bank::{PbrMaterialBank, SongMaterialId};
 use crate::{RenderResourceState, RhiBackendTrack, RhiError};
+
+/// Maximum number of active local dynamic point lights packed into [`FrameUniforms`].
+pub const MAX_POINT_LIGHTS: usize = 16;
 
 /// Shared twilight clear color across Metal and WebGPU tracks (`Rgba8Unorm`).
 pub const CLEAR_COLOR_RGBA: [f64; 4] = [0.055, 0.075, 0.125, 1.0];
@@ -29,7 +35,17 @@ pub struct VertexData {
     pub norm_v: [f32; 4],
 }
 
-/// Per-frame constant buffer matching `g_frame` (`112` bytes, `std140` / `natural`).
+/// Camera-relative dynamic point light (`32` bytes, WGSL/MSL/SPIR-V 16-byte stride aligned).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Pod, Zeroable)]
+pub struct PointLightGpu {
+    /// `xyz` = camera-relative position in meters, `w` = attenuation radius in meters.
+    pub pos_radius: [f32; 4],
+    /// `rgb` = linear RGB color, `w` = radiant intensity.
+    pub color_intensity: [f32; 4],
+}
+
+/// Per-frame constant buffer matching `g_frame` (`688` bytes, `std140` / `natural`).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]
 pub struct FrameUniforms {
@@ -37,7 +53,18 @@ pub struct FrameUniforms {
     pub sun_dir_intensity: [f32; 4],
     pub sun_color: [f32; 4],
     pub camera_pos_rel: [f32; 4],
+    /// `rgb` = linear mist/fog color, `w` = fog density (`0.0` disables fog).
+    pub fog_color_density: [f32; 4],
+    /// `rgb` = sky zenith color, `w` = exposure multiplier (`1.0` default).
+    pub sky_zenith_exposure: [f32; 4],
+    /// `rgb` = sky horizon color, `w` = global surface wetness `[0..1]`.
+    pub sky_horizon_wetness: [f32; 4],
+    /// `x` = active point lights, `y` = material array layers, `z` = post flags, `w` = frame counter.
+    pub light_counts_flags: [u32; 4],
+    pub point_lights: [PointLightGpu; MAX_POINT_LIGHTS],
 }
+
+const _: () = assert!(core::mem::size_of::<FrameUniforms>() == 688);
 
 /// Per-draw constant buffer matching `g_draw` (`96` bytes, `std140` / `natural`).
 #[repr(C)]
@@ -84,7 +111,7 @@ impl Default for SceneCameraView {
     }
 }
 
-/// Platform-agnostic frame submission consumed verbatim by Metal and WebGPU backends.
+/// Platform-agnostic frame submission consumed verbatim by Metal, Vulkan, and WebGPU backends.
 #[derive(Clone, Debug)]
 pub struct SceneRenderSnapshot {
     pub width: u32,
@@ -95,6 +122,7 @@ pub struct SceneRenderSnapshot {
     pub vertices: Vec<VertexData>,
     pub albedo_rgba8: Vec<u8>,
     pub albedo_size: u32,
+    pub material_bank: Arc<PbrMaterialBank>,
     pub draws: Vec<SceneDrawItem>,
     pub custom_draws: Vec<CustomDrawItem>,
     pub render_graph: CompiledRenderGraph,
@@ -334,31 +362,31 @@ fn classify_entity_material(rec: &ResolvedEntityRecord) -> ([f32; 4], [f32; 4]) 
 
     if uri.contains("oil_lantern") {
         if is_lit {
-            ([1.8, 1.15, 0.35, 1.0], [0.05, 0.25, 0.0, 5.0])
+            ([2.65, 1.48, 0.42, 1.0], [0.02, 0.28, 0.80, SongMaterialId::OiledLanternPaper as u32 as f32])
         } else {
-            ([0.16, 0.14, 0.12, 1.0], [0.6, 0.55, 0.0, 5.0])
+            ([0.45, 0.40, 0.36, 1.0], [0.50, 0.55, 0.85, SongMaterialId::OiledLanternPaper as u32 as f32])
         }
     } else if uri.contains("granary_roof") || uri.contains("eaves") || uri.contains("tile_roof") {
-        ([0.28, 0.30, 0.34, 1.0], [0.05, 0.72, 0.85, 8.0])
+        ([0.95, 0.97, 1.00, 1.0], [0.04, 0.52, -0.92, SongMaterialId::SongSlateRoofTile as u32 as f32])
     } else if uri.contains("granary") {
-        ([0.56, 0.38, 0.22, 1.0], [0.0, 0.78, 0.82, 1.0])
+        ([0.98, 0.94, 0.88, 1.0], [0.0, 0.72, -0.90, SongMaterialId::AgedCamphorTimber as u32 as f32])
     } else if uri.contains("pillar") {
-        ([0.64, 0.60, 0.54, 1.0], [0.0, 0.88, 0.70, 3.0])
+        ([0.96, 0.95, 0.92, 1.0], [0.0, 0.78, -0.88, SongMaterialId::CarvedLimestone as u32 as f32])
     } else if uri.contains("gatehouse") {
-        ([0.46, 0.33, 0.23, 1.0], [0.0, 0.80, 0.85, 1.0])
+        ([0.96, 0.92, 0.86, 1.0], [0.0, 0.72, -0.90, SongMaterialId::AgedCamphorTimber as u32 as f32])
     } else if uri.contains("watchtower") {
-        let warm = if is_lit { 1.15 } else { 0.85 };
-        ([0.52 * warm, 0.38 * warm, 0.24 * warm, 1.0], [0.05, 0.72, 0.85, 2.0])
+        let warm = if is_lit { 0.98 } else { 0.84 };
+        ([warm, warm * 0.95, warm * 0.88, 1.0], [0.04, 0.68, -0.90, SongMaterialId::AgedCamphorTimber as u32 as f32])
     } else if uri.contains("wall") {
-        ([0.58, 0.54, 0.46, 1.0], [0.0, 0.92, 0.75, 3.0])
+        ([0.96, 0.94, 0.90, 1.0], [0.0, 0.86, -0.90, SongMaterialId::RammedEarthLime as u32 as f32])
     } else if uri.contains("supply_crate") {
-        ([0.66, 0.48, 0.26, 1.0], [0.0, 0.78, 0.65, 4.0])
+        ([0.96, 0.92, 0.86, 1.0], [0.0, 0.74, 0.90, SongMaterialId::WovenCrateWood as u32 as f32])
     } else if uri.contains("jin_heavy_sentry") {
-        ([0.74, 0.22, 0.18, 1.0], [0.45, 0.42, 0.15, 6.0])
+        ([0.92, 0.42, 0.36, 1.0], [0.78, 0.34, -0.85, SongMaterialId::JinIronLamellar as u32 as f32])
     } else if uri.contains("operative_scout") {
-        ([0.18, 0.62, 0.56, 1.0], [0.25, 0.48, 0.10, 7.0])
+        ([0.42, 0.88, 0.86, 1.0], [0.10, 0.72, 0.45, SongMaterialId::SongNightCloak as u32 as f32])
     } else {
-        ([0.62, 0.62, 0.62, 1.0], [0.1, 0.6, 0.5, 0.0])
+        ([0.90, 0.90, 0.90, 1.0], [0.05, 0.68, 0.75, SongMaterialId::CarvedLimestone as u32 as f32])
     }
 }
 
@@ -423,7 +451,7 @@ fn build_forward_render_graph(width: u32, height: u32, albedo_size: u32) -> Comp
         .expect("default whitebox RenderGraph compiles cleanly")
 }
 
-fn build_frame_uniforms(camera: SceneCameraView, width: u32, height: u32) -> (FrameUniforms, [[f32; 4]; 4], [[f32; 4]; 4]) {
+fn build_frame_uniforms(camera: SceneCameraView, width: u32, height: u32, material_layers: u32) -> (FrameUniforms, [[f32; 4]; 4], [[f32; 4]; 4]) {
     let target_rel = camera.target.camera_relative_meters_f32(camera.origin);
     let forward = normalize_det(target_rel);
     let up = if forward.cross(Vec3::Y).length_squared() > 1e-6 { Vec3::Y } else { Vec3::Z };
@@ -436,16 +464,22 @@ fn build_frame_uniforms(camera: SceneCameraView, width: u32, height: u32) -> (Fr
         sun_dir_intensity: [sun_dir.x, sun_dir.y, sun_dir.z, 3.2],
         sun_color: [1.0, 0.89, 0.74, 0.95],
         camera_pos_rel: [0.0, 0.0, 0.0, 1.0],
+        fog_color_density: [0.065, 0.085, 0.135, 0.0],
+        sky_zenith_exposure: [0.24, 0.34, 0.54, 1.0],
+        sky_horizon_wetness: [0.065, 0.085, 0.135, 0.0],
+        light_counts_flags: [0, material_layers.max(1), 0, 0],
+        point_lights: [PointLightGpu::default(); MAX_POINT_LIGHTS],
     };
     (uniforms, view.to_cols_array_2d(), proj.to_cols_array_2d())
 }
 
 impl SceneRenderSnapshot {
-    /// Builds an empty camera-relative snapshot (unit cube + procedural albedo + RenderGraph)
+    /// Builds an empty camera-relative snapshot (unit cube + procedural albedo + 16-layer PBR bank)
     /// for custom cartridge scenes such as 10cm FPS inspection at 5,000km LWC coordinates.
     pub fn build_empty_with_camera(camera: SceneCameraView, width: u32, height: u32) -> Self {
         let (w, h, albedo_size) = (width.max(1), height.max(1), 64_u32);
-        let (frame_uniforms, view_matrix, proj_matrix) = build_frame_uniforms(camera, w, h);
+        let material_bank = PbrMaterialBank::default_song_night_bank();
+        let (frame_uniforms, view_matrix, proj_matrix) = build_frame_uniforms(camera, w, h, material_bank.layer_count);
         Self {
             width: w,
             height: h,
@@ -455,10 +489,50 @@ impl SceneRenderSnapshot {
             vertices: unit_cube_vertices(),
             albedo_rgba8: procedural_song_timber_albedo_64x64(),
             albedo_size,
+            material_bank,
             draws: Vec::new(),
             custom_draws: Vec::new(),
             render_graph: build_forward_render_graph(w, h, albedo_size),
         }
+    }
+
+    /// Replaces the bound 16-layer OpenPBR texture bank and updates `light_counts_flags.y`.
+    pub fn set_material_bank(&mut self, bank: Arc<PbrMaterialBank>) {
+        self.frame_uniforms.light_counts_flags[1] = bank.layer_count.max(1);
+        self.material_bank = bank;
+    }
+
+    /// Appends a camera-relative dynamic point light (clamped to [`MAX_POINT_LIGHTS`]).
+    pub fn push_point_light(
+        &mut self,
+        world_pos: WorldPos,
+        camera_origin: WorldPos,
+        radius_m: f32,
+        color_rgb: [f32; 3],
+        intensity: f32,
+    ) {
+        let count = self.frame_uniforms.light_counts_flags[0] as usize;
+        if count >= MAX_POINT_LIGHTS || radius_m <= 0.05 || intensity <= 0.0 {
+            return;
+        }
+        let rel = world_pos.camera_relative_meters_f32(camera_origin);
+        self.frame_uniforms.point_lights[count] = PointLightGpu {
+            pos_radius: [rel.x, rel.y, rel.z, radius_m],
+            color_intensity: [color_rgb[0], color_rgb[1], color_rgb[2], intensity],
+        };
+        self.frame_uniforms.light_counts_flags[0] = (count + 1) as u32;
+    }
+
+    /// Applies the Northern Song cold-night cinematic lighting, wet flagstone, & mist profile.
+    pub fn apply_song_cold_night_atmosphere(&mut self, wetness: f32, fog_density: f32, frame_counter: u32) {
+        let moon_dir = normalize_det(Vec3::new(-0.46, 0.56, 0.68));
+        self.frame_uniforms.sun_dir_intensity = [moon_dir.x, moon_dir.y, moon_dir.z, 0.88];
+        self.frame_uniforms.sun_color = [0.38, 0.56, 0.98, 0.24];
+        self.frame_uniforms.fog_color_density = [0.008, 0.014, 0.028, fog_density.max(0.0)];
+        self.frame_uniforms.sky_zenith_exposure = [0.004, 0.009, 0.024, 1.18];
+        self.frame_uniforms.sky_horizon_wetness = [0.012, 0.020, 0.040, wetness.clamp(0.0, 1.0)];
+        self.frame_uniforms.light_counts_flags[2] = 0b111;
+        self.frame_uniforms.light_counts_flags[3] = frame_counter;
     }
 
     /// Appends arbitrary triangle vertices and records a [`CustomDrawItem`] over their exact range.
@@ -506,7 +580,35 @@ impl SceneRenderSnapshot {
         roof_cutaway_active: bool,
         selected_entity_id: Option<&str>,
     ) -> Self {
+        Self::from_resolved_scene_with_assets(
+            lockfile,
+            camera,
+            width,
+            height,
+            roof_cutaway_active,
+            selected_entity_id,
+            None,
+            None,
+        )
+    }
+
+    /// Builds a camera-relative multi-material PBR snapshot binding optional [`CasAssetRegistry`]
+    /// `.glb` meshes and an optional [`PbrMaterialBank`] 16-layer OpenPBR texture bank.
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_resolved_scene_with_assets(
+        lockfile: &ResolvedSceneLockfile,
+        camera: SceneCameraView,
+        width: u32,
+        height: u32,
+        roof_cutaway_active: bool,
+        selected_entity_id: Option<&str>,
+        assets: Option<&CasAssetRegistry>,
+        material_bank: Option<Arc<PbrMaterialBank>>,
+    ) -> Self {
         let mut snapshot = Self::build_empty_with_camera(camera, width, height);
+        if let Some(bank) = material_bank {
+            snapshot.set_material_bank(bank);
+        }
         snapshot.draws.reserve(lockfile.entities.len() + 4);
         snapshot.append_world_box(
             camera.origin,
@@ -514,8 +616,8 @@ impl SceneRenderSnapshot {
             0,
             Vec3::new(42.0, 0.2, 42.0),
             Vec3::ZERO,
-            [0.24, 0.25, 0.23, 1.0],
-            [0.0, 0.95, 0.55, 0.0],
+            [0.92, 0.95, 1.00, 1.0],
+            [0.02, 0.42, -0.92, SongMaterialId::WetBlueFlagstone as u32 as f32],
         );
         let diamond_rot = WorldPos::ZERO.camera_relative_transform_f32(WorldPos::ZERO, 785_398, 615_480);
 
@@ -544,26 +646,57 @@ impl SceneRenderSnapshot {
             };
 
             let base_tf = rec.world_pos.camera_relative_transform_f32(camera.origin, rec.yaw_micro_rad, 0);
-            let model = base_tf * Mat4::from_translation(Vec3::new(cx, cy, cz)) * Mat4::from_scale(Vec3::new(sx, sy, sz));
-            let (mut base_color, mut mr_mat) = classify_entity_material(rec);
             let is_selected = selected_entity_id == Some(rec.id.as_str());
-            if is_selected {
-                base_color = [1.65, 1.30, 0.28, 1.0];
-                mr_mat = [0.25, 0.28, 0.10, mr_mat[3]];
+
+            if let Some(asset) = assets.and_then(|reg| reg.get(&rec.prefab.0)) {
+                for sm in &asset.submeshes {
+                    if roof_cutaway_active && sm.cutaway_roof {
+                        continue;
+                    }
+                    let (base_color, mr_mat) = if is_selected {
+                        ([1.65, 1.30, 0.28, 1.0], [0.25, 0.28, 0.0, SongMaterialId::TacticalOverlayClean as u32 as f32])
+                    } else {
+                        (sm.base_color, [sm.metallic, sm.roughness, sm.tex_weight, sm.material_id as f32])
+                    };
+                    snapshot.append_custom_mesh(
+                        &sm.vertices,
+                        DrawUniforms {
+                            model: base_tf.to_cols_array_2d(),
+                            base_color,
+                            metallic_roughness_mat_id: mr_mat,
+                        },
+                    );
+                }
+            } else {
+                let model = base_tf * Mat4::from_translation(Vec3::new(cx, cy, cz)) * Mat4::from_scale(Vec3::new(sx, sy, sz));
+                let (mut base_color, mut mr_mat) = classify_entity_material(rec);
+                if is_selected {
+                    base_color = [1.65, 1.30, 0.28, 1.0];
+                    mr_mat = [0.25, 0.28, 0.0, SongMaterialId::TacticalOverlayClean as u32 as f32];
+                }
+                snapshot.draws.push(SceneDrawItem {
+                    uniforms: DrawUniforms { model: model.to_cols_array_2d(), base_color, metallic_roughness_mat_id: mr_mat },
+                });
             }
-            snapshot.draws.push(SceneDrawItem {
-                uniforms: DrawUniforms { model: model.to_cols_array_2d(), base_color, metallic_roughness_mat_id: mr_mat },
-            });
+
             if sliced {
                 let rim = base_tf * Mat4::from_translation(Vec3::new(cx, effective_max_y + 0.04, cz)) * Mat4::from_scale(Vec3::new(sx + 0.06, 0.08, sz + 0.06));
                 snapshot.draws.push(SceneDrawItem {
-                    uniforms: DrawUniforms { model: rim.to_cols_array_2d(), base_color: [1.35, 0.78, 0.30, 1.0], metallic_roughness_mat_id: [0.05, 0.45, 0.0, 9.0] },
+                    uniforms: DrawUniforms {
+                        model: rim.to_cols_array_2d(),
+                        base_color: [1.35, 0.78, 0.30, 1.0],
+                        metallic_roughness_mat_id: [0.05, 0.45, 0.0, SongMaterialId::TacticalOverlayClean as u32 as f32],
+                    },
                 });
             }
             if is_selected {
                 let marker = base_tf * Mat4::from_translation(Vec3::new(cx, effective_max_y + 0.85, cz)) * diamond_rot * Mat4::from_scale(Vec3::splat(0.65));
                 snapshot.draws.push(SceneDrawItem {
-                    uniforms: DrawUniforms { model: marker.to_cols_array_2d(), base_color: [2.10, 1.65, 0.32, 1.0], metallic_roughness_mat_id: [0.15, 0.22, 0.0, 8.0] },
+                    uniforms: DrawUniforms {
+                        model: marker.to_cols_array_2d(),
+                        base_color: [2.10, 1.65, 0.32, 1.0],
+                        metallic_roughness_mat_id: [0.15, 0.22, 0.0, SongMaterialId::TacticalOverlayClean as u32 as f32],
+                    },
                 });
             }
         }

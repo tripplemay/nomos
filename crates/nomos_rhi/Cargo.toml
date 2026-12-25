@@ -19,6 +19,7 @@ suboptimal_flops = "allow"
 blake3.workspace = true
 bytemuck.workspace = true
 glam.workspace = true
+gltf.workspace = true
 nomos_core.workspace = true
 nomos_world_ir.workspace = true
 png.workspace = true

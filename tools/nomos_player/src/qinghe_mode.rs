@@ -7,6 +7,7 @@
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use cartridge_tactical_stealth::campaign::{load_mission_resolved_scene, MissionId};
 use cartridge_tactical_stealth::mission::{
@@ -22,8 +23,8 @@ use nomos_ecs::SimTransform;
 use nomos_input::QuantizedInputFrame;
 use nomos_mcp::{raycast_select_entity, DirectorSpatialAnchor};
 use nomos_rhi::{
-    DrawUniforms, GeometryVisibilityMask, MetalRtCutawayRoof, SceneCameraView,
-    SceneRenderSnapshot, VertexData,
+    CasAssetRegistry, DrawUniforms, GeometryVisibilityMask, MetalRtCutawayRoof, PbrMaterialBank,
+    SceneCameraView, SceneRenderSnapshot, SongMaterialId, VertexData,
 };
 use nomos_world_ir::{
     resolve_scene_directory, BoundsUm, IrValue, PrefabColliderSpec, PrefabRef,
@@ -66,6 +67,8 @@ pub struct QingheMode {
     pub base_lockfile: ResolvedSceneLockfile,
     pub live_lockfile: ResolvedSceneLockfile,
     pub base_occluders: Vec<OccluderAabb>,
+    pub material_bank: Arc<PbrMaterialBank>,
+    pub cas_assets: CasAssetRegistry,
     pub living_world: QingheLivingWorld,
     pub camera: QingheCameraController,
     pub roof_cutaway_active: bool,
@@ -96,13 +99,15 @@ impl QingheMode {
             .unwrap_or_else(|_| load_mission_resolved_scene(mission));
         let base_occluders = extract_scene_occluders(&base_lockfile);
         let session = Mission01Session::for_mission(mission, &base_lockfile, initial_rounds);
-        let save_path = if std::path::Path::new("shaders/pbr_basic.slang").exists() {
-            PathBuf::from(DEFAULT_QUICKSAVE_REL)
+        let repo_root = if std::path::Path::new("shaders/pbr_basic.slang").exists() {
+            PathBuf::from(".")
         } else {
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("../..")
-                .join(DEFAULT_QUICKSAVE_REL)
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
         };
+        let save_path = repo_root.join(DEFAULT_QUICKSAVE_REL);
+        let material_bank = PbrMaterialBank::load_from_dir_or_default(&repo_root.join("assets/materials/song_night"));
+        let cas_assets = CasAssetRegistry::load_directory(&repo_root.join("assets/meshes/qinghe_1122"), "cas://qinghe_1122")
+            .unwrap_or_default();
         let living_world = QingheLivingWorld::new(mission, &base_lockfile, &session.sim, save_path);
         let live_lockfile = base_lockfile.clone();
         let mut mode = Self {
@@ -112,6 +117,8 @@ impl QingheMode {
             base_lockfile,
             live_lockfile,
             base_occluders,
+            material_bank,
+            cas_assets,
             living_world,
             camera: QingheCameraController::new(),
             roof_cutaway_active: false,
@@ -502,14 +509,31 @@ impl QingheMode {
             .as_ref()
             .map(|s| s.entity_name.as_str());
 
-        let mut snap = SceneRenderSnapshot::from_resolved_scene_with_camera(
+        let mut snap = SceneRenderSnapshot::from_resolved_scene_with_assets(
             &self.live_lockfile,
             cam,
             width,
             height,
             self.roof_cutaway_active,
             selected_id,
+            Some(&self.cas_assets),
+            Some(Arc::clone(&self.material_bank)),
         );
+        snap.apply_song_cold_night_atmosphere(0.78, 0.016, self.visual_frame_counter as u32);
+        let flicker = 0.90_f32
+            + 0.10_f32 * DetMath::sin_f32((self.visual_frame_counter as f32) * 0.21 + 0.7);
+        let lantern_col = [1.0_f32, 0.50_f32, 0.14_f32];
+        let local_to_world_pos = |origin: WorldPos, yaw_micro_rad: i32, off_m: Vec3| -> WorldPos {
+            let yaw = (yaw_micro_rad as f64) * 1e-6;
+            let (s, c) = DetMath::sin_cos_f64(yaw);
+            let wx = (off_m.x as f64) * c + (off_m.z as f64) * s;
+            let wz = -(off_m.x as f64) * s + (off_m.z as f64) * c;
+            WorldPos::from_micrometers(
+                origin.0.x + DetMath::round_f64(wx * 1_000_000.0) as i64,
+                origin.0.y + DetMath::round_f64((off_m.y as f64) * 1_000_000.0) as i64,
+                origin.0.z + DetMath::round_f64(wz * 1_000_000.0) as i64,
+            )
+        };
 
         // 1. Scout directional visor + suppressed rifle silhouette indicator
         let scout_tf = self.session.scout_transform();
@@ -522,8 +546,8 @@ impl QingheMode {
             scout_tf.yaw_micro_rad,
             Vec3::new(0.10, 0.10, 0.85),
             Vec3::new(0.22, rifle_y, -0.45),
-            [0.24, 0.88, 0.84, 1.0],
-            [0.65, 0.30, 0.0, 7.0],
+            [0.34, 0.92, 0.90, 1.0],
+            [0.72, 0.30, 0.45, SongMaterialId::JinIronLamellar as u32 as f32],
         );
 
         // 2. Real-time wall-clipped 3D sentry vision cone fans (custom meshes at y = 0.08 m)
@@ -547,9 +571,9 @@ impl QingheMode {
 
             let alert = AlertState::from_code(rt.alert_state_code);
             let (fill_color, edge_color) = match alert {
-                AlertState::Unaware => ([0.14, 0.82, 0.38, 1.0], [0.32, 1.35, 0.64, 1.0]),
-                AlertState::Suspicious => ([1.25, 0.76, 0.12, 1.0], [1.75, 1.15, 0.24, 1.0]),
-                AlertState::Alarmed => ([1.45, 0.16, 0.14, 1.0], [2.10, 0.36, 0.28, 1.0]),
+                AlertState::Unaware => ([0.14, 0.68, 0.34, 1.0], [0.28, 1.38, 0.66, 1.0]),
+                AlertState::Suspicious => ([0.95, 0.62, 0.10, 1.0], [1.78, 1.16, 0.24, 1.0]),
+                AlertState::Alarmed => ([0.95, 0.18, 0.14, 1.0], [2.15, 0.36, 0.28, 1.0]),
             };
 
             // Stagger cone elevation by alert priority & sentry index to eliminate z-fighting
@@ -561,7 +585,16 @@ impl QingheMode {
                     AlertState::Suspicious => 60_000,
                     AlertState::Alarmed => 120_000,
                 };
-            let (fan_verts, rim_verts) = build_sentry_vision_cone_mesh_at_y(
+            let (_fan_verts, rim_verts) = build_sentry_vision_cone_mesh_at_y(
+                tf.position,
+                tf.yaw_micro_rad,
+                vis,
+                &self.session.occluders,
+                cam.origin,
+                VISION_CONE_SECTORS,
+                cone_y_um,
+            );
+            let grid_verts = build_sentry_vision_tactical_grid_at_y(
                 tf.position,
                 tf.yaw_micro_rad,
                 vis,
@@ -572,11 +605,11 @@ impl QingheMode {
             );
             let identity = Mat4::IDENTITY.to_cols_array_2d();
             snap.append_custom_mesh(
-                &fan_verts,
+                &grid_verts,
                 DrawUniforms {
                     model: identity,
                     base_color: fill_color,
-                    metallic_roughness_mat_id: [0.0, 0.78, 0.0, 11.0],
+                    metallic_roughness_mat_id: [0.0, 0.62, 0.0, SongMaterialId::TacticalOverlayClean as u32 as f32],
                 },
             );
             snap.append_custom_mesh(
@@ -584,21 +617,23 @@ impl QingheMode {
                 DrawUniforms {
                     model: identity,
                     base_color: edge_color,
-                    metallic_roughness_mat_id: [0.0, 0.45, 0.0, 12.0],
+                    metallic_roughness_mat_id: [0.0, 0.35, 0.0, SongMaterialId::TacticalOverlayClean as u32 as f32],
                 },
             );
 
-            // Subtle sentry lantern/facing marker on chest so sentry facing is crisp in 3D.
+            // Warm oiled-paper sentry hand-lantern + dynamic patrol pool.
             let _ = idx;
             snap.append_world_box(
                 cam.origin,
                 tf.position,
                 tf.yaw_micro_rad,
-                Vec3::new(0.18, 0.18, 0.36),
-                Vec3::new(0.0, 1.35, -0.35),
-                edge_color,
-                [0.2, 0.4, 0.0, 6.0],
+                Vec3::new(0.20, 0.28, 0.20),
+                Vec3::new(0.0, 1.35, -0.45),
+                [2.45 * flicker, 1.35 * flicker, 0.38 * flicker, 1.0],
+                [0.02, 0.32, 0.80, SongMaterialId::OiledLanternPaper as u32 as f32],
             );
+            let hand_light_pos = local_to_world_pos(tf.position, tf.yaw_micro_rad, Vec3::new(0.0, 1.45, -0.55));
+            snap.push_point_light(hand_light_pos, cam.origin, 7.5, lantern_col, 7.2 * flicker);
         }
 
         // 3. Pulsing emerald/cyan infiltration objective pillar at relay_gatehouse (0, 0, -18 m)
@@ -625,8 +660,11 @@ impl QingheMode {
             Vec3::new(pillar_r, pillar_h, pillar_r),
             Vec3::new(0.0, pillar_h * 0.5, 0.0),
             pillar_color,
-            [0.05, 0.25, 0.0, 13.0],
+            [0.05, 0.25, 0.0, SongMaterialId::TacticalOverlayClean as u32 as f32],
         );
+        let obj_light_pos = local_to_world_pos(self.session.objective_pos, 0, Vec3::new(0.0, 1.8, 0.0));
+        let obj_light_col = if obj_done { [1.0, 0.85, 0.28] } else { [0.18, 0.92, 0.86] };
+        snap.push_point_light(obj_light_pos, cam.origin, 5.0, obj_light_col, 1.8);
         // Objective ground threshold ring (4 flat bars around 1.4m square)
         for (ox, oz, sx, sz) in [
             (0.0_f32, -1.2_f32, 2.4_f32, 0.12_f32),
@@ -641,7 +679,7 @@ impl QingheMode {
                 Vec3::new(sx, 0.06, sz),
                 Vec3::new(ox, 0.05, oz),
                 pillar_color,
-                [0.05, 0.35, 0.0, 13.0],
+                [0.05, 0.35, 0.0, SongMaterialId::TacticalOverlayClean as u32 as f32],
             );
         }
 
@@ -669,7 +707,7 @@ impl QingheMode {
                     Vec3::new(0.07, 0.07, len_m),
                     Vec3::ZERO,
                     [2.40, 2.10, 0.65, 1.0],
-                    [0.0, 0.2, 0.0, 14.0],
+                    [0.0, 0.2, 0.0, SongMaterialId::TacticalOverlayClean as u32 as f32],
                 );
             }
         }
@@ -688,8 +726,8 @@ impl QingheMode {
                 0,
                 Vec3::new(sx + 0.04, sy, sz + 0.04),
                 Vec3::new(0.0, sy * 0.5, 0.0),
-                [0.88, 0.56, 0.18, 1.0],
-                [0.35, 0.58, 0.0, 15.0],
+                [0.98, 0.92, 0.86, 1.0],
+                [0.25, 0.58, -0.85, SongMaterialId::BarricadeTimberSteel as u32 as f32],
             );
             snap.append_world_box(
                 cam.origin,
@@ -698,7 +736,7 @@ impl QingheMode {
                 Vec3::new(sx + 0.14, 0.14, sz + 0.14),
                 Vec3::new(0.0, sy + 0.07, 0.0),
                 [1.45, 0.96, 0.22, 1.0],
-                [0.25, 0.40, 0.0, 15.0],
+                [0.25, 0.40, 0.0, SongMaterialId::TacticalOverlayClean as u32 as f32],
             );
         }
 
@@ -724,7 +762,7 @@ impl QingheMode {
                         Vec3::new(bx, 0.18, bz),
                         Vec3::new(ox, 0.10, oz),
                         rim_col,
-                        [0.05, 0.25, 0.0, 13.0],
+                        [0.05, 0.25, 0.0, SongMaterialId::TacticalOverlayClean as u32 as f32],
                     );
                 }
                 // Corner beacons making staged T+30 deployment unmistakable in top-down & OTS views.
@@ -741,121 +779,163 @@ impl QingheMode {
                         Vec3::new(0.20, 0.90, 0.20),
                         Vec3::new(ox, 0.45, oz),
                         rim_col,
-                        [0.05, 0.25, 0.0, 13.0],
+                        [0.05, 0.25, 0.0, SongMaterialId::TacticalOverlayClean as u32 as f32],
                     );
                 }
             }
         }
 
         // 7. Northern Song architectural silhouette details (corner columns, dougong eaves,
-        //    pitched ridge beams 正脊, and warm glowing lantern halos) respecting roof cutaway.
+        //    pitched ridge beams 正脊, glowing lantern halos, & 2400K dynamic point lights)
+        //    respecting roof cutaway. Skips procedural trims whenever a real .glb asset overrides.
         for rec in &self.live_lockfile.entities {
             let uri = rec.prefab.0.as_str();
+            let has_glb = self.cas_assets.get(uri).is_some();
             let size = rec.bounds_um.size_um();
             let sx = (size[0] as f64 / 1e6) as f32;
             let sy = (size[1] as f64 / 1e6) as f32;
             let sz = (size[2] as f64 / 1e6) as f32;
-            let timber_dark = [0.22, 0.14, 0.09, 1.0];
-            let slate_tile = [0.24, 0.27, 0.31, 1.0];
-            let vermilion_trim = [0.64, 0.19, 0.14, 1.0];
+            let timber_dark = [0.85, 0.78, 0.72, 1.0];
+            let slate_tile = [0.96, 0.97, 1.00, 1.0];
+            let vermilion_trim = [0.96, 0.90, 0.86, 1.0];
 
             if uri.contains("watchtower") || uri.contains("gatehouse") || uri.contains("granary_hall") {
-                let col_h = if self.roof_cutaway_active {
-                    sy.min(2.58)
-                } else {
-                    sy
-                };
-                for (cx, cz) in [
-                    (-sx * 0.5, -sz * 0.5),
-                    (sx * 0.5, -sz * 0.5),
-                    (-sx * 0.5, sz * 0.5),
-                    (sx * 0.5, sz * 0.5),
-                ] {
-                    snap.append_world_box(
-                        cam.origin,
-                        rec.world_pos,
-                        rec.yaw_micro_rad,
-                        Vec3::new(0.24, col_h, 0.24),
-                        Vec3::new(cx, col_h * 0.5, cz),
-                        timber_dark,
-                        [0.08, 0.72, 0.0, 2.0],
-                    );
+                if !has_glb {
+                    let col_h = if self.roof_cutaway_active {
+                        sy.min(2.58)
+                    } else {
+                        sy
+                    };
+                    for (cx, cz) in [
+                        (-sx * 0.5, -sz * 0.5),
+                        (sx * 0.5, -sz * 0.5),
+                        (-sx * 0.5, sz * 0.5),
+                        (sx * 0.5, sz * 0.5),
+                    ] {
+                        snap.append_world_box(
+                            cam.origin,
+                            rec.world_pos,
+                            rec.yaw_micro_rad,
+                            Vec3::new(0.24, col_h, 0.24),
+                            Vec3::new(cx, col_h * 0.5, cz),
+                            timber_dark,
+                            [0.05, 0.68, -0.85, SongMaterialId::AgedCamphorTimber as u32 as f32],
+                        );
+                    }
+
+                    // Dougong bracket collar & flared eaves (hidden cleanly during roof cutaway).
+                    if !self.roof_cutaway_active {
+                        let eave_y = if uri.contains("double_watchtower") {
+                            5.98
+                        } else {
+                            (sy - 0.18).max(2.8)
+                        };
+                        snap.append_world_box(
+                            cam.origin,
+                            rec.world_pos,
+                            rec.yaw_micro_rad,
+                            Vec3::new(sx + 0.65, 0.22, sz + 0.65),
+                            Vec3::new(0.0, eave_y, 0.0),
+                            vermilion_trim,
+                            [0.04, 0.42, -0.85, SongMaterialId::VermilionLacquer as u32 as f32],
+                        );
+                        if uri.contains("double_watchtower") {
+                            snap.append_world_box(
+                                cam.origin,
+                                rec.world_pos,
+                                rec.yaw_micro_rad,
+                                Vec3::new(sx + 1.28, 0.18, sz + 1.28),
+                                Vec3::new(0.0, sy + 0.03, 0.0),
+                                slate_tile,
+                                [0.04, 0.54, -0.90, SongMaterialId::SongSlateRoofTile as u32 as f32],
+                            );
+                        }
+                        if uri.contains("gatehouse") || uri.contains("granary_hall") {
+                            snap.append_world_box(
+                                cam.origin,
+                                rec.world_pos,
+                                rec.yaw_micro_rad,
+                                Vec3::new(sx + 0.90, 0.36, sz + 0.90),
+                                Vec3::new(0.0, sy + 0.18, 0.0),
+                                slate_tile,
+                                [0.04, 0.54, -0.90, SongMaterialId::SongSlateRoofTile as u32 as f32],
+                            );
+                            snap.append_world_box(
+                                cam.origin,
+                                rec.world_pos,
+                                rec.yaw_micro_rad,
+                                Vec3::new(sx + 0.40, 0.38, 0.45),
+                                Vec3::new(0.0, sy + 0.52, 0.0),
+                                timber_dark,
+                                [0.06, 0.55, -0.85, SongMaterialId::SongSlateRoofTile as u32 as f32],
+                            );
+                        }
+                    }
                 }
 
-                // Dougong bracket collar & flared eaves (hidden cleanly during roof cutaway).
-                if !self.roof_cutaway_active {
-                    let eave_y = if uri.contains("double_watchtower") {
-                        5.98
-                    } else {
-                        (sy - 0.18).max(2.8)
-                    };
-                    snap.append_world_box(
-                        cam.origin,
-                        rec.world_pos,
-                        rec.yaw_micro_rad,
-                        Vec3::new(sx + 0.65, 0.22, sz + 0.65),
-                        Vec3::new(0.0, eave_y, 0.0),
-                        vermilion_trim,
-                        [0.05, 0.62, 0.0, 2.0],
-                    );
-                    if uri.contains("double_watchtower") {
-                        // Crisp non-coplanar slate roof collar sitting +3cm above the tower deck.
+                // Flanking 2400K hanging entrance lanterns on courtyard-facing front (-Z local forward).
+                if uri.contains("gatehouse") || uri.contains("granary_hall") {
+                    for lx in [-2.8_f32, 2.8_f32] {
+                        let off = Vec3::new(lx, 2.45, -sz * 0.5 - 0.42);
                         snap.append_world_box(
                             cam.origin,
                             rec.world_pos,
                             rec.yaw_micro_rad,
-                            Vec3::new(sx + 1.28, 0.18, sz + 1.28),
-                            Vec3::new(0.0, sy + 0.03, 0.0),
-                            slate_tile,
-                            [0.05, 0.68, 0.0, 8.0],
+                            Vec3::new(0.32, 0.44, 0.32),
+                            off,
+                            [3.2 * flicker, 1.62 * flicker, 0.44 * flicker, 1.0],
+                            [0.02, 0.34, 0.80, SongMaterialId::OiledLanternPaper as u32 as f32],
                         );
-                    }
-                    if uri.contains("gatehouse") || uri.contains("granary_hall") {
-                        // Northern Song pitched ridge cap (正脊) + upturned gable finials
-                        snap.append_world_box(
-                            cam.origin,
-                            rec.world_pos,
-                            rec.yaw_micro_rad,
-                            Vec3::new(sx + 0.90, 0.36, sz + 0.90),
-                            Vec3::new(0.0, sy + 0.18, 0.0),
-                            slate_tile,
-                            [0.05, 0.68, 0.0, 8.0],
-                        );
-                        snap.append_world_box(
-                            cam.origin,
-                            rec.world_pos,
-                            rec.yaw_micro_rad,
-                            Vec3::new(sx + 0.40, 0.38, 0.45),
-                            Vec3::new(0.0, sy + 0.52, 0.0),
-                            timber_dark,
-                            [0.08, 0.55, 0.0, 8.0],
-                        );
+                        let lpos = local_to_world_pos(rec.world_pos, rec.yaw_micro_rad, off);
+                        snap.push_point_light(lpos, cam.origin, 13.5, lantern_col, 16.5 * flicker);
                     }
                 }
-            } else if uri.contains("granary_roof") && !self.roof_cutaway_active {
+                // Warm watchtower brazier housing & firelight on lit watchtowers.
+                if uri.contains("watchtower")
+                    && matches!(rec.merged_fields.get("torch_lit"), Some(IrValue::Bool(true)))
+                {
+                    let boff = Vec3::new(-sx * 0.35, sy + 0.18, 0.0);
+                    if !self.roof_cutaway_active && !has_glb {
+                        snap.append_world_box(
+                            cam.origin,
+                            rec.world_pos,
+                            rec.yaw_micro_rad,
+                            Vec3::new(0.52, 0.36, 0.52),
+                            boff,
+                            [2.8 * flicker, 1.18 * flicker, 0.24 * flicker, 1.0],
+                            [0.08, 0.55, 0.72, SongMaterialId::CharredBrazierEmber as u32 as f32],
+                        );
+                    }
+                    let bpos = local_to_world_pos(rec.world_pos, rec.yaw_micro_rad, Vec3::new(-sx * 0.35, sy + 0.45, 0.0));
+                    snap.push_point_light(bpos, cam.origin, 14.5, lantern_col, 18.0 * flicker);
+                }
+            } else if uri.contains("granary_roof") && !self.roof_cutaway_active && !has_glb {
                 snap.append_world_box(
                     cam.origin,
                     rec.world_pos,
                     rec.yaw_micro_rad,
                     Vec3::new(sx + 0.30, 0.32, 0.42),
                     Vec3::new(0.0, sy + 0.14, 0.0),
-                    timber_dark,
-                    [0.08, 0.55, 0.0, 8.0],
+                    slate_tile,
+                    [0.06, 0.55, -0.88, SongMaterialId::SongSlateRoofTile as u32 as f32],
                 );
             } else if uri.contains("oil_lantern")
                 && matches!(rec.merged_fields.get("lit"), Some(IrValue::Bool(true)))
             {
                 let glow_pulse = 0.85_f32
                     + 0.15_f32 * DetMath::sin_f32((self.visual_frame_counter as f32) * 0.18);
-                snap.append_world_box(
-                    cam.origin,
-                    rec.world_pos,
-                    0,
-                    Vec3::new(0.42, 0.42, 0.42),
-                    Vec3::ZERO,
-                    [2.20 * glow_pulse, 1.38 * glow_pulse, 0.40 * glow_pulse, 1.0],
-                    [0.0, 0.25, 0.0, 5.0],
-                );
+                if !has_glb {
+                    snap.append_world_box(
+                        cam.origin,
+                        rec.world_pos,
+                        0,
+                        Vec3::new(0.42, 0.42, 0.42),
+                        Vec3::ZERO,
+                        [3.1 * glow_pulse, 1.55 * glow_pulse, 0.42 * glow_pulse, 1.0],
+                        [0.02, 0.28, 0.80, SongMaterialId::OiledLanternPaper as u32 as f32],
+                    );
+                }
+                snap.push_point_light(rec.world_pos, cam.origin, 13.0, lantern_col, 15.5 * glow_pulse);
             }
         }
 
@@ -1141,16 +1221,97 @@ pub fn build_sentry_vision_cone_mesh_at_y(
         let p0 = endpoints_rel[i];
         let p1 = endpoints_rel[i + 1];
         push_up_tri(&mut fan_verts, origin_rel, p0, p1);
-        push_edge_ribbon(&mut rim_verts, p0, p1, 0.06);
+        push_edge_ribbon(&mut rim_verts, p0, p1, 0.08);
     }
 
     // Left and right radial boundary edges
     if let (Some(&first), Some(&last)) = (endpoints_rel.first(), endpoints_rel.last()) {
-        push_edge_ribbon(&mut rim_verts, origin_rel, first, 0.06);
-        push_edge_ribbon(&mut rim_verts, origin_rel, last, 0.06);
+        push_edge_ribbon(&mut rim_verts, origin_rel, first, 0.08);
+        push_edge_ribbon(&mut rim_verts, origin_rel, last, 0.08);
     }
 
     (fan_verts, rim_verts)
+}
+
+/// Builds a crisp non-occluding tactical scan grid (two concentric range arcs at `38%` / `72%`
+/// and three radial spokes) over a sentry's wall-clipped sight fan so wet flagstones and lantern
+/// pools remain visible beneath the stealth overlay.
+pub fn build_sentry_vision_tactical_grid_at_y(
+    sentry_pos: WorldPos,
+    sentry_yaw_micro_rad: i32,
+    vision: SentryVisionInterlock,
+    occluders: &[OccluderAabb],
+    camera_origin: WorldPos,
+    sectors: usize,
+    cone_y_um: i64,
+) -> Vec<VertexData> {
+    let sectors = sectors.max(4);
+    let origin_world = WorldPos::from_micrometers(sentry_pos.0.x, cone_y_um, sentry_pos.0.z);
+    let origin_rel = origin_world.camera_relative_meters_f32(camera_origin);
+    let half_fov = i64::from(vision.half_fov_micro_rad);
+
+    let mut endpoints_rel = Vec::with_capacity(sectors + 1);
+    for i in 0..=sectors {
+        let frac = (i as f64) / (sectors as f64);
+        let angle_offset = DetMath::round_f64((-1.0 + 2.0 * frac) * (half_fov as f64)) as i64;
+        let ray_yaw = (i64::from(sentry_yaw_micro_rad) + angle_offset) as i32;
+        let clipped_um =
+            clip_ray_distance_um(sentry_pos, ray_yaw, vision.sight_range_um, occluders);
+        let (sy, cy) = DetMath::sin_cos_f64(f64::from(ray_yaw) * 1e-6_f64);
+        let end_world = WorldPos::from_micrometers(
+            sentry_pos
+                .0
+                .x
+                .saturating_add(DetMath::round_f64(-sy * (clipped_um as f64)) as i64),
+            cone_y_um,
+            sentry_pos
+                .0
+                .z
+                .saturating_add(DetMath::round_f64(-cy * (clipped_um as f64)) as i64),
+        );
+        endpoints_rel.push(end_world.camera_relative_meters_f32(camera_origin));
+    }
+
+    let mut grid_verts = Vec::with_capacity((sectors * 2 + 3) * 6);
+    let push_up_tri = |out: &mut Vec<VertexData>, a: Vec3, b: Vec3, c: Vec3| {
+        let n = (b - a).cross(c - a);
+        let (v1, v2) = if n.y >= 0.0 { (b, c) } else { (c, b) };
+        for (p, uv) in [(a, [0.5, 0.5]), (v1, [1.0, 0.0]), (v2, [0.0, 1.0])] {
+            out.push(VertexData {
+                pos_u: [p.x, p.y, p.z, uv[0]],
+                norm_v: [0.0, 1.0, 0.0, uv[1]],
+            });
+        }
+    };
+    let push_edge_ribbon = |out: &mut Vec<VertexData>, p0: Vec3, p1: Vec3, half_w: f32| {
+        let dir = Vec3::new(p1.x - p0.x, 0.0, p1.z - p0.z);
+        let len = DetMath::sqrt_f32(dir.x * dir.x + dir.z * dir.z);
+        if len < 1e-4 {
+            return;
+        }
+        let perp = Vec3::new(-dir.z / len * half_w, 0.0, dir.x / len * half_w);
+        let lift = Vec3::new(0.0, 0.01, 0.0);
+        let a = p0 + lift - perp;
+        let b = p0 + lift + perp;
+        let c = p1 + lift + perp;
+        let d = p1 + lift - perp;
+        push_up_tri(out, a, b, c);
+        push_up_tri(out, a, c, d);
+    };
+
+    for scale in [0.38_f32, 0.72_f32] {
+        for i in 0..sectors {
+            let p0 = origin_rel + (endpoints_rel[i] - origin_rel) * scale;
+            let p1 = origin_rel + (endpoints_rel[i + 1] - origin_rel) * scale;
+            push_edge_ribbon(&mut grid_verts, p0, p1, 0.035);
+        }
+    }
+    for spoke in [sectors / 4, sectors / 2, (sectors * 3) / 4] {
+        if let Some(&end) = endpoints_rel.get(spoke) {
+            push_edge_ribbon(&mut grid_verts, origin_rel, end, 0.035);
+        }
+    }
+    grid_verts
 }
 
 fn classify_cutaway_roof_color(rec: &ResolvedEntityRecord) -> [f32; 4] {

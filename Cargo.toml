@@ -79,3 +79,4 @@ ash = "0.38"
 libloading = "0.8"
 taffy = "0.17.0"
 winit = "0.30"
+gltf = { version = "1.4", default-features = false, features = ["utils", "names"] }

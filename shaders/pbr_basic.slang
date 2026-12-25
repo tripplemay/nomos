@@ -1,7 +1,7 @@
-// Nomos Engine v2.0 — Unified Slang PBR Shader (Day 4-5 Dual-Track Specification)
+// Nomos Engine v2.0 — Unified Slang Multi-Material OpenPBR Shader (Phase A1)
 //
 // Enforces architectural invariants:
-// 1. Separated `Texture2D<float4>` + static `SamplerState` (zero combined sampler2D).
+// 1. Separated `Texture2DArray<float4>` (Albedo / Normal / ORM) + static `SamplerState`.
 // 2. Compile-time `IMaterialFetch` specialization:
 //      - `NOMOS_MATERIAL_BINDLESS == 1` -> macOS Metal 4/3 track
 //      - `NOMOS_MATERIAL_BINDLESS == 0` -> WebGPU distilled atlas track
@@ -13,29 +13,45 @@
 #endif
 
 static const float PI = 3.14159265359;
+static const float INV_PI = 0.31830988618;
+static const uint MAX_POINT_LIGHTS = 16u;
 
 struct VertexData {
     float4 pos_u;  // xyz = local position, w = u
     float4 norm_v; // xyz = local normal,   w = v
 };
 
+struct PointLightGpu {
+    float4 pos_radius;      // xyz = camera-relative position (m), w = radius (m)
+    float4 color_intensity; // rgb = linear color, w = intensity
+};
+
 struct FrameUniforms {
     float4x4 view_proj;
-    float4 sun_dir_intensity; // xyz = normalized direction toward sun, w = intensity
-    float4 sun_color;         // rgb = linear sun color, w = ambient intensity
-    float4 camera_pos_rel;    // xyz = camera-relative eye position (0,0,0 in LWC)
+    float4 sun_dir_intensity;   // xyz = normalized direction toward sun/moon, w = intensity
+    float4 sun_color;           // rgb = linear sun/moon color, w = ambient intensity
+    float4 camera_pos_rel;      // xyz = camera-relative eye position (0,0,0 in LWC)
+    float4 fog_color_density;   // rgb = linear mist color, w = density (0 = off)
+    float4 sky_zenith_exposure; // rgb = sky zenith, w = exposure multiplier
+    float4 sky_horizon_wetness; // rgb = sky horizon, w = global wetness [0..1]
+    uint4 light_counts_flags;   // x = point_light_count, y = material_layers, z = post_flags, w = frame_counter
+    PointLightGpu point_lights[MAX_POINT_LIGHTS];
 };
 
 struct DrawUniforms {
     float4x4 model;
-    float4 base_color;                 // rgb = linear albedo multiplier, w = alpha
+    float4 base_color;                 // rgb = linear albedo multiplier / HDR emissive (>1), w = alpha
     float4 metallic_roughness_mat_id;  // x = metallic, y = roughness, z = tex_weight, w = material_id
 };
 
 struct MaterialSample {
     float3 albedo;
+    float3 emissive;
+    float3 tangent_normal;
+    float ao;
     float metallic;
     float roughness;
+    float puddle;
 };
 
 interface IMaterialFetch {
@@ -52,34 +68,52 @@ ConstantBuffer<DrawUniforms> g_draw;
 StructuredBuffer<VertexData> g_vertices;
 
 [[vk::binding(3, 0)]]
-Texture2D<float4> g_albedo_tex;
+Texture2DArray<float4> g_albedo_array;
 
 [[vk::binding(4, 0)]]
 SamplerState g_linear_sampler;
 
+[[vk::binding(5, 0)]]
+Texture2DArray<float4> g_normal_array;
+
+[[vk::binding(6, 0)]]
+Texture2DArray<float4> g_orm_array;
+
+MaterialSample sample_openpbr_layer(float2 uv, float4 baseColor, float4 mrMatId) {
+    uint max_layer = max(g_frame.light_counts_flags.y, 1u) - 1u;
+    uint layer = min(uint(max(mrMatId.w, 0.0) + 0.5), max_layer);
+    float3 uvw = float3(uv, float(layer));
+
+    float tex_weight = saturate(abs(mrMatId.z));
+    float3 tex_rgb = g_albedo_array.Sample(g_linear_sampler, uvw).rgb;
+    float3 nrm_rgb = g_normal_array.Sample(g_linear_sampler, uvw).rgb;
+    float4 orm = g_orm_array.Sample(g_linear_sampler, uvw);
+
+    float3 raw_color = baseColor.rgb;
+    float3 base_albedo = min(raw_color, float3(1.0, 1.0, 1.0))
+                       * lerp(float3(1.0, 1.0, 1.0), tex_rgb, tex_weight);
+    float3 emissive = max(raw_color - float3(1.0, 1.0, 1.0), float3(0.0, 0.0, 0.0)) * 2.5;
+
+    MaterialSample s;
+    s.albedo = base_albedo;
+    s.emissive = emissive;
+    s.tangent_normal = lerp(float3(0.0, 0.0, 1.0), nrm_rgb * 2.0 - 1.0, tex_weight);
+    s.ao = lerp(1.0, orm.r, tex_weight);
+    s.roughness = clamp(lerp(mrMatId.y, orm.g, tex_weight * 0.72), 0.045, 1.0);
+    s.metallic = saturate(lerp(mrMatId.x, orm.b, tex_weight * 0.55));
+    s.puddle = orm.a * tex_weight;
+    return s;
+}
+
 struct DesktopBindlessMaterialFetch : IMaterialFetch {
     MaterialSample fetch(float2 uv, float4 baseColor, float4 mrMatId) {
-        float3 tex_rgb = g_albedo_tex.Sample(g_linear_sampler, uv).rgb;
-        float tex_weight = saturate(mrMatId.z);
-        MaterialSample s;
-        s.albedo = baseColor.rgb * lerp(float3(1.0, 1.0, 1.0), tex_rgb, tex_weight);
-        s.metallic = saturate(mrMatId.x);
-        s.roughness = clamp(mrMatId.y, 0.045, 1.0);
-        return s;
+        return sample_openpbr_layer(uv, baseColor, mrMatId);
     }
 };
 
 struct WebGpuAtlasMaterialFetch : IMaterialFetch {
     MaterialSample fetch(float2 uv, float4 baseColor, float4 mrMatId) {
-        // Sub-atlas transform hooks here during Phase 2 WebGPU baking distillation.
-        float2 atlas_uv = frac(uv);
-        float3 tex_rgb = g_albedo_tex.Sample(g_linear_sampler, atlas_uv).rgb;
-        float tex_weight = saturate(mrMatId.z);
-        MaterialSample s;
-        s.albedo = baseColor.rgb * lerp(float3(1.0, 1.0, 1.0), tex_rgb, tex_weight);
-        s.metallic = saturate(mrMatId.x);
-        s.roughness = clamp(mrMatId.y, 0.045, 1.0);
-        return s;
+        return sample_openpbr_layer(uv, baseColor, mrMatId);
     }
 };
 
@@ -90,6 +124,49 @@ MaterialSample evaluate_material<T : IMaterialFetch>(
     float4 mrMatId
 ) {
     return fetcher.fetch(uv, baseColor, mrMatId);
+}
+
+float3 transform_normal_cofactor(float4x4 m, float3 n) {
+    float3x3 a = (float3x3)m;
+    float3 r0 = a[0];
+    float3 r1 = a[1];
+    float3 r2 = a[2];
+    float3 c0 = cross(r1, r2);
+    float3 c1 = cross(r2, r0);
+    float3 c2 = cross(r0, r1);
+    float det = dot(r0, c0);
+    float3 out_n = (abs(det) > 1e-10)
+        ? (float3(dot(c0, n), dot(c1, n), dot(c2, n)) * (det >= 0.0 ? 1.0 : -1.0))
+        : mul(a, n);
+    float len_sq = dot(out_n, out_n);
+    return (len_sq > 1e-12) ? (out_n * rsqrt(len_sq)) : float3(0.0, 1.0, 0.0);
+}
+
+float tile_meters_for_material(uint layer) {
+    if (layer == 0u) return 3.2;
+    if (layer == 1u) return 2.4;
+    if (layer == 2u) return 2.2;
+    if (layer == 3u) return 2.6;
+    if (layer == 6u) return 1.1;
+    if (layer == 8u) return 2.2;
+    if (layer == 9u) return 2.4;
+    return 2.0;
+}
+
+float2 compute_box_uv_scale(float4x4 model, float3 local_n, float mr_z, float mat_id) {
+    if (mr_z >= 0.0) {
+        return float2(1.0, 1.0);
+    }
+    float3x3 a = (float3x3)model;
+    float sx = length(mul(a, float3(1.0, 0.0, 0.0)));
+    float sy = length(mul(a, float3(0.0, 1.0, 0.0)));
+    float sz = length(mul(a, float3(0.0, 0.0, 1.0)));
+    float3 an = abs(local_n);
+    float2 dims = (an.y > an.x && an.y > an.z) ? float2(sx, sz)
+                : ((an.z > an.x) ? float2(sx, sy) : float2(sz, sy));
+    uint layer = uint(max(mat_id, 0.0) + 0.5);
+    float tile_m = tile_meters_for_material(layer);
+    return max(dims / tile_m, float2(0.25, 0.25));
 }
 
 struct VertexOut {
@@ -103,13 +180,18 @@ struct VertexOut {
 VertexOut vs_main(uint vid : SV_VertexID) {
     VertexData v = g_vertices[vid];
     float4 world_p = mul(g_draw.model, float4(v.pos_u.xyz, 1.0));
-    float3 world_n = mul((float3x3)g_draw.model, v.norm_v.xyz);
+    float2 uv_scale = compute_box_uv_scale(
+        g_draw.model,
+        v.norm_v.xyz,
+        g_draw.metallic_roughness_mat_id.z,
+        g_draw.metallic_roughness_mat_id.w
+    );
 
     VertexOut out_v;
     out_v.clip_pos = mul(g_frame.view_proj, world_p);
     out_v.world_pos = world_p.xyz;
-    out_v.world_normal = normalize(world_n);
-    out_v.uv = float2(v.pos_u.w, v.norm_v.w);
+    out_v.world_normal = transform_normal_cofactor(g_draw.model, v.norm_v.xyz);
+    out_v.uv = float2(v.pos_u.w, v.norm_v.w) * uv_scale;
     return out_v;
 }
 
@@ -128,6 +210,65 @@ float geometry_schlick_ggx(float n_dot_v, float roughness) {
 
 float3 fresnel_schlick(float cos_theta, float3 f0) {
     return f0 + (1.0 - f0) * pow(clamp(1.0 - cos_theta, 0.0, 1.0), 5.0);
+}
+
+float3 fresnel_schlick_roughness(float cos_theta, float3 f0, float roughness) {
+    float3 max_r = max(float3(1.0 - roughness, 1.0 - roughness, 1.0 - roughness), f0);
+    return f0 + (max_r - f0) * pow(clamp(1.0 - cos_theta, 0.0, 1.0), 5.0);
+}
+
+float3 apply_cotangent_normal(float3 world_pos, float2 uv, float3 base_n, float3 tn) {
+    if (dot(tn.xy, tn.xy) < 1e-5) {
+        return base_n;
+    }
+    float3 dp1 = ddx(world_pos);
+    float3 dp2 = ddy(world_pos);
+    float2 duv1 = ddx(uv);
+    float2 duv2 = ddy(uv);
+    float det = duv1.x * duv2.y - duv1.y * duv2.x;
+    if (abs(det) < 1e-8) {
+        return base_n;
+    }
+    float inv_det = 1.0 / det;
+    float3 t = (dp1 * duv2.y - dp2 * duv1.y) * inv_det;
+    t = t - base_n * dot(base_n, t);
+    float t_len = length(t);
+    if (t_len < 1e-6) {
+        return base_n;
+    }
+    t /= t_len;
+    float3 b = cross(base_n, t) * (det >= 0.0 ? 1.0 : -1.0);
+    return normalize(t * tn.x + b * tn.y + base_n * max(tn.z, 0.1));
+}
+
+float3 eval_ggx_light(
+    float3 n,
+    float3 v,
+    float3 l,
+    float3 albedo,
+    float metallic,
+    float roughness,
+    float3 radiance
+) {
+    float n_dot_l = max(dot(n, l), 0.0);
+    if (n_dot_l <= 0.0) {
+        return float3(0.0, 0.0, 0.0);
+    }
+    float3 h = normalize(v + l);
+    float n_dot_v = max(dot(n, v), 1e-4);
+    float n_dot_h = max(dot(n, h), 0.0);
+    float h_dot_v = max(dot(h, v), 0.0);
+
+    float3 f0 = lerp(float3(0.04, 0.04, 0.04), albedo, metallic);
+    float ndf = distribution_ggx(n_dot_h, roughness);
+    float g = geometry_schlick_ggx(n_dot_v, roughness)
+            * geometry_schlick_ggx(n_dot_l, roughness);
+    float3 f = fresnel_schlick(h_dot_v, f0);
+
+    float3 spec = (ndf * g * f) / max(4.0 * n_dot_v * n_dot_l, 1e-4);
+    float3 kd = (1.0 - f) * (1.0 - metallic);
+    float3 diffuse = kd * albedo * INV_PI;
+    return (diffuse + spec) * radiance * n_dot_l;
 }
 
 float3 aces_filmic_tonemap(float3 x) {
@@ -153,36 +294,80 @@ float4 fs_main(VertexOut input) : SV_Target {
         g_draw.metallic_roughness_mat_id
     );
 
-    float3 n = normalize(input.world_normal);
+    float3 base_n = normalize(input.world_normal);
+    float3 n = apply_cotangent_normal(input.world_pos, input.uv, base_n, mat.tangent_normal);
+    float wetness = saturate(g_frame.sky_horizon_wetness.w);
+    float macro_pool = 0.5 + 0.5 * sin(input.uv.x * 1.15 + sin(input.uv.y * 0.93) * 1.3)
+                                 * cos(input.uv.y * 1.27 - cos(input.uv.x * 0.89) * 1.1);
+    float puddle = saturate(mat.puddle * wetness * (0.45 + 0.95 * smoothstep(0.28, 0.72, macro_pool)))
+                 * smoothstep(0.55, 0.85, n.y);
+    if (puddle > 0.01) {
+        mat.albedo *= lerp(1.0, 0.52, puddle);
+        mat.roughness = lerp(mat.roughness, 0.065, puddle);
+        n = normalize(lerp(n, float3(0.0, 1.0, 0.0), puddle * 0.82));
+    }
+
     float3 v = normalize(g_frame.camera_pos_rel.xyz - input.world_pos);
     float3 l = normalize(g_frame.sun_dir_intensity.xyz);
-    float3 h = normalize(v + l);
+    float3 sun_rad = g_frame.sun_color.rgb * g_frame.sun_dir_intensity.w;
+    float3 direct = eval_ggx_light(n, v, l, mat.albedo, mat.metallic, mat.roughness, sun_rad);
 
-    float n_dot_l = max(dot(n, l), 0.0);
-    float n_dot_v = max(dot(n, v), 1e-4);
-    float n_dot_h = max(dot(n, h), 0.0);
-    float h_dot_v = max(dot(h, v), 0.0);
+    // Dynamic local point lights (2400K oil lanterns, braziers, patrol torches).
+    uint light_count = min(g_frame.light_counts_flags.x, MAX_POINT_LIGHTS);
+    for (uint i = 0u; i < light_count; ++i) {
+        PointLightGpu pl = g_frame.point_lights[i];
+        float3 to_l = pl.pos_radius.xyz - input.world_pos;
+        float dist_sq = dot(to_l, to_l);
+        float radius = max(pl.pos_radius.w, 0.1);
+        if (dist_sq < radius * radius) {
+            float dist = sqrt(max(dist_sq, 1e-6));
+            float ratio = dist / radius;
+            float r4 = ratio * ratio * ratio * ratio;
+            float win = saturate(1.0 - r4);
+            float atten = (win * win) / (dist_sq + 0.35);
+            direct += eval_ggx_light(
+                n,
+                v,
+                to_l / dist,
+                mat.albedo,
+                mat.metallic,
+                mat.roughness,
+                pl.color_intensity.rgb * (pl.color_intensity.w * atten)
+            );
+        }
+    }
 
+    // Roughness-aware Fresnel Split-Sum analytic sky/ground IBL modulated by AO.
     float3 f0 = lerp(float3(0.04, 0.04, 0.04), mat.albedo, mat.metallic);
-    float ndf = distribution_ggx(n_dot_h, mat.roughness);
-    float g = geometry_schlick_ggx(n_dot_v, mat.roughness)
-            * geometry_schlick_ggx(n_dot_l, mat.roughness);
-    float3 f = fresnel_schlick(h_dot_v, f0);
+    float n_dot_v = max(dot(n, v), 1e-4);
+    float3 f_env = fresnel_schlick_roughness(n_dot_v, f0, mat.roughness);
+    float3 kd_env = (1.0 - f_env) * (1.0 - mat.metallic);
 
-    float3 spec = (ndf * g * f) / max(4.0 * n_dot_v * n_dot_l, 1e-4);
-    float3 kd = (1.0 - f) * (1.0 - mat.metallic);
-    float3 diffuse = kd * mat.albedo / PI;
-
-    float3 radiance = g_frame.sun_color.rgb * g_frame.sun_dir_intensity.w;
-    float3 direct = (diffuse + spec) * radiance * n_dot_l;
-
-    // Hemisphere sky/ground fill matching Northern Song twilight palette.
     float sky_mix = 0.5 * n.y + 0.5;
-    float3 sky_col = float3(0.24, 0.31, 0.45);
-    float3 ground_col = float3(0.09, 0.08, 0.07);
-    float3 ambient = lerp(ground_col, sky_col, sky_mix) * mat.albedo * g_frame.sun_color.w;
+    float3 sky_col = (g_frame.fog_color_density.w > 0.0)
+        ? lerp(g_frame.sky_horizon_wetness.rgb, g_frame.sky_zenith_exposure.rgb, 0.65)
+        : float3(0.24, 0.31, 0.45);
+    float3 ground_col = float3(0.06, 0.055, 0.05);
+    float3 diffuse_ibl = lerp(ground_col, sky_col, sky_mix) * mat.albedo * g_frame.sun_color.w * kd_env;
 
-    float3 linear_rgb = direct + ambient;
+    float3 r = reflect(-v, n);
+    float r_mix = clamp(0.5 * r.y + 0.5, 0.0, 1.0);
+    float3 refl_col = lerp(ground_col * 1.4, sky_col * 1.8, pow(r_mix, 0.7));
+    float3 spec_ibl = refl_col * f_env * (1.0 - mat.roughness * 0.72) * (0.45 + 0.55 * g_frame.sun_color.w);
+    float3 ambient = (diffuse_ibl + spec_ibl) * mat.ao;
+
+    float3 linear_rgb = mat.emissive + direct + ambient;
+
+    // Height-exponential atmospheric mist.
+    float fog_density = max(g_frame.fog_color_density.w, 0.0);
+    if (fog_density > 0.0) {
+        float cam_dist = length(input.world_pos - g_frame.camera_pos_rel.xyz);
+        float height_falloff = exp(-max(input.world_pos.y, 0.0) * 0.14);
+        float fog_t = 1.0 - exp(-cam_dist * fog_density * (0.55 + 0.45 * height_falloff));
+        linear_rgb = lerp(linear_rgb, g_frame.fog_color_density.rgb, saturate(fog_t * 0.85));
+    }
+
+    linear_rgb *= max(g_frame.sky_zenith_exposure.w, 0.01);
     float3 mapped = aces_filmic_tonemap(linear_rgb);
     float3 srgb = pow(max(mapped, 0.0), float3(1.0 / 2.2, 1.0 / 2.2, 1.0 / 2.2));
     return float4(srgb, g_draw.base_color.a);

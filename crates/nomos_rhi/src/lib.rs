@@ -16,7 +16,9 @@ pub mod backend_vulkan;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod backend_wgpu;
 pub mod distill;
+pub mod gltf_loader;
 pub mod graph;
+pub mod material_bank;
 pub mod meshlet;
 #[cfg(target_os = "macos")]
 pub mod metal_rt;
@@ -51,9 +53,17 @@ pub use distill::{
     distill_scene_to_webgpu_bundle, DistilledAssetEntry, DistilledBundleReport,
     WebGpuDistillConfig, KTX2_IDENTIFIER, MESHLETS_BIN_MAGIC, WEBGPU_MAX_BUNDLE_BYTES,
 };
+pub use gltf_loader::{
+    load_glb_from_bytes, CasAssetRegistry, LoadedGltfAsset, LoadedGltfSubmesh,
+};
+#[cfg(not(target_arch = "wasm32"))]
+pub use gltf_loader::load_glb_from_path;
 pub use graph::{
     CompiledRenderGraph, GlobalBarrierScope, PassId, RenderGraphBuilder, RenderGraphError,
     RenderPassDecl, ResourceAccess, ResourceId, ResourceKind,
+};
+pub use material_bank::{
+    PbrMaterialBank, SongMaterialId, DEFAULT_MATERIAL_TEX_SIZE, PBR_MATERIAL_LAYER_COUNT,
 };
 pub use meshlet::{
     build_meshlets, build_meshlets_from_positions, cull_meshlets_compute_indirect,
@@ -75,9 +85,9 @@ pub use rayquery_gi::{
 };
 pub use scene_renderer::{
     look_at_rh_deterministic, perspective_rh_zero_to_one, procedural_song_timber_albedo_64x64,
-    unit_cube_vertices, CustomDrawItem, DrawUniforms, FrameUniforms, RenderedFrame,
+    unit_cube_vertices, CustomDrawItem, DrawUniforms, FrameUniforms, PointLightGpu, RenderedFrame,
     SceneCameraView, SceneDrawItem, SceneRenderSnapshot, VertexData, CLEAR_COLOR_RGBA,
-    UNIT_CUBE_VERTEX_COUNT,
+    MAX_POINT_LIGHTS, UNIT_CUBE_VERTEX_COUNT,
 };
 pub use shader::{
     validate_spirv_binary, CompiledComputeTriTrack, CompiledMetalHwRtShader, CompiledShaderPair,
