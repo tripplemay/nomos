@@ -589,3 +589,95 @@ pub(crate) fn run_net_range(args: &[String]) -> ExitCode {
         ExitCode::FAILURE
     }
 }
+
+/// Entry point for `nomos net-probe` — live OS loopback UDP multi-client authoritative probe.
+pub fn run_net_probe(args: &[String]) -> ExitCode {
+    if !args.is_empty() {
+        eprintln!("Usage: nomos net-probe (takes no options)");
+        return ExitCode::from(2);
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        match nomos_net::run_live_udp_coop_range_verification() {
+            Ok(r) => {
+                let b3_hex: String = r
+                    .final_sim_blake3
+                    .iter()
+                    .map(|b| format!("{b:02x}"))
+                    .collect();
+                println!("================================================================");
+                println!(" Nomos Net-Probe — Live OS Loopback UDP Authoritative Co-op Range");
+                println!("================================================================");
+                println!(
+                    "  Server Socket       : {} (NMN2 v{})",
+                    r.server_addr,
+                    nomos_net::WIRE_PROTOCOL_VERSION
+                );
+                println!(
+                    "  Ticks / Weak-Net    : {} ticks @ {}ms RTT / {}.{}% loss",
+                    r.ticks_simulated,
+                    r.rtt_ms,
+                    r.packet_loss_permille / 10,
+                    r.packet_loss_permille % 10
+                );
+                println!(
+                    "  UDP Traffic         : tx={} rx={} datagrams ({} B)",
+                    r.udp_datagrams_sent, r.udp_datagrams_received, r.udp_bytes_transferred
+                );
+                println!("  Corrupt Rejected    : {}", r.corrupt_packet_rejected);
+                println!(
+                    "  Anti-Wallhack Leaks : wire={} ram={} (revealed_after_open={})",
+                    r.wire_wallhack_leaks, r.ram_wallhack_leaks, r.enemy_revealed_after_open
+                );
+                println!(
+                    "  Prediction Rollback : rollbacks={} replayed_ticks={}",
+                    r.client_rollbacks, r.client_replayed_ticks
+                );
+                println!(
+                    "  Lag-Comp Sniper Hit : confirmed={} rewind={}ms",
+                    r.lag_comp_hits_confirmed, r.lag_comp_rewind_ms
+                );
+                println!(
+                    "  Mid-Match UDP Join  : {} chunks ({} B) in {}ms",
+                    r.mid_join_chunks, r.mid_join_snapshot_bytes, r.mid_join_elapsed_ms
+                );
+                println!(
+                    "  CaMeL AI Director   : injection_blocked={} tx#{} activated server={:?} clients={:?}",
+                    r.camel_injection_blocked,
+                    r.patch_tx_id,
+                    r.patch_activated_tick_server,
+                    r.patch_activated_tick_clients
+                );
+                println!(
+                    "  Replay Bit-Exact    : {} (sim_blake3={})",
+                    r.replay_bit_exact,
+                    &b3_hex[..16]
+                );
+                println!("----------------------------------------------------------------");
+                let ok = r.corrupt_packet_rejected
+                    && r.wire_wallhack_leaks == 0
+                    && r.ram_wallhack_leaks == 0
+                    && r.enemy_revealed_after_open
+                    && r.lag_comp_hits_confirmed >= 1
+                    && r.camel_injection_blocked
+                    && r.replay_bit_exact;
+                if ok {
+                    println!("  VERDICT: LIVE LOOPBACK UDP AUTHORITATIVE RANGE VERIFIED PASS.");
+                    ExitCode::SUCCESS
+                } else {
+                    eprintln!("  VERDICT: LIVE LOOPBACK UDP RANGE CHECK FAILED.");
+                    ExitCode::FAILURE
+                }
+            }
+            Err(err) => {
+                eprintln!("[nomos net-probe] Verification failed: {err}");
+                ExitCode::FAILURE
+            }
+        }
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        println!("nomos net-probe requires native OS UDP sockets.");
+        ExitCode::SUCCESS
+    }
+}

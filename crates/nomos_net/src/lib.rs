@@ -19,6 +19,7 @@ pub mod aoi;
 pub mod director;
 pub mod prediction;
 pub mod session;
+pub mod udp_transport;
 pub mod weak_net;
 
 use nomos_core::{CellId, Tick};
@@ -58,6 +59,13 @@ pub use weak_net::{
     run_weak_net_coop_range_scenario, DeterministicSplitMix64, WeakNetProfile, WeakNetRangeReport,
     WeakNetSimulator,
 };
+pub use udp_transport::{
+    chunk_snapshot_bytes, decode_wire_message, encode_wire_message, LoopbackUdpRangeReport,
+    SnapshotReassembler, WireMessage, MAX_SNAPSHOT_CHUNK_BYTES, MAX_UDP_PACKET_BYTES, WIRE_MAGIC,
+    WIRE_PROTOCOL_VERSION,
+};
+#[cfg(not(target_arch = "wasm32"))]
+pub use udp_transport::run_live_udp_coop_range_verification;
 
 /// Default lookahead buffer (`30` ticks = `500 ms` @ 60Hz) for atomic [`WorldPatchTransaction`] activation.
 pub const DEFAULT_PATCH_LOOKAHEAD_TICKS: u64 = 30;

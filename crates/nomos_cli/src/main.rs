@@ -96,6 +96,7 @@ fn main() -> ExitCode {
         "serve" => serve::run_serve(&args[1..]),
         "qc" => commands::run_qc(&args[1..]),
         "net-range" => commands::run_net_range(&args[1..]),
+        "net-probe" => commands::run_net_probe(&args[1..]),
         "--help" | "-h" | "help" => {
             print_help();
             ExitCode::SUCCESS
@@ -132,6 +133,7 @@ fn print_help() {
     println!("                               Serve WebGPU <25 MiB bundle locally (COOP/COEP + application/wasm)");
     println!("  qc [--out <dir>]             Run 3-stage headless Studio QC gate & emit studio_qc_turntable.png");
     println!("  net-range                    Run 120ms/3% weak-net 2P co-op range & DeepMind CaMeL AI audit");
+    println!("  net-probe                    Run live OS loopback UDP 2P+mid-join anti-wallhack & CaMeL T+30 probe");
     println!("  help                         Print this usage summary");
 }
 
