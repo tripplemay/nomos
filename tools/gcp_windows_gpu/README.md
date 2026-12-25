@@ -120,6 +120,26 @@ A complete cold-boot verification run (Windows Server 2022 Sysprep + NVIDIA GRID
 
 ---
 
+## Verified Windows Server 2022 + NVIDIA L4 Run (`2026-12-25`, commit `57af558`)
+
+Live GCP `g2-standard-4` (`us-central1-a`, auto-deleted cleanly on exit) passed **11/11 required checks** (`overall_passed: true`) in **~30 min** end-to-end (boot `283s`, `nomos_out.zip` `3.29 MB`, zero lingering VMs/firewalls):
+
+- **OS & GPU**: `Microsoft Windows Server 2022 Datacenter (10.0.20348, AMD64)` · `NVIDIA L4` (`0x10DE / 0x27B8`, `23034 MiB`, Driver `596.86` GRID DCH, Vulkan `1.4.329`).
+- **Vulkan 1.4 Frontier Extensions (12/13)**: `VK_KHR_ray_query`, `VK_KHR_acceleration_structure`, `VK_NV_cluster_acceleration_structure (256v/256t)`, `VK_EXT_mesh_shader (256v/256p)`, `VK_NV_ray_tracing_invocation_reorder (hint=1)`, `VK_EXT_opacity_micromap`, `VK_NV_ray_tracing_motion_blur`, `VK_KHR_cooperative_matrix`, `VK_NV_cooperative_matrix2`, `VK_NV_cooperative_vector`, `VK_KHR_synchronization2`, `VK_EXT_descriptor_indexing` (`VK_NV_ray_tracing_linear_swept_spheres=false`, expected on Ada Lovelace).
+- **NVIDIA Streamline SDK (`v2.14.16`, `C:\nomos_sdk\streamline`)**: 16 DLLs staged (`sl.interposer.dll`, `sl.dlss_d.dll`, `sl.dlss.dll`, `sl.dlss_g.dll`, `nvngx_dlss*.dll`, etc.); runtime probe verified **`slInit=true, core7=true, rr=true, sr=true, fg=true`** in both `nomos rt-probe` and `nomos_player --smoke-rt --headless-rt`. (`BuiltinVulkanTemporalCompute` remains active for deterministic headless RT readback.)
+- **Cross-Platform Determinism & Engine Gates**:
+  - `cargo test --workspace` PASS (`426.2s`), `vulkan_hw_rt` `10/10` PASS (`cut=0.00%`, `-87.1%` var), `cargo clippy -- -D warnings` 0 warnings.
+  - `nomos parity`: **`46a045403b2a01321a963cdd8059826a5298e790245510e7d40b8f83cdc6c708`** (bit-exact match with macOS ARM64 / Linux x86_64 / WASM32).
+  - `nomos doctor`: **`13/13 SELF-CHECKS PASSED`** (`mode=mesh-clas`, `sl_dll=true`, `-81.7%` var).
+  - `nomos net-probe` (Winsock loopback UDP `NMN2 v2`): PASS (`tx=622 rx=622`, `223574 B`, `wire=0 ram=0`, `sim_blake3=28ab2ff1f0d48930`).
+  - `nomos cook`: PASS (`2.538 MiB / 25 MiB = 10.15%`).
+  - `nomos rt-probe --pipeline compare-heavy`: **6/6 frontier modes PASS** across Suite A (`640×360`, `-94.1%`, `MAD <= 0.05/255`), Suite B (`512t + 64 pillars`, `-84.3–84.5%`, `MAD <= 0.16/255`), and Suite C (`2560×1440`, `32,768t` Hilbert CLAS + `256` pillars): `rayquery` `12.719/22.125ms (45fps)`, `clas` `15.013/24.436ms (41fps)`, `ser` `15.811/25.275ms (40fps)`, `ser-clas` `17.931/27.405ms (36fps)`, `mesh-clas` `20.026/29.775ms (34fps)`, `mesh-hybrid` `20.043/29.785ms (34fps)`.
+  - `nomos_player --smoke-rt --headless-rt`: PASS (`05_qinghe_vulkan_hw_rt.png`, `06_qinghe_vulkan_hw_rt_cutaway.png`, `-92.0%/-92.6%` var, `MAD(05,06)=4.94/255`).
+
+> **Hardening Notes Applied to Harness**: Replaced deprecated `gcloud ... describe --filter` with `--format=json` + `python3`, replaced retired `nvidia-drivers-us-public/GRID/` (HTTP 401) with Google's SHA256-pinned `compute-gpu-installation-us/windows/596.86_grid_...exe` fallback, added SSH keepalives (`ServerAliveInterval=10`) to survive driver reboot cleanly, and added `scp -O` retries + SSH `base64` fallback to avoid macOS OpenSSH 10.x SFTP incompatibilities with Windows `sshd`. (Note: modern Windows DCH drivers register Vulkan ICDs via the PnP Driver Store rather than legacy `HKLM:\SOFTWARE\Khronos\Vulkan\Drivers`, so `nvidia_gpu.vulkan_icd_registered` can read `false` even when `vulkaninfo` and `ash` detect Vulkan `1.4.329` normally.)
+
+---
+
 ## Downloaded Verification Artifacts
 
 After completion, inspect `target/nomos_preview/gcp_windows_nvidia/` (or your `--out` directory):

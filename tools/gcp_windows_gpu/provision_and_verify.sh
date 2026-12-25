@@ -30,7 +30,7 @@ BRANCH="main"
 OUT_DIR="target/nomos_preview/gcp_windows_nvidia"
 BOOT_DISK_SIZE="120GB"
 BOOT_DISK_TYPE=""
-SSH_TIMEOUT_SEC=900
+SSH_TIMEOUT_SEC=1200
 KEEP_VM=0
 DRY_RUN=0
 VM_NAME=""
@@ -395,8 +395,8 @@ function Test-NvidiaSmi {
     return $false
 }
 
-if (Test-NvidiaSmi) {
-    Write-BootLog "NVIDIA driver already active via nvidia-smi."
+if ((Test-NvidiaSmi) -and (Test-Path 'C:\Windows\System32\nv-vk64.json')) {
+    Write-BootLog "NVIDIA driver and Vulkan ICD already active."
 } elseif (-not (Test-Path $DriverFlag)) {
     Set-Content -Path $DriverFlag -Value (Get-Date -Format 'o')
     Write-BootLog "Installing NVIDIA GRID/vWS driver for Windows Server 2022..."
@@ -410,40 +410,41 @@ if (Test-NvidiaSmi) {
             -OutFile $gcpInstaller -TimeoutSec 60
         Write-BootLog "Running GCP official install_gpu_driver.ps1..."
         & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $gcpInstaller 2>&1 | Out-File -Append -FilePath $LogPath
-        $installed = $true
+        if (Test-NvidiaSmi) {
+            $installed = $true
+        } else {
+            Write-BootLog "GCP install_gpu_driver.ps1 completed without active nvidia-smi (exit=$LASTEXITCODE); checking fallback."
+        }
     } catch {
         Write-BootLog "GCP install_gpu_driver.ps1 fallback notice: $($_.Exception.Message)"
     }
 
-    # Secondary: Direct GCS public GRID bucket discovery (gs://nvidia-drivers-us-public/GRID/)
+    # Secondary: Verified Google Cloud public GRID DCH installer (SHA256 pinned)
     if (-not $installed -and -not (Test-NvidiaSmi)) {
         try {
-            Write-BootLog "Querying gs://nvidia-drivers-us-public/GRID/ via GCS JSON API..."
-            $resp = Invoke-RestMethod -UseBasicParsing `
-                -Uri 'https://storage.googleapis.com/storage/v1/b/nvidia-drivers-us-public/o?prefix=GRID/' `
-                -TimeoutSec 60
-            $pkg = $resp.items |
-                Where-Object { $_.name -match 'win10.*win11.*server2022.*64bit.*\.exe$|server2022.*64bit.*\.exe$|grid.*win.*\.exe$' } |
-                Sort-Object -Property updated -Descending |
-                Select-Object -First 1
-            if ($pkg) {
-                $dlUrl = "https://storage.googleapis.com/nvidia-drivers-us-public/$($pkg.name)"
-                $exePath = Join-Path $BootstrapDir 'nvidia_grid_driver.exe'
-                Write-BootLog "Downloading GRID driver: $dlUrl"
-                Invoke-WebRequest -UseBasicParsing -Uri $dlUrl -OutFile $exePath -TimeoutSec 600
-                Write-BootLog "Executing silent NVIDIA GRID installer..."
-                $proc = Start-Process -FilePath $exePath -ArgumentList '/s', '/noreboot' -Wait -PassThru
-                Write-BootLog "NVIDIA GRID installer exit code: $($proc.ExitCode)"
-                $installed = ($proc.ExitCode -eq 0 -or $proc.ExitCode -eq 3010)
+            $dlUrl = 'https://storage.googleapis.com/compute-gpu-installation-us/windows/596.86_grid_win10_win11_server2022_server_2025_dch_64bit_international.exe'
+            $expectedHash = '4b926d9e8f6ba1f391da436a1724e1d104081d6ea6a9604c77738caa201a9627'
+            $exePath = Join-Path $BootstrapDir 'nvidia_grid_driver.exe'
+            Write-BootLog "Downloading verified GCP GRID DCH driver: $dlUrl"
+            Invoke-WebRequest -UseBasicParsing -Uri $dlUrl -OutFile $exePath -TimeoutSec 600
+            $actualHash = (Get-FileHash -Path $exePath -Algorithm SHA256).Hash.ToLowerInvariant()
+            if ($actualHash -ne $expectedHash) {
+                Remove-Item -Path $exePath -Force -ErrorAction SilentlyContinue
+                throw "GRID driver SHA256 mismatch: expected=$expectedHash actual=$actualHash"
             }
+            Write-BootLog "SHA256 verified ($actualHash). Executing silent NVIDIA GRID DCH installer (/s /n)..."
+            $proc = Start-Process -FilePath $exePath -ArgumentList '/s', '/n' -Wait -PassThru
+            Write-BootLog "NVIDIA GRID DCH installer exit code: $($proc.ExitCode)"
+            $installed = ($proc.ExitCode -eq 0 -or $proc.ExitCode -eq 3010)
+            Remove-Item -Path $exePath -Force -ErrorAction SilentlyContinue
         } catch {
-            Write-BootLog "GCS GRID bucket download error: $($_.Exception.Message)"
+            Write-BootLog "GCP public GRID DCH driver download/install error: $($_.Exception.Message)"
         }
     }
 
-    if (-not (Test-NvidiaSmi) -and -not (Test-Path $RebootFlag)) {
+    if ((-not (Test-NvidiaSmi) -or -not (Test-Path 'C:\Windows\System32\nv-vk64.json')) -and -not (Test-Path $RebootFlag)) {
         Set-Content -Path $RebootFlag -Value (Get-Date -Format 'o')
-        Write-BootLog "Triggering one-time reboot to activate newly installed NVIDIA WDDM/Vulkan driver..."
+        Write-BootLog "Triggering one-time reboot to activate newly installed NVIDIA WDDM/Vulkan ICD driver..."
         Restart-Computer -Force
         exit 0
     }
@@ -517,9 +518,17 @@ log "  Authenticated as: ${ACTIVE_ACCOUNT}"
 log "Preflight 2/2: Checking global & regional GPU quotas in project '${PROJECT}'..."
 GLOBAL_GPU_RAW="$(gcloud compute project-info describe \
   --project="${PROJECT}" \
-  --flatten="quotas[]" \
-  --filter="quotas.metric=GPUS_ALL_REGIONS" \
-  --format="value(quotas.limit,quotas.usage)" 2>/dev/null || true)"
+  --format=json 2>/dev/null | python3 -c "
+import sys, json
+try:
+    d = json.load(sys.stdin)
+    for q in d.get('quotas', []):
+        if q.get('metric') == 'GPUS_ALL_REGIONS':
+            print(q.get('limit', 0), q.get('usage', 0))
+            break
+except Exception:
+    pass
+" || true)"
 
 if [[ -n "${GLOBAL_GPU_RAW}" ]]; then
   if GLOBAL_HEADROOM="$(check_quota_headroom "${GLOBAL_GPU_RAW}")"; then
@@ -541,9 +550,18 @@ for zone in "${CANDIDATE_ZONES[@]}"; do
   region="${zone%-*}"
   REGIONAL_RAW="$(gcloud compute regions describe "${region}" \
     --project="${PROJECT}" \
-    --flatten="quotas[]" \
-    --filter="quotas.metric=${QUOTA_METRIC}" \
-    --format="value(quotas.limit,quotas.usage)" 2>/dev/null || true)"
+    --format=json 2>/dev/null | python3 -c "
+import sys, json
+metric = sys.argv[1]
+try:
+    d = json.load(sys.stdin)
+    for q in d.get('quotas', []):
+        if q.get('metric') == metric:
+            print(q.get('limit', 0), q.get('usage', 0))
+            break
+except Exception:
+    pass
+" "${QUOTA_METRIC}" || true)"
 
   if [[ -z "${REGIONAL_RAW}" ]]; then
     warn "  Zone ${zone} (region ${region}): quota metric '${QUOTA_METRIC}' not listed; keeping as fallback candidate."
@@ -640,27 +658,36 @@ fi
 log "Waiting for Windows OpenSSH & NVIDIA driver bootstrap (timeout=${SSH_TIMEOUT_SEC}s)..."
 START_EPOCH="$(date +%s)"
 SSH_READY=0
+SSH_ATTEMPT=0
+SSH_ERR_FILE="${OUT_DIR}/ssh_probe_last.err"
 
 while true; do
   NOW_EPOCH="$(date +%s)"
   ELAPSED=$((NOW_EPOCH - START_EPOCH))
   if [[ "${ELAPSED}" -ge "${SSH_TIMEOUT_SEC}" ]]; then
     err "Timed out after ${SSH_TIMEOUT_SEC}s waiting for Windows OpenSSH / bootstrap readiness."
+    if [[ -s "${SSH_ERR_FILE}" ]]; then
+      err "Last SSH probe error: $(tail -n 3 "${SSH_ERR_FILE}" | tr '\n' ' ')"
+    fi
     gcloud compute instances get-serial-port-output "${VM_NAME}" \
       --project="${PROJECT}" --zone="${ACTIVE_ZONE}" \
       > "${OUT_DIR}/vm_serial_console.log" 2>&1 || true
     exit 1
   fi
 
+  SSH_ATTEMPT=$((SSH_ATTEMPT + 1))
   READY_OUT="$(gcloud compute ssh "${VM_NAME}" \
     --project="${PROJECT}" \
     --zone="${ACTIVE_ZONE}" \
     --quiet \
-    --ssh-flag="-o ConnectTimeout=10" \
-    --ssh-flag="-o StrictHostKeyChecking=no" \
-    --ssh-flag="-o UserKnownHostsFile=/dev/null" \
+    --ssh-flag="-oConnectTimeout=10" \
+    --ssh-flag="-oServerAliveInterval=10" \
+    --ssh-flag="-oServerAliveCountMax=3" \
+    --ssh-flag="-oBatchMode=yes" \
+    --ssh-flag="-oStrictHostKeyChecking=no" \
+    --ssh-flag="-oUserKnownHostsFile=/dev/null" \
     --command="powershell.exe -NoProfile -Command \"if (Test-Path 'C:\nomos_bootstrap\ready.flag') { 'NOMOS_BOOT_READY' } else { 'NOMOS_BOOT_PENDING' }\"" \
-    2>/dev/null || true)"
+    2>"${SSH_ERR_FILE}" || true)"
 
   if [[ "${READY_OUT}" == *"NOMOS_BOOT_READY"* ]]; then
     log "Windows OpenSSH & NVIDIA bootstrap READY (${ELAPSED}s)."
@@ -670,6 +697,9 @@ while true; do
     log "  SSH reachable (${ELAPSED}s); waiting for startup script (NVIDIA GRID/vWS driver & single reboot)..."
   else
     log "  Waiting for Windows Sysprep + OpenSSH (${ELAPSED}s/${SSH_TIMEOUT_SEC}s)..."
+    if (( SSH_ATTEMPT % 4 == 0 )) && [[ -s "${SSH_ERR_FILE}" ]]; then
+      log "    Last SSH probe stderr: $(tail -n 1 "${SSH_ERR_FILE}")"
+    fi
   fi
   sleep 15
 done
@@ -679,21 +709,70 @@ if [[ "${SSH_READY}" -ne 1 ]]; then
   exit 1
 fi
 
-# -----------------------------------------------------------------------------
-# Upload win_verify.ps1 & Execute Full Windows NVIDIA Verification Suite
-# -----------------------------------------------------------------------------
-log "Uploading tools/gcp_windows_gpu/win_verify.ps1 to C:/nomos_bootstrap/win_verify.ps1..."
-gcloud compute scp "${WIN_VERIFY_PS1}" "${VM_NAME}:C:/nomos_bootstrap/win_verify.ps1" \
+# Give sshd a brief moment after reboot readiness probe before transferring scripts
+sleep 5
+log "Inspecting remote bootstrap log (tail)..."
+gcloud compute ssh "${VM_NAME}" \
   --project="${PROJECT}" \
   --zone="${ACTIVE_ZONE}" \
   --quiet \
-  --scp-flag="-o StrictHostKeyChecking=no" \
-  --scp-flag="-o UserKnownHostsFile=/dev/null"
+  --ssh-flag="-oConnectTimeout=15" \
+  --ssh-flag="-oServerAliveInterval=15" \
+  --ssh-flag="-oServerAliveCountMax=3" \
+  --ssh-flag="-oStrictHostKeyChecking=no" \
+  --ssh-flag="-oUserKnownHostsFile=/dev/null" \
+  --command="powershell.exe -NoProfile -Command \"if (Test-Path 'C:\nomos_bootstrap\startup.log') { Get-Content 'C:\nomos_bootstrap\startup.log' -Tail 25 }; if (Test-Path 'C:\Windows\System32\nv-vk64.json') { 'NV_VK64_JSON=PRESENT' } else { 'NV_VK64_JSON=MISSING' }\"" \
+  2>&1 | sed 's/^/  [boot] /' || true
+
+# -----------------------------------------------------------------------------
+# Upload win_verify.ps1 & Execute Full Windows NVIDIA Verification Suite
+# -----------------------------------------------------------------------------
+LOCAL_PS1_BYTES="$(wc -c < "${WIN_VERIFY_PS1}" | tr -d ' ')"
+log "Uploading tools/gcp_windows_gpu/win_verify.ps1 (${LOCAL_PS1_BYTES} bytes) to remote user home..."
+UPLOADED=0
+for attempt in 1 2 3; do
+  if gcloud compute scp "${WIN_VERIFY_PS1}" "${VM_NAME}:win_verify.ps1" \
+      --project="${PROJECT}" \
+      --zone="${ACTIVE_ZONE}" \
+      --quiet \
+      --scp-flag="-O" \
+      --scp-flag="-oConnectTimeout=15" \
+      --scp-flag="-oStrictHostKeyChecking=no" \
+      --scp-flag="-oUserKnownHostsFile=/dev/null" 2>&1; then
+    log "Uploaded win_verify.ps1 via legacy SCP (-O) on attempt ${attempt}."
+    UPLOADED=1
+    break
+  fi
+  warn "scp -O upload attempt ${attempt}/3 failed; retrying in 5s..."
+  sleep 5
+done
+
+if [[ "${UPLOADED}" -ne 1 ]]; then
+  log "Falling back to base64 upload over gcloud compute ssh..."
+  REMOTE_UPLOAD_OUT="$(base64 < "${WIN_VERIFY_PS1}" | tr -d '\r\n' | gcloud compute ssh "${VM_NAME}" \
+    --project="${PROJECT}" \
+    --zone="${ACTIVE_ZONE}" \
+    --quiet \
+    --ssh-flag="-oConnectTimeout=15" \
+    --ssh-flag="-oServerAliveInterval=15" \
+    --ssh-flag="-oServerAliveCountMax=4" \
+    --ssh-flag="-oStrictHostKeyChecking=no" \
+    --ssh-flag="-oUserKnownHostsFile=/dev/null" \
+    --command="powershell.exe -NoProfile -Command \"\$b=[Console]::In.ReadToEnd().Trim(); \$bytes=[Convert]::FromBase64String(\$b); \$dst=Join-Path \$env:USERPROFILE 'win_verify.ps1'; [IO.File]::WriteAllBytes(\$dst, \$bytes); Write-Output ('UPLOAD_BYTES=' + \$bytes.Length)\"" 2>&1)"
+  echo "${REMOTE_UPLOAD_OUT}"
+  if [[ "${REMOTE_UPLOAD_OUT}" == *"UPLOAD_BYTES=${LOCAL_PS1_BYTES}"* ]]; then
+    log "Uploaded win_verify.ps1 cleanly via SSH base64 stream (${LOCAL_PS1_BYTES} bytes)."
+    UPLOADED=1
+  else
+    err "Failed to upload win_verify.ps1 via both SCP (-O) and SSH base64 fallback."
+    exit 1
+  fi
+fi
 
 CONSOLE_LOG="${OUT_DIR}/win_verify_console.log"
 log "Executing Windows NVIDIA GPU verification suite remotely (streaming to ${CONSOLE_LOG})..."
 
-REMOTE_CMD="powershell.exe -NoProfile -ExecutionPolicy Bypass -File \"C:\\nomos_bootstrap\\win_verify.ps1\" -RepoUrl \"${REPO_URL}\" -Branch \"${BRANCH}\" -OutDir \"C:\\nomos_out\""
+REMOTE_CMD="powershell.exe -NoProfile -ExecutionPolicy Bypass -Command \"& (Join-Path \$env:USERPROFILE 'win_verify.ps1') -RepoUrl '${REPO_URL}' -Branch '${BRANCH}' -OutDir 'C:\nomos_out'\""
 
 VERIFY_EXIT=0
 set +e
@@ -701,10 +780,10 @@ gcloud compute ssh "${VM_NAME}" \
   --project="${PROJECT}" \
   --zone="${ACTIVE_ZONE}" \
   --quiet \
-  --ssh-flag="-o ServerAliveInterval=30" \
-  --ssh-flag="-o ServerAliveCountMax=120" \
-  --ssh-flag="-o StrictHostKeyChecking=no" \
-  --ssh-flag="-o UserKnownHostsFile=/dev/null" \
+  --ssh-flag="-oServerAliveInterval=30" \
+  --ssh-flag="-oServerAliveCountMax=120" \
+  --ssh-flag="-oStrictHostKeyChecking=no" \
+  --ssh-flag="-oUserKnownHostsFile=/dev/null" \
   --command="${REMOTE_CMD}" 2>&1 | tee "${CONSOLE_LOG}"
 VERIFY_EXIT=${PIPESTATUS[0]}
 set -e
@@ -714,22 +793,103 @@ log "Remote win_verify.ps1 finished with exit code: ${VERIFY_EXIT}"
 # -----------------------------------------------------------------------------
 # Download All Artifacts (PNGs, JSON Report, Driver/Vulkan Logs, Serial Log)
 # -----------------------------------------------------------------------------
-log "Downloading verification artifacts from C:/nomos_out into ${OUT_DIR}..."
+log "Downloading verification artifacts (nomos_out.zip) into ${OUT_DIR}..."
 REMOTE_BUNDLE_DIR="${OUT_DIR}/remote_out"
+REMOTE_ZIP_LOCAL="${OUT_DIR}/nomos_out.zip"
+rm -rf "${REMOTE_BUNDLE_DIR}"
 mkdir -p "${REMOTE_BUNDLE_DIR}"
+DOWNLOADED=0
 
-if gcloud compute scp --recurse "${VM_NAME}:C:/nomos_out/*" "${REMOTE_BUNDLE_DIR}/" \
+for attempt in 1 2 3; do
+  if gcloud compute scp "${VM_NAME}:nomos_out.zip" "${REMOTE_ZIP_LOCAL}" \
+      --project="${PROJECT}" \
+      --zone="${ACTIVE_ZONE}" \
+      --quiet \
+      --scp-flag="-O" \
+      --scp-flag="-oConnectTimeout=20" \
+      --scp-flag="-oStrictHostKeyChecking=no" \
+      --scp-flag="-oUserKnownHostsFile=/dev/null" 2>&1; then
+    DOWNLOADED=1
+    break
+  fi
+  warn "scp -O download attempt ${attempt}/3 failed; retrying in 5s..."
+  sleep 5
+done
+
+if [[ "${DOWNLOADED}" -ne 1 ]]; then
+  for attempt in 1 2; do
+    if gcloud compute scp "${VM_NAME}:nomos_out.zip" "${REMOTE_ZIP_LOCAL}" \
+        --project="${PROJECT}" \
+        --zone="${ACTIVE_ZONE}" \
+        --quiet \
+        --scp-flag="-oConnectTimeout=20" \
+        --scp-flag="-oStrictHostKeyChecking=no" \
+        --scp-flag="-oUserKnownHostsFile=/dev/null" 2>&1; then
+      DOWNLOADED=1
+      break
+    fi
+    warn "scp (SFTP) download attempt ${attempt}/2 failed; retrying in 5s..."
+    sleep 5
+  done
+fi
+
+if [[ "${DOWNLOADED}" -ne 1 ]]; then
+  log "Falling back to base64 download of nomos_out.zip over gcloud compute ssh..."
+  REMOTE_B64_TMP="${OUT_DIR}/nomos_out.zip.b64"
+  if gcloud compute ssh "${VM_NAME}" \
+      --project="${PROJECT}" \
+      --zone="${ACTIVE_ZONE}" \
+      --quiet \
+      --ssh-flag="-oServerAliveInterval=30" \
+      --ssh-flag="-oServerAliveCountMax=20" \
+      --ssh-flag="-oStrictHostKeyChecking=no" \
+      --ssh-flag="-oUserKnownHostsFile=/dev/null" \
+      --command="powershell.exe -NoProfile -Command \"\$z=Join-Path \$env:USERPROFILE 'nomos_out.zip'; if (Test-Path \$z) { Write-Output 'NOMOS_B64_BEGIN'; [Convert]::ToBase64String([IO.File]::ReadAllBytes(\$z)); Write-Output 'NOMOS_B64_END' } else { Write-Error 'MISSING_ZIP'; exit 1 }\"" \
+      > "${REMOTE_B64_TMP}" 2>"${OUT_DIR}/ssh_dl.err"; then
+    if python3 -c "
+import base64, sys
+txt = open(sys.argv[1], 'r', errors='ignore').read()
+s = txt.find('NOMOS_B64_BEGIN')
+e = txt.find('NOMOS_B64_END')
+if s < 0 or e <= s:
+    raise SystemExit('markers missing')
+payload = ''.join(txt[s+len('NOMOS_B64_BEGIN'):e].split())
+data = base64.b64decode(payload)
+open(sys.argv[2], 'wb').write(data)
+print('Decoded bytes:', len(data))
+" "${REMOTE_B64_TMP}" "${REMOTE_ZIP_LOCAL}"; then
+      DOWNLOADED=1
+    fi
+  else
+    warn "SSH base64 download failed: $(tail -n 3 "${OUT_DIR}/ssh_dl.err" 2>/dev/null | tr '\n' ' ')"
+  fi
+  rm -f "${REMOTE_B64_TMP}"
+fi
+
+if [[ "${DOWNLOADED}" -eq 1 && -s "${REMOTE_ZIP_LOCAL}" ]]; then
+  log "Downloaded nomos_out.zip ($(wc -c < "${REMOTE_ZIP_LOCAL}" | tr -d ' ') bytes). Extracting..."
+  python3 -c "
+import os, sys, zipfile
+with zipfile.ZipFile(sys.argv[1]) as zf:
+    for info in zf.infolist():
+        rel = info.filename.replace(chr(92), '/')
+        if not rel or rel.endswith('/') or os.path.isabs(rel) or '..' in rel.split('/'):
+            continue
+        dst = os.path.join(sys.argv[2], rel)
+        os.makedirs(os.path.dirname(dst), exist_ok=True)
+        with zf.open(info) as src, open(dst, 'wb') as out:
+            out.write(src.read())
+" "${REMOTE_ZIP_LOCAL}" "${REMOTE_BUNDLE_DIR}"
+elif gcloud compute scp --recurse "${VM_NAME}:C:/nomos_out/*" "${REMOTE_BUNDLE_DIR}/" \
     --project="${PROJECT}" \
     --zone="${ACTIVE_ZONE}" \
     --quiet \
-    --scp-flag="-o StrictHostKeyChecking=no" \
-    --scp-flag="-o UserKnownHostsFile=/dev/null" >/dev/null 2>&1; then
-  log "Downloaded C:/nomos_out/* cleanly."
+    --scp-flag="-O" \
+    --scp-flag="-oStrictHostKeyChecking=no" \
+    --scp-flag="-oUserKnownHostsFile=/dev/null" 2>&1; then
+  log "Downloaded C:/nomos_out/* via fallback recursive scp -O."
 else
-  warn "Recursive scp reported warnings; attempting individual file pulls..."
-  gcloud compute scp "${VM_NAME}:C:/nomos_out/windows_nvidia_report.json" "${OUT_DIR}/windows_nvidia_report.json" \
-    --project="${PROJECT}" --zone="${ACTIVE_ZONE}" --quiet \
-    --scp-flag="-o StrictHostKeyChecking=no" --scp-flag="-o UserKnownHostsFile=/dev/null" || true
+  warn "All artifact download attempts failed; inspect vm_serial_console.log and win_verify_console.log."
 fi
 
 # Capture VM serial console output for post-mortem transparency
@@ -742,11 +902,19 @@ if [[ -f "${REMOTE_BUNDLE_DIR}/windows_nvidia_report.json" ]]; then
   cp -f "${REMOTE_BUNDLE_DIR}/windows_nvidia_report.json" "${OUT_DIR}/windows_nvidia_report.json"
 fi
 
-# Surface all discovered PNGs (including the 5 expected proof PNGs) into ${OUT_DIR}
-while IFS= read -r -d '' png_file; do
-  base_name="$(basename "${png_file}")"
-  cp -f "${png_file}" "${OUT_DIR}/${base_name}"
-done < <(find "${REMOTE_BUNDLE_DIR}" -type f -name "*.png" -print0 2>/dev/null)
+# Preserve vulkan_rt_compare/ subdirectory separately without clobbering core 5 PNGs
+if [[ -d "${REMOTE_BUNDLE_DIR}/vulkan_rt_compare" ]]; then
+  rm -rf "${OUT_DIR}/vulkan_rt_compare"
+  cp -R "${REMOTE_BUNDLE_DIR}/vulkan_rt_compare" "${OUT_DIR}/vulkan_rt_compare"
+fi
+
+# Surface the 5 core expected proof PNGs into ${OUT_DIR}/ (prefer vulkan_rt/ and window_smoke/)
+for png in "${EXPECTED_PNGS[@]}"; do
+  found_png="$(find "${REMOTE_BUNDLE_DIR}" -path "*/vulkan_rt_compare/*" -prune -o -type f -name "${png}" -print 2>/dev/null | head -n 1 || true)"
+  if [[ -n "${found_png}" && -f "${found_png}" ]]; then
+    cp -f "${found_png}" "${OUT_DIR}/${png}"
+  fi
+done
 
 # -----------------------------------------------------------------------------
 # Summary Report

@@ -248,28 +248,25 @@ if (-not $nvidiaSmiOk -and -not $SkipDriverInstall) {
         Write-WarnLine "GCP official install_gpu_driver.ps1 failed: $($_.Exception.Message)"
     }
 
-    # Secondary: Legacy GCS public GRID bucket fallback (gs://nvidia-drivers-us-public/GRID/)
+    # Secondary: Verified Google Cloud public GRID DCH installer (SHA256 pinned)
     if (-not $installed) {
         try {
-            Write-Info 'Falling back to legacy gs://nvidia-drivers-us-public/GRID/ bucket query...'
-            $gridIndex = Invoke-RestMethod -UseBasicParsing `
-                -Uri 'https://storage.googleapis.com/storage/v1/b/nvidia-drivers-us-public/o?prefix=GRID/' `
-                -TimeoutSec 60
-            $pkg = $gridIndex.items |
-                Where-Object { $_.name -match 'win10.*win11.*server2022.*64bit.*\.exe$|server2022.*64bit.*\.exe$|grid.*win.*\.exe$' } |
-                Sort-Object -Property updated -Descending |
-                Select-Object -First 1
-            if ($pkg) {
-                $driverUrl = "https://storage.googleapis.com/nvidia-drivers-us-public/$($pkg.name)"
-                $driverExe = Join-Path $DownloadsDir 'nvidia_grid_vws_driver.exe'
-                Write-Info "Downloading NVIDIA GRID/vWS installer: $driverUrl"
-                Invoke-WebRequest -UseBasicParsing -Uri $driverUrl -OutFile $driverExe -TimeoutSec 600
-                $proc = Start-Process -FilePath $driverExe -ArgumentList '/s', '/noreboot' -Wait -PassThru
-                Write-Info "GRID installer exited with code $($proc.ExitCode)"
-                if ($proc.ExitCode -eq 0 -or $proc.ExitCode -eq 3010) { $installed = $true }
+            $driverUrl = 'https://storage.googleapis.com/compute-gpu-installation-us/windows/596.86_grid_win10_win11_server2022_server_2025_dch_64bit_international.exe'
+            $expectedHash = '4b926d9e8f6ba1f391da436a1724e1d104081d6ea6a9604c77738caa201a9627'
+            $driverExe = Join-Path $DownloadsDir 'nvidia_grid_vws_driver.exe'
+            Write-Info "Falling back to verified GCP GRID DCH installer: $driverUrl"
+            Invoke-WebRequest -UseBasicParsing -Uri $driverUrl -OutFile $driverExe -TimeoutSec 600
+            $actualHash = (Get-FileHash -Path $driverExe -Algorithm SHA256).Hash.ToLowerInvariant()
+            if ($actualHash -ne $expectedHash) {
+                Remove-Item -Path $driverExe -Force -ErrorAction SilentlyContinue
+                throw "GRID driver SHA256 mismatch: expected=$expectedHash actual=$actualHash"
             }
+            $proc = Start-Process -FilePath $driverExe -ArgumentList '/s', '/n' -Wait -PassThru
+            Write-Info "GRID DCH installer exited with code $($proc.ExitCode)"
+            if ($proc.ExitCode -eq 0 -or $proc.ExitCode -eq 3010) { $installed = $true }
+            Remove-Item -Path $driverExe -Force -ErrorAction SilentlyContinue
         } catch {
-            Write-WarnLine "Legacy GCS GRID bucket fallback failed: $($_.Exception.Message)"
+            Write-WarnLine "Verified GCP GRID DCH driver fallback failed: $($_.Exception.Message)"
         }
     }
 
@@ -544,7 +541,13 @@ $vkExtMap      = [ordered]@{
     VK_KHR_acceleration_structure        = $false
     VK_NV_cluster_acceleration_structure = $false
     VK_EXT_mesh_shader                   = $false
+    VK_NV_ray_tracing_invocation_reorder = $false
+    VK_EXT_opacity_micromap              = $false
+    VK_NV_ray_tracing_motion_blur        = $false
+    VK_NV_ray_tracing_linear_swept_spheres = $false
     VK_KHR_cooperative_matrix            = $false
+    VK_NV_cooperative_matrix2            = $false
+    VK_NV_cooperative_vector             = $false
     VK_KHR_synchronization2              = $false
     VK_EXT_descriptor_indexing           = $false
 }
@@ -630,6 +633,13 @@ $stepRtProbe = Invoke-LoggedStep -Name 'nomos_cli_rt_probe' -Exe $cargoExe `
     -LogFileName '06_nomos_rt_probe.log'
 [void]$steps.Add($stepRtProbe)
 
+$RtCompareOutDir = Join-Path $OutDir 'vulkan_rt_compare'
+New-Item -ItemType Directory -Force -Path $RtCompareOutDir | Out-Null
+$stepRtCompareHeavy = Invoke-LoggedStep -Name 'nomos_cli_rt_probe_compare_heavy' -Exe $cargoExe `
+    -Arguments @('run', '-p', 'nomos_cli', '--', 'rt-probe', '--pipeline', 'compare-heavy', '--out', $RtCompareOutDir) `
+    -LogFileName '06b_nomos_rt_probe_compare_heavy.log'
+[void]$steps.Add($stepRtCompareHeavy)
+
 # Offscreen Vulkan 1.4 HW RT + HUD smoke capture (--headless-rt works cleanly in headless SSH sessions)
 $stepPlayerSmoke = Invoke-LoggedStep -Name 'nomos_player_smoke_rt' -Exe $cargoExe `
     -Arguments @('run', '-p', 'nomos_player', '--', '--smoke-rt', '--headless-rt', '--capture-dir', $SmokeOutDir) `
@@ -639,6 +649,16 @@ if ($stepPlayerSmoke.exit_code -ne 0) {
     $stepPlayerSmoke.note = 'nomos_player --smoke-rt --headless-rt returned non-zero (see 07_nomos_player_smoke_rt.log).'
 }
 [void]$steps.Add($stepPlayerSmoke)
+
+$stepNetProbe = Invoke-LoggedStep -Name 'nomos_cli_net_probe' -Exe $cargoExe `
+    -Arguments @('run', '-p', 'nomos_cli', '--', 'net-probe') `
+    -LogFileName '08_nomos_net_probe.log'
+[void]$steps.Add($stepNetProbe)
+
+$stepCook = Invoke-LoggedStep -Name 'nomos_cli_cook' -Exe $cargoExe `
+    -Arguments @('run', '-p', 'nomos_cli', '--', 'cook') `
+    -LogFileName '09_nomos_cook.log'
+[void]$steps.Add($stepCook)
 
 # -----------------------------------------------------------------------------
 # Inventory Rendered PNG Artifacts & Emit Structured JSON Report
@@ -689,7 +709,10 @@ $requiredStepNames = @(
     'nomos_cli_parity',
     'nomos_cli_doctor',
     'nomos_cli_rt_probe',
-    'nomos_player_smoke_rt'
+    'nomos_cli_rt_probe_compare_heavy',
+    'nomos_player_smoke_rt',
+    'nomos_cli_net_probe',
+    'nomos_cli_cook'
 )
 
 $overallPassed = $true
@@ -709,9 +732,18 @@ foreach ($s in $steps) {
     }
 }
 
+$slLoadedLine = ''
+$slQueryLine  = ''
+$slDiagLine   = ''
+$activePipelineLine = ''
+if ($stepRtProbe.output_text -match '(?m)Streamline DLL Loaded / slInit\s*:\s*(.+)$') { $slLoadedLine = $Matches[1].Trim() }
+if ($stepRtProbe.output_text -match '(?m)Streamline Feature Query\s*:\s*(.+)$') { $slQueryLine = $Matches[1].Trim() }
+if ($stepRtProbe.output_text -match '(?m)Streamline Diagnostic\s*:\s*(.+)$') { $slDiagLine = $Matches[1].Trim() }
+if ($stepRtProbe.output_text -match '(?m)Active VulkanRtPipelineMode\s*:\s*(.+)$') { $activePipelineLine = $Matches[1].Trim() }
+
 $osInfo = Get-CimInstance Win32_OperatingSystem -ErrorAction SilentlyContinue
 $report = [ordered]@{
-    schema_version = '1.0'
+    schema_version = '1.1'
     timestamp_utc  = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
     host           = [ordered]@{
         hostname   = $env:COMPUTERNAME
@@ -743,6 +775,12 @@ $report = [ordered]@{
         directory_exists         = (Test-Path $StreamlineDir)
         dlls                     = $slDllStatus
         all_dlls_found           = $allSlDlls
+        runtime_probe            = [ordered]@{
+            dll_loaded_and_sl_init = $slLoadedLine
+            feature_query          = $slQueryLine
+            diagnostic             = $slDiagLine
+            active_pipeline_mode   = $activePipelineLine
+        }
     }
     parity         = [ordered]@{
         passed                     = ($stepParity.status -eq 'pass')
@@ -762,6 +800,14 @@ $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
 [System.IO.File]::WriteAllText($ReportPath, $jsonText, $utf8NoBom)
 
 Write-Info "Wrote report: $ReportPath"
+$bundleZip = Join-Path $env:USERPROFILE 'nomos_out.zip'
+try {
+    if (Test-Path $bundleZip) { Remove-Item -Force $bundleZip }
+    Compress-Archive -Path (Join-Path $OutDir '*') -DestinationPath $bundleZip -Force
+    Write-Info "Packaged verification artifacts into $bundleZip"
+} catch {
+    Write-WarnLine "Compress-Archive failed: $($_.Exception.Message)"
+}
 Write-Info "Overall required verification passed: $overallPassed"
 
 if ($overallPassed) {

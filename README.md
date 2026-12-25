@@ -212,28 +212,31 @@ cargo run -p nomos_player -- --smoke-rt   # 输出 05_qinghe_vulkan_hw_rt.png �
 
 - **零本地独显 / 零 GCP 配额**：在 Google Colab 中选择 **`Runtime -> Change runtime type -> T4 GPU (Free)`** 或 **`L4 GPU (Pro)`**（**切勿选择 A100/H100**，数据中心算力卡无物理 RT Core），点击 **`Run all`** 即可自动修复 Colab NVIDIA Vulkan ICD、编译 Nomos 并在真实 NVIDIA RT Core 上执行 `vulkan_hw_rt`、`nomos doctor`（13/13 实机 GPU）、`nomos parity`（`46a045403b2a0132...`）、`nomos rt-probe` 与 `nomos_player --smoke-rt --headless-rt`，并直接在网页内联展示全部 5 张硬件光追对比成片（详见 [`tools/gcp_windows_gpu/README.md`](./tools/gcp_windows_gpu/README.md)）。
 
-### 3.5 多平台物理 GPU 实测基准（Apple M4 / NVIDIA T4 / NVIDIA L4）
+### 3.5 多平台物理 GPU 实测基准（Apple M4 / NVIDIA T4 / Linux & Windows NVIDIA L4）
 
 以下全部数据均在真实物理 GPU 硬件上实测采集（`nomos rt-probe --pipeline compare-heavy` / `nomos doctor`），零模拟器伪造：
 
-| 物理 GPU 硬件 | 架构 / 驱动 / API | 关键硬件特性探针 | 640×360 3-Pass 总耗时 / 降噪幅度 |
+| 物理 GPU 硬件 | OS / 架构 / 驱动 / API | 关键硬件特性探针 | 640×360 3-Pass 总耗时 / 降噪幅度 |
 | :--- | :--- | :--- | :--- |
-| **Apple M4** | Apple Silicon / Metal 4 | `supportsRaytracing=true`, `MTLFXTemporalDenoisedScaler`, `Metal4FX=true` | `160x90` 探针方差 `-91.4%` (`0.000442 -> 0.000038`) |
-| **NVIDIA Tesla T4** | Turing / Vulkan 1.4 | `RayQuery=true`, `AS=true`, `SER hint=0`（无硬件 SER） | 6/6 基础探针 PASS，`cut=0.00%` |
-| **NVIDIA L4** (`0x27B8`, 22.5 GB) | Ada Lovelace / Driver `580.82.07` / Vulkan `1.4.312` | **`CLAS=true` (`256v/256t`), `Mesh=true` (`256v/256p`), `SER=true` (`hint=1`), `OMM=true`, `MotionBlur=true`, `CoopMat=true`, `CoopMat2=true`, `CoopVec=true`** | **`rayquery` `0.153ms` / `clas` `0.153ms` / `mesh-hybrid` `0.159ms` / `mesh-clas` `0.158ms` / `ser` `0.195ms` / `ser-clas` `0.195ms`（方差 `-94.1%`，`MAD <= 0.05/255`）** |
+| **Apple M4** | macOS ARM64 / Metal 4 | `supportsRaytracing=true`, `MTLFXTemporalDenoisedScaler`, `Metal4FX=true` | `160x90` 探针方差 `-91.4%` (`0.000442 -> 0.000038`) |
+| **NVIDIA Tesla T4** | Linux x86_64 / Turing / Vulkan 1.4 | `RayQuery=true`, `AS=true`, `SER hint=0`（无硬件 SER） | 6/6 基础探针 PASS，`cut=0.00%` |
+| **NVIDIA L4** (`0x27B8`, 22.5 GB) | Linux x86_64 / Driver `580.82.07` / Vulkan `1.4.312` | **`CLAS=true` (`256v/256t`), `Mesh=true` (`256v/256p`), `SER=true` (`hint=1`), `OMM=true`, `MotionBlur=true`, `CoopMat=true`, `CoopMat2=true`, `CoopVec=true`** | **`rayquery` `0.153ms` / `clas` `0.153ms` / `mesh-hybrid` `0.159ms` / `mesh-clas` `0.158ms` / `ser` `0.195ms` / `ser-clas` `0.195ms`（方差 `-94.1%`，`MAD <= 0.05/255`）** |
+| **NVIDIA L4** (`0x27B8`, `23034 MiB`) | **Windows Server 2022 (`10.0.20348`)** / Driver `596.86` GRID DCH / Vulkan **`1.4.329`** | **12/13 前沿扩展 `true`（仅 LSS `false`）+ NVIDIA Streamline `v2.14.16` 实机加载 `sl.interposer.dll`（`slInit=true, core7=true, DLSS_RR/SR/FG=true/true/true`, 16 DLLs）** | **`rayquery` `0.147ms` / `clas` `0.148ms` / `mesh-hybrid` `0.193ms` / `mesh-clas` `0.636ms` / `ser` `1.483ms` / `ser-clas` `1.498ms`（方差 `-94.1%`，`MAD <= 0.05/255`，`cut=0.81–0.82%`）** |
 
-**NVIDIA L4 — Suite C `2560×1440 (1440p)` 重负载交叉基准（`32,768t` 起伏地形 + `256` 材质柱 / `16` 材质，`de3639d`）**：
+**NVIDIA L4 — Suite C `2560×1440 (1440p)` 重负载交叉基准（`32,768t` 起伏地形 + `256` 材质柱 / `16` 材质，`de3639d` / `57af558`）**：
 
-| 管线模式 | 单簇 BLAS (`77ae1cc`) | Multi-Cluster BLAS (`1e0aef1`) | **2D Hilbert 空间聚类 CLAS (`de3639d`)** | 较单簇总提速 | `MAD` vs RQ |
-| :--- | :---: | :---: | :---: | :---: | :---: |
-| **`rayquery`** (基线) | — | `7.276 / 14.789 ms` (68 fps) | **`8.510 / 14.411 ms` (69 fps)** | — | `0.00/255` |
-| **`clas`** (`85t/255v`) | `26.035 / 35.815 ms` (28 fps) | `18.245 / 27.800 ms` (36 fps) | **`14.966 / 24.521 ms` (41 fps)** | **Pass-1 `-42.5%` / FPS `+46%`**（反超 `ser` 与 `mesh-hybrid`！） | `0.00/255` |
-| **`ser`** (HitObject 重排) | `16.03 ms` | `16.392 / 25.481 ms` (39 fps) | **`16.357 / 25.434 ms` (39 fps)** | — | `0.00/255` |
-| **`ser-clas`** (SER + CLAS) | `29.445 / 39.252 ms` (25 fps) | `21.593 / 30.635 ms` (33 fps) | **`18.135 / 27.223 ms` (37 fps)** | **Pass-1 `-38.4%` / FPS `+48%`** | `0.00/255` |
-| **`mesh-clas`** (Mesh + CLAS) | `27.266 / 37.364 ms` (27 fps) | `21.800 / 31.695 ms` (32 fps) | **`19.924 / 29.780 ms` (34 fps)** | **Pass-1 `-26.9%` / FPS `+26%`**（追平 `mesh-hybrid`！） | `0.09/255` |
-| **`mesh-hybrid`** (Mesh + RQ) | `19.98 ms` | `19.981 ms` (34 fps) | **`19.990 / 29.837 ms` (34 fps)** | — | `0.09/255` |
+| 管线模式 | 单簇 BLAS (`77ae1cc`) | Multi-Cluster BLAS (`1e0aef1`) | **Linux 2D Hilbert CLAS (`de3639d`)** | **Windows 2022 `596.86` Hilbert CLAS (`57af558`)** | 较单簇总提速 | `MAD` vs RQ |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`rayquery`** (基线) | — | `7.276 / 14.789 ms` (68 fps) | **`8.510 / 14.411 ms` (69 fps)** | `12.719 / 22.125 ms` (45 fps) | — | `0.00/255` |
+| **`clas`** (`85t/255v`) | `26.035 / 35.815 ms` (28 fps) | `18.245 / 27.800 ms` (36 fps) | **`14.966 / 24.521 ms` (41 fps)** | **`15.013 / 24.436 ms` (41 fps)** | **Pass-1 `-42.5%` / FPS `+46%`**（双端一致） | `0.00/255` |
+| **`ser`** (HitObject 重排) | `16.03 ms` | `16.392 / 25.481 ms` (39 fps) | `16.357 / 25.434 ms` (39 fps) | **`15.811 / 25.275 ms` (40 fps)** | — | `0.00/255` |
+| **`ser-clas`** (SER + CLAS) | `29.445 / 39.252 ms` (25 fps) | `21.593 / 30.635 ms` (33 fps) | **`18.135 / 27.223 ms` (37 fps)** | **`17.931 / 27.405 ms` (36 fps)** | **Pass-1 `-38.4%` / FPS `+48%`** | `0.00/255` |
+| **`mesh-clas`** (Mesh + CLAS) | `27.266 / 37.364 ms` (27 fps) | `21.800 / 31.695 ms` (32 fps) | **`19.924 / 29.780 ms` (34 fps)** | **`20.026 / 29.775 ms` (34 fps)** | **Pass-1 `-26.9%` / FPS `+26%`**（追平 `mesh-hybrid`） | `0.09/255` |
+| **`mesh-hybrid`** (Mesh + RQ) | `19.98 ms` | `19.981 ms` (34 fps) | `19.990 / 29.837 ms` (34 fps) | `20.043 / 29.785 ms` (34 fps) | — | `0.09/255` |
 
-> **关键几何实证**：将 `128×128`（`0.36m` 格距）地形由行优先扫描线升级为 **连续 2D Hilbert 空间填充曲线（`generate_morton_subdivided_grid_mesh`）** 后，85 三角形 CLAS 簇的最大 AABB XZ 周长从 **`46.80m -> 6.84m`（缩小 `6.84×`）**、平均周长从 **`25.93m -> 5.82m`（缩小 `4.46×`）**，TLAS 实例数从 `642 -> 257`。
+> **关键几何与跨端实证**：
+> - 将 `128×128`（`0.36m` 格距）地形由行优先扫描线升级为 **连续 2D Hilbert 空间填充曲线（`generate_morton_subdivided_grid_mesh`）** 后，85 三角形 CLAS 簇的最大 AABB XZ 周长从 **`46.80m -> 6.84m`（缩小 `6.84×`）**、平均周长从 **`25.93m -> 5.82m`（缩小 `4.46×`）**，TLAS 实例数从 `642 -> 257`。
+> - **Windows Server 2022 真机全栈闭环（`57af558`）**：`11/11` 项步骤全通，**`nomos parity` 与 macOS ARM64 / Linux x86_64 / WASM32 比特级一致（`46a045403b2a01321a963cdd8059826a5298e790245510e7d40b8f83cdc6c708`）**、**Winsock Loopback UDP `net-probe` 比特级一致（`sim_blake3=28ab2ff1f0d48930`, `wire=0 ram=0`）**、`nomos doctor` **`13/13 PASS`**、`nomos cook` **`2.538 MiB`**、且 **`nomos_player --smoke-rt --headless-rt`** 与 **`rt-probe`** 均实机加载 **`C:\nomos_sdk\streamline\sl.interposer.dll` (`v2.14.16`, `core7=true, DLSS_RR/SR/FG=true/true/true`)**；1440p `clas`/`ser`/`ser-clas`/`mesh-clas`/`mesh-hybrid` 在 Linux 与 Windows 双端耗时几乎完全重合（偏差 `<0.6ms`）。
 
 ### 4. 一键 GCP Windows NVIDIA RTX GPU 自动化真机验收（自动销毁零泄露）
 
