@@ -25,7 +25,7 @@
 | **Phase 2** | M4–M6 | **DELIVERED** | macOS Metal 4/3 微多边形与内联光追管线（`64v/124t` Meshlets + `LockBorder` + `30m` 簇 BLAS + `ASTC SVT` 环形池 + `MTLResidencySet` + `Compute + Inline RayQuery` `ReSTIR DI / 1–2 跳 PT` + `WorldSpaceSpatialHashSh` + `<=64MB` Tier-S `NRC` + 屋顶剖面 `0.0` 日光漏光 + 6-Buffer `TemporalReconstructionBridge` / `MetalFX Unified Denoiser`）及 `<25MB` 同源 WebGPU 蒸馏器（`nomos cook`）。 |
 | **Phase 3** | M7–M9 | **DELIVERED** | Windows **Vulkan 1.4** 旗舰轨道（`VK_KHR_ray_query`、`VK_EXT_descriptor_buffer`、`VK_EXT_mesh_shader`、`VK_NV_cluster_acceleration_structure` `CLAS`、`VK_KHR_synchronization2`、SPIR-V `0x07230203` 校验、`DLSS 4 RR + MFG` / `NRD ReBLUR + FSR 4`）、Steam Audio 声学遮挡衍射接口、以及 `120ms RTT + 3% 丢包` 弱网双人联机靶场（Jolt 回滚、250ms 延迟补偿、隔墙 `0` 坐标泄露防 DMA 透视 AOI、中途秒进快照、`T+30` 原子补丁与 `DeterministicReplay` 比特级回放，`nomos net-range`）。 |
 | **Phase 4** | M10–M12 | **DELIVERED** | 2026 神经符号 3D 资产契约 `asset_spec.ron`（`validate_asset_spec`）、3 阶段无头审片室质检门禁 `StudioQcGate`（微米水密/Socket 合约、8 方位极端姿态蒙皮拉伸检查、3 光照掠射角 PBR 转盘与 `studio_qc_turntable.png` 输出，`nomos qc`），以及 2 号跨视角标杆卡带 `cartridge_fps_showcase`。 |
-| **Phase 5** | M13–M15 | **DELIVERED** | 服务端权威运行期 AI 导演（DeepMind `CaMeL` 四闸防注入、`<15MB` 三层因果记忆账本、`<15ms` `nomos_nav` 页式 CoW 验毒 + `0ms` 离线降级、五档显存仲裁 `1 Token/帧 <= 1.5ms`）、非阻塞可选增益插件（`>=100m` 天际线 `Relightable 2DGS` + 代理底网、Tier-S `NTC` / `Neural Materials` 在 8GB/WebGPU/移动端硬锁 `0 MB`）、流式防坠落 `StreamingChunkManager`、存档 `v1 -> v3` 链式迁移器、`TimeTravelRecorder` 比特级回溯、`12/12` `nomos doctor` 全栈自检与开源 `SKILL.md` 开发者生态。 |
+| **Phase 5** | M13–M15 | **DELIVERED** | 服务端权威运行期 AI 导演（DeepMind `CaMeL` 四闸防注入、`<15MB` 三层因果记忆账本、`<15ms` `nomos_nav` 页式 CoW 验毒 + `0ms` 离线降级、五档显存仲裁 `1 Token/帧 <= 1.5ms`）、非阻塞可选增益插件（`>=100m` 天际线 `Relightable 2DGS` + 代理底网、Tier-S `NTC` / `Neural Materials` 在 8GB/WebGPU/移动端硬锁 `0 MB`）、流式防坠落 `StreamingChunkManager`、存档 `v1 -> v3` 链式迁移器、`TimeTravelRecorder` 比特级回溯、**实时 Living-World (`F6–F9`) + 三关《清河寨：1122》战役 (`M01–M03`) + 真实 OS Loopback UDP 联机 (`nomos net-probe`) + `13/13` `nomos doctor` 全栈自检与开源 `SKILL.md` 开发者生态**。 |
 
 ---
 
@@ -51,8 +51,8 @@
 | 14 | **`nomos_nav`** | `crates/nomos_nav` | 运行支柱 | 必过 | 确定性体素导航网格、`DynamicTileCache`（`<2ms` 动态障碍）、人群避障及 `<15ms` 页式 CoW 走廊连通性验毒沙箱。 |
 | 15 | **`nomos_save`** | `crates/nomos_save` | 运行支柱 | 必过 | `StreamingChunkManager` 防坠落 `PhysicsReadinessGate`、`SaveMigrationRegistry`（BLAKE3 校验 + `v1 -> v3` 链式迁移）与 `TimeTravelRecorder` 比特级时间旅行调试器。 |
 | 16 | **`nomos_mcp`** | `crates/nomos_mcp` | AI 视觉接地 | Host | 4 合 1 `3D-SoM`（`inspect_scene`）、`UI-SoM`（`inspect_ui`）、空格暂停射线框选锚点桥与 3 阶段无头审片室 `StudioQcGate`（`studio_qc_turntable.png`）。 |
-| 17 | **`nomos_cli`** | `crates/nomos_cli` | 统一 CLI | Host | 二进制 `nomos`：整合 `doctor`（13 项自检）、`info`、`resolve`、`parity`、`dev`、`inspect`、`play`（原生 Metal/Vulkan 交互沙盒，支持 `--rt` / `T` 实时光追切换）、`rt-probe`（Metal 4 / Vulkan 1.4 硬件光追与降噪诊断）、`cook`、`serve`（本地 WebGPU 静态服务器）、`qc`、`net-range`。 |
-| C1 | **`cartridge_tactical_stealth`** | `cartridges/tactical_stealth` | 标杆卡带 #1 | 必过 | 《清河寨：1122》：宋代清河驿夜袭关系空间场景、视野互锁图、屋顶剖面双掩码、L2 弹药守恒律与 64x 蒙特卡洛关卡定级。 |
+| 17 | **`nomos_cli`** | `crates/nomos_cli` | 统一 CLI | Host | 二进制 `nomos`：整合 `doctor`（13 项自检）、`info`、`resolve`、`parity`、`dev`、`inspect`、`play`（原生 Metal/Vulkan 交互沙盒，支持 `--rt` / `T` 实时光追切换）、`rt-probe`（Metal 4 / Vulkan 1.4 六模式硬件光追与降噪基准）、`cook`、`serve`（本地 WebGPU 静态服务器）、`qc`、`net-range`、`net-probe`（真实 OS Loopback UDP 联机验证）。 |
+| C1 | **`cartridge_tactical_stealth`** | `cartridges/tactical_stealth` | 标杆卡带 #1 | 必过 | 《清河寨：1122》完整三关战役（`m01_qinghe_relay` / `m02_watchtower_ambush` / `m03_granary_extraction`）：宋代飞檐/斗拱/正脊/石柱关系空间场景、视野互锁图、屋顶剖面双掩码、`CampaignState` 跨关 L2 弹药守恒（`30->29->28->27`）、4D 时空 A* 与 64x 蒙特卡洛定级。 |
 | C2 | **`cartridge_fps_showcase`** | `cartridges/fps_showcase` | 标杆卡带 #2 | 必过 | 跨视角通用性切片：5,000km LWC 10cm 贴脸枪械检视（`asset_spec.ron`）、52 表情 `.timeline.ron` 对话过场、四足战马奔跑（`MotionMatching` + KCC + 弹簧臂 + 表现域 `SpringBoneChain`）与 `.ui.ron` HUD。 |
 
 > 另含独立交叉编译 WASM32 访客模块 `tools/wasm_web_guest`（零宿主导入浏览器可玩运行时：清河寨 M01 + 5,000km FPS + 千帧对拍，供 `nomos cook` 优先自动挂载）与 `tools/wasm_parity_guest`（千帧对拍探针，供 `nomos parity` 与 `nomos cook` 兜底挂载）。
@@ -75,6 +75,7 @@
 | **`nomos serve`** | `cargo run -p nomos_cli -- serve [--dir <dir>] [--host <addr>] [--port <port>] [--open]` | 启动纯 Rust 零 `unsafe` 本地静态 WebGPU 服务器（默认 `http://127.0.0.1:8080/` 服务 `target/nomos_web_dist`），自动输出 `application/wasm` MIME 与 `COOP`/`COEP` 响应头，支持 Chrome/Safari 并行拉取及 `--open` 一键打开浏览器。 |
 | **`nomos qc`** | `cargo run -p nomos_cli -- qc [--out <dir>]` | 运行 3 阶段无头审片室 `StudioQcGate` 自测，输出 Stage 1 水密/微米/Socket、Stage 2 8 相机极端姿态拉伸、Stage 3 3 光照掠射角 PBR 与 `target/nomos_preview/studio_qc/studio_qc_turntable.png`。 |
 | **`nomos net-range`** | `cargo run -p nomos_cli -- net-range` | 同步运行 `120ms RTT + 3% 丢包` 双人联机靶场（回滚/250ms 延迟补偿/零隔墙泄露/`T+30`/回放）与 DeepMind `CaMeL` 四闸安全+五档显存审计。 |
+| **`nomos net-probe`** | `cargo run -p nomos_cli -- net-probe` | 运行真实 OS Loopback `UdpSocket` `NMN2 v2` 二进制分帧（`<=1400B` MTU、4B BLAKE3 防篡改）、防透视电报级/内存级零坐标泄露（扫描 ASCII 与 8B LE 微米字节）、中途分片秒进与 `T+30` 权威激活验证。 |
 
 ---
 
@@ -88,12 +89,18 @@ Nomos 提供两条零 `unsafe`（`winit 0.30` + `wgpu` Metal 交换链 + GPU Alp
 # 默认启动《清河寨：1122》Mission 01 实时战术潜行（20Hz 权威步进 + 60fps Metal + 墙体裁剪 3D 视野锥）
 cargo run -p nomos_player
 
+# 指定战役关卡（M01 清河驿夜袭 / M02 望楼伏击 / M03 粮仓撤离，每关 <2.1 MiB WebGPU 可蒸馏且 3D-SoM 0 异常）
+cargo run -p nomos_player -- --mission 2
+cargo run -p nomos_player -- --mission 3
+
 # 启动 5,000 km LWC 跨视角技术切片（10cm 贴脸枪械检视 + Tab 切换四足战马奔跑）
 cargo run -p nomos_player -- --cartridge fps
 
-# 可选窗口分辨率与全自动 4 阶段原生实窗冒烟验收（输出 target/nomos_preview/window_smoke/01..04*.png）
+# 可选窗口分辨率与三大无头/实窗自动化冒烟验收
 cargo run -p nomos_player -- --size 1280x720
 cargo run -p nomos_player -- --smoke-window [--capture-dir target/nomos_preview/window_smoke]
+cargo run -p nomos_player -- --smoke-living-world   # 验证 F6/F7 v1->v3 存档、F8 回溯、F9 CaMeL T+30 动态掩体（4 PNG）
+cargo run -p nomos_player -- --smoke-campaign       # 验证 M01->M02->M03 连贯通关与弹药守恒 30->27 + 剖面（4 PNG）
 ```
 
 ### 2. 通用引擎交互沙盒：`nomos play`（`crates/nomos_cli`，零卡带反向依赖）
@@ -122,6 +129,10 @@ cargo run -p nomos_cli -- play --smoke-window [--capture-dir target/nomos_previe
 | **右键拖拽 / 方向键 / 滚轮（`=`/`-`）** | 通用 | 旋转相机偏航与俯仰角、平滑缩放战术/越肩臂长距离 |
 | **`Space` + 左键点击** | 通用 | **暂停仿真并进入 Director `3D-SoM` 射线框选模式**：左键点击任意 3D 实体即金色高亮 + 悬浮棱标，并写入 `target/nomos_preview/director_anchor.json` |
 | **`I`** | 通用 | 运行期一键捕获当前视角 4 合 1 `3D-SoM` 诊断包至 `target/nomos_preview/som/` |
+| **`F6` / `F7`** | `nomos_player` | **BLAKE3 存档与跨版本迁移**：`F6` 封装并保存 v3 存档；`F7` 验证摘要并透明执行 `v1 -> v2 -> v3` 链式迁移与比特级状态恢复 |
+| **`F8`** | `nomos_player` | **Time-Travel 确定性时间回溯**：从 `TimeTravelRecorder` 关键帧+输入流精确回溯 60 Tick（3.0s），通过逐帧 BLAKE3 校验并支持立即分支续玩 |
+| **`F9`** | `nomos_player` | **CaMeL 四闸运行期 AI 导演**：通过 `<15ms` `nomos_nav` CoW 验毒提案 `T+30` 动态掩体（显示 cyan 预告框与 `AI:T-xx` 倒计时），于 `T+30` 原子生效并实时裁剪视野锥 |
+| **`[` / `]` / `N`** | `nomos_player` | **三关战役切换与推进**：`[`/`]` 切换 `M01 -> M02 -> M03`；目标完成后按 `N` 携带守恒弹药（`30->29->28->27`）进入下一关 |
 | **`F12`** | 通用 | 保存当前 3D + HUD 合成帧 PNG 截图 |
 | **`Esc`** | 通用 | 干净退出原生交互窗口 |
 
@@ -200,6 +211,29 @@ cargo run -p nomos_player -- --smoke-rt   # 输出 05_qinghe_vulkan_hw_rt.png �
 直接打开链接：<https://colab.research.google.com/github/tripplemay/nomos/blob/main/tools/gcp_windows_gpu/colab_nvidia_vulkan_rt.ipynb>
 
 - **零本地独显 / 零 GCP 配额**：在 Google Colab 中选择 **`Runtime -> Change runtime type -> T4 GPU (Free)`** 或 **`L4 GPU (Pro)`**（**切勿选择 A100/H100**，数据中心算力卡无物理 RT Core），点击 **`Run all`** 即可自动修复 Colab NVIDIA Vulkan ICD、编译 Nomos 并在真实 NVIDIA RT Core 上执行 `vulkan_hw_rt`、`nomos doctor`（13/13 实机 GPU）、`nomos parity`（`46a045403b2a0132...`）、`nomos rt-probe` 与 `nomos_player --smoke-rt --headless-rt`，并直接在网页内联展示全部 5 张硬件光追对比成片（详见 [`tools/gcp_windows_gpu/README.md`](./tools/gcp_windows_gpu/README.md)）。
+
+### 3.5 多平台物理 GPU 实测基准（Apple M4 / NVIDIA T4 / NVIDIA L4）
+
+以下全部数据均在真实物理 GPU 硬件上实测采集（`nomos rt-probe --pipeline compare-heavy` / `nomos doctor`），零模拟器伪造：
+
+| 物理 GPU 硬件 | 架构 / 驱动 / API | 关键硬件特性探针 | 640×360 3-Pass 总耗时 / 降噪幅度 |
+| :--- | :--- | :--- | :--- |
+| **Apple M4** | Apple Silicon / Metal 4 | `supportsRaytracing=true`, `MTLFXTemporalDenoisedScaler`, `Metal4FX=true` | `160x90` 探针方差 `-91.4%` (`0.000442 -> 0.000038`) |
+| **NVIDIA Tesla T4** | Turing / Vulkan 1.4 | `RayQuery=true`, `AS=true`, `SER hint=0`（无硬件 SER） | 6/6 基础探针 PASS，`cut=0.00%` |
+| **NVIDIA L4** (`0x27B8`, 22.5 GB) | Ada Lovelace / Driver `580.82.07` / Vulkan `1.4.312` | **`CLAS=true` (`256v/256t`), `Mesh=true` (`256v/256p`), `SER=true` (`hint=1`), `OMM=true`, `MotionBlur=true`, `CoopMat=true`, `CoopMat2=true`, `CoopVec=true`** | **`rayquery` `0.153ms` / `clas` `0.153ms` / `mesh-hybrid` `0.159ms` / `mesh-clas` `0.158ms` / `ser` `0.195ms` / `ser-clas` `0.195ms`（方差 `-94.1%`，`MAD <= 0.05/255`）** |
+
+**NVIDIA L4 — Suite C `2560×1440 (1440p)` 重负载交叉基准（`32,768t` 起伏地形 + `256` 材质柱 / `16` 材质，`de3639d`）**：
+
+| 管线模式 | 单簇 BLAS (`77ae1cc`) | Multi-Cluster BLAS (`1e0aef1`) | **2D Hilbert 空间聚类 CLAS (`de3639d`)** | 较单簇总提速 | `MAD` vs RQ |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| **`rayquery`** (基线) | — | `7.276 / 14.789 ms` (68 fps) | **`8.510 / 14.411 ms` (69 fps)** | — | `0.00/255` |
+| **`clas`** (`85t/255v`) | `26.035 / 35.815 ms` (28 fps) | `18.245 / 27.800 ms` (36 fps) | **`14.966 / 24.521 ms` (41 fps)** | **Pass-1 `-42.5%` / FPS `+46%`**（反超 `ser` 与 `mesh-hybrid`！） | `0.00/255` |
+| **`ser`** (HitObject 重排) | `16.03 ms` | `16.392 / 25.481 ms` (39 fps) | **`16.357 / 25.434 ms` (39 fps)** | — | `0.00/255` |
+| **`ser-clas`** (SER + CLAS) | `29.445 / 39.252 ms` (25 fps) | `21.593 / 30.635 ms` (33 fps) | **`18.135 / 27.223 ms` (37 fps)** | **Pass-1 `-38.4%` / FPS `+48%`** | `0.00/255` |
+| **`mesh-clas`** (Mesh + CLAS) | `27.266 / 37.364 ms` (27 fps) | `21.800 / 31.695 ms` (32 fps) | **`19.924 / 29.780 ms` (34 fps)** | **Pass-1 `-26.9%` / FPS `+26%`**（追平 `mesh-hybrid`！） | `0.09/255` |
+| **`mesh-hybrid`** (Mesh + RQ) | `19.98 ms` | `19.981 ms` (34 fps) | **`19.990 / 29.837 ms` (34 fps)** | — | `0.09/255` |
+
+> **关键几何实证**：将 `128×128`（`0.36m` 格距）地形由行优先扫描线升级为 **连续 2D Hilbert 空间填充曲线（`generate_morton_subdivided_grid_mesh`）** 后，85 三角形 CLAS 簇的最大 AABB XZ 周长从 **`46.80m -> 6.84m`（缩小 `6.84×`）**、平均周长从 **`25.93m -> 5.82m`（缩小 `4.46×`）**，TLAS 实例数从 `642 -> 257`。
 
 ### 4. 一键 GCP Windows NVIDIA RTX GPU 自动化真机验收（自动销毁零泄露）
 
@@ -326,10 +360,15 @@ cargo run -p nomos_cli -- qc
 # 120ms/3% 弱网双人联机靶场 + DeepMind CaMeL 运行期 AI 导演安全审计
 cargo run -p nomos_cli -- net-range
 
-# macOS 原生 Metal 实窗自动化冒烟验收（通用沙盒 + 可玩卡带光栅/硬件光追双模式）
+# 真实 OS Loopback UDP NMN2 v2 分帧联机与 Wire/RAM 防透视审计
+cargo run -p nomos_cli -- net-probe
+
+# 原生实窗 / 无头自动化冒烟验收（光栅 + 硬件光追 + Living-World F6-F9 + 三关战役 M01-M03）
 cargo run -p nomos_cli -- play --smoke-window
 cargo run -p nomos_player -- --smoke-window
 cargo run -p nomos_player -- --smoke-rt
+cargo run -p nomos_player -- --smoke-living-world
+cargo run -p nomos_player -- --smoke-campaign
 ```
 
 ---
