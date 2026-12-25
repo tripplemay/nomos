@@ -789,7 +789,7 @@ mod vulkan_probe {
         )
     }
 
-    #[allow(clippy::disallowed_methods)]
+    #[allow(clippy::disallowed_types, clippy::disallowed_methods)]
     fn run_compare_all(
         rt: &mut VulkanRayTracingBackend,
         shader: &nomos_rhi::CompiledVulkanHwRtShaders,
