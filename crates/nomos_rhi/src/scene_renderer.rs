@@ -18,6 +18,9 @@ use crate::{RenderResourceState, RhiBackendTrack, RhiError};
 /// Shared twilight clear color across Metal and WebGPU tracks (`Rgba8Unorm`).
 pub const CLEAR_COLOR_RGBA: [f64; 4] = [0.055, 0.075, 0.125, 1.0];
 
+/// Number of vertices in the built-in unit cube stored at the front of [`SceneRenderSnapshot::vertices`].
+pub const UNIT_CUBE_VERTEX_COUNT: u32 = 36;
+
 /// Vertex-pulled geometry record matching `shaders/pbr_basic.slang` (`32` bytes).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]
@@ -45,10 +48,40 @@ pub struct DrawUniforms {
     pub metallic_roughness_mat_id: [f32; 4],
 }
 
-/// Single rendered draw command in camera-relative meters.
+/// Single rendered unit-cube draw command in camera-relative meters.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SceneDrawItem {
     pub uniforms: DrawUniforms,
+}
+
+/// Custom mesh draw command referencing a vertex sub-range inside [`SceneRenderSnapshot::vertices`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CustomDrawItem {
+    pub uniforms: DrawUniforms,
+    pub vertex_start: u32,
+    pub vertex_count: u32,
+}
+
+/// Camera-relative view specification (`WorldPos` in micrometers + deterministic clip planes).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SceneCameraView {
+    pub origin: WorldPos,
+    pub target: WorldPos,
+    pub fov_y_rad: f32,
+    pub z_near: f32,
+    pub z_far: f32,
+}
+
+impl Default for SceneCameraView {
+    fn default() -> Self {
+        Self {
+            origin: WorldPos::from_micrometers(18 * MICROMETERS_PER_METER, 14 * MICROMETERS_PER_METER, 14 * MICROMETERS_PER_METER),
+            target: WorldPos::from_micrometers(0, 2 * MICROMETERS_PER_METER, -12 * MICROMETERS_PER_METER),
+            fov_y_rad: 0.85,
+            z_near: 0.05,
+            z_far: 250.0,
+        }
+    }
 }
 
 /// Platform-agnostic frame submission consumed verbatim by Metal and WebGPU backends.
@@ -61,6 +94,7 @@ pub struct SceneRenderSnapshot {
     pub albedo_rgba8: Vec<u8>,
     pub albedo_size: u32,
     pub draws: Vec<SceneDrawItem>,
+    pub custom_draws: Vec<CustomDrawItem>,
     pub render_graph: CompiledRenderGraph,
 }
 
@@ -381,79 +415,146 @@ fn build_forward_render_graph(width: u32, height: u32, albedo_size: u32) -> Comp
         .expect("default whitebox RenderGraph compiles cleanly")
 }
 
+fn build_frame_uniforms(camera: SceneCameraView, width: u32, height: u32) -> FrameUniforms {
+    let target_rel = camera.target.camera_relative_meters_f32(camera.origin);
+    let forward = normalize_det(target_rel);
+    let up = if forward.cross(Vec3::Y).length_squared() > 1e-6 { Vec3::Y } else { Vec3::Z };
+    let view = look_at_rh_deterministic(Vec3::ZERO, target_rel, up);
+    let z_near = camera.z_near.max(1e-4);
+    let proj = perspective_rh_zero_to_one(camera.fov_y_rad, (width.max(1) as f32) / (height.max(1) as f32), z_near, camera.z_far.max(z_near + 0.1));
+    let sun_dir = normalize_det(Vec3::new(0.55, 0.72, 0.42));
+    FrameUniforms {
+        view_proj: (proj * view).to_cols_array_2d(),
+        sun_dir_intensity: [sun_dir.x, sun_dir.y, sun_dir.z, 3.2],
+        sun_color: [1.0, 0.89, 0.74, 0.95],
+        camera_pos_rel: [0.0, 0.0, 0.0, 1.0],
+    }
+}
+
 impl SceneRenderSnapshot {
-    /// Builds a camera-relative PBR snapshot strictly using `WorldPos::camera_relative_transform_f32`.
-    pub fn from_resolved_scene(lockfile: &ResolvedSceneLockfile, width: u32, height: u32) -> Self {
-        let camera_origin = WorldPos::from_meters_i64(18, 14, 14).expect("camera origin");
-        let target_world = WorldPos::from_meters_i64(0, 2, -12).expect("camera target");
-        let target_rel = target_world.camera_relative_meters_f32(camera_origin);
-
-        let view = look_at_rh_deterministic(Vec3::ZERO, target_rel, Vec3::Y);
-        let aspect = (width as f32) / (height.max(1) as f32);
-        let proj = perspective_rh_zero_to_one(0.85, aspect, 0.2, 200.0);
-        let view_proj = proj * view;
-
-        let sun_dir = normalize_det(Vec3::new(0.55, 0.72, 0.42));
-        let frame_uniforms = FrameUniforms {
-            view_proj: view_proj.to_cols_array_2d(),
-            sun_dir_intensity: [sun_dir.x, sun_dir.y, sun_dir.z, 3.2],
-            sun_color: [1.0, 0.89, 0.74, 0.95],
-            camera_pos_rel: [0.0, 0.0, 0.0, 1.0],
-        };
-
-        let mut draws = Vec::with_capacity(lockfile.entities.len() + 1);
-
-        // Courtyard ground plane anchored via WorldPos::camera_relative_transform_f32.
-        let ground_world = WorldPos::from_micrometers(0, -100_000, -10 * MICROMETERS_PER_METER);
-        let ground_tf = ground_world.camera_relative_transform_f32(camera_origin, 0, 0);
-        let ground_model = ground_tf * Mat4::from_scale(Vec3::new(42.0, 0.2, 42.0));
-        draws.push(SceneDrawItem {
-            uniforms: DrawUniforms {
-                model: ground_model.to_cols_array_2d(),
-                base_color: [0.24, 0.25, 0.23, 1.0],
-                metallic_roughness_mat_id: [0.0, 0.95, 0.55, 0.0],
-            },
-        });
-
-        for rec in &lockfile.entities {
-            let size = rec.bounds_um.size_um();
-            let sx = (size[0].max(100_000) as f64 / 1_000_000.0) as f32;
-            let sy = (size[1].max(100_000) as f64 / 1_000_000.0) as f32;
-            let sz = (size[2].max(100_000) as f64 / 1_000_000.0) as f32;
-
-            let cx = ((rec.bounds_um.min_um[0] + rec.bounds_um.max_um[0]) as f64 / 2_000_000.0) as f32;
-            let cy = ((rec.bounds_um.min_um[1] + rec.bounds_um.max_um[1]) as f64 / 2_000_000.0) as f32;
-            let cz = ((rec.bounds_um.min_um[2] + rec.bounds_um.max_um[2]) as f64 / 2_000_000.0) as f32;
-
-            let base_tf = rec
-                .world_pos
-                .camera_relative_transform_f32(camera_origin, rec.yaw_micro_rad, 0);
-            let local_box = Mat4::from_translation(Vec3::new(cx, cy, cz))
-                * Mat4::from_scale(Vec3::new(sx, sy, sz));
-            let model = base_tf * local_box;
-            let (base_color, mr_mat) = classify_entity_material(rec);
-
-            draws.push(SceneDrawItem {
-                uniforms: DrawUniforms {
-                    model: model.to_cols_array_2d(),
-                    base_color,
-                    metallic_roughness_mat_id: mr_mat,
-                },
-            });
-        }
-
-        let albedo_size = 64_u32;
-        let render_graph = build_forward_render_graph(width, height, albedo_size);
-
+    /// Builds an empty camera-relative snapshot (unit cube + procedural albedo + RenderGraph)
+    /// for custom cartridge scenes such as 10cm FPS inspection at 5,000km LWC coordinates.
+    pub fn build_empty_with_camera(camera: SceneCameraView, width: u32, height: u32) -> Self {
+        let (w, h, albedo_size) = (width.max(1), height.max(1), 64_u32);
         Self {
-            width,
-            height,
-            frame_uniforms,
+            width: w,
+            height: h,
+            frame_uniforms: build_frame_uniforms(camera, w, h),
             vertices: unit_cube_vertices(),
             albedo_rgba8: procedural_song_timber_albedo_64x64(),
             albedo_size,
-            draws,
-            render_graph,
+            draws: Vec::new(),
+            custom_draws: Vec::new(),
+            render_graph: build_forward_render_graph(w, h, albedo_size),
         }
+    }
+
+    /// Appends arbitrary triangle vertices and records a [`CustomDrawItem`] over their exact range.
+    pub fn append_custom_mesh(&mut self, vertices: &[VertexData], uniforms: DrawUniforms) {
+        if vertices.is_empty() {
+            return;
+        }
+        let vertex_start = self.vertices.len() as u32;
+        self.vertices.extend_from_slice(vertices);
+        self.custom_draws.push(CustomDrawItem { uniforms, vertex_start, vertex_count: vertices.len() as u32 });
+    }
+
+    /// Appends a camera-relative oriented box draw item via [`WorldPos::camera_relative_transform_f32`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn append_world_box(
+        &mut self,
+        camera_origin: WorldPos,
+        world_pos: WorldPos,
+        yaw_micro_rad: i32,
+        size_m: Vec3,
+        center_offset_m: Vec3,
+        base_color: [f32; 4],
+        mr_mat: [f32; 4],
+    ) {
+        let model = world_pos.camera_relative_transform_f32(camera_origin, yaw_micro_rad, 0)
+            * Mat4::from_translation(center_offset_m)
+            * Mat4::from_scale(size_m);
+        self.draws.push(SceneDrawItem {
+            uniforms: DrawUniforms { model: model.to_cols_array_2d(), base_color, metallic_roughness_mat_id: mr_mat },
+        });
+    }
+
+    /// Builds a camera-relative PBR snapshot strictly using `WorldPos::camera_relative_transform_f32`.
+    pub fn from_resolved_scene(lockfile: &ResolvedSceneLockfile, width: u32, height: u32) -> Self {
+        let cam = SceneCameraView { z_near: 0.2, z_far: 200.0, ..SceneCameraView::default() };
+        Self::from_resolved_scene_with_camera(lockfile, cam, width, height, false, None)
+    }
+
+    /// Builds an interactive camera-relative PBR snapshot with roof cutaway and gold selection highlight.
+    pub fn from_resolved_scene_with_camera(
+        lockfile: &ResolvedSceneLockfile,
+        camera: SceneCameraView,
+        width: u32,
+        height: u32,
+        roof_cutaway_active: bool,
+        selected_entity_id: Option<&str>,
+    ) -> Self {
+        let mut snapshot = Self::build_empty_with_camera(camera, width, height);
+        snapshot.draws.reserve(lockfile.entities.len() + 4);
+        snapshot.append_world_box(
+            camera.origin,
+            WorldPos::from_micrometers(0, -100_000, -10 * MICROMETERS_PER_METER),
+            0,
+            Vec3::new(42.0, 0.2, 42.0),
+            Vec3::ZERO,
+            [0.24, 0.25, 0.23, 1.0],
+            [0.0, 0.95, 0.55, 0.0],
+        );
+        let diamond_rot = WorldPos::ZERO.camera_relative_transform_f32(WorldPos::ZERO, 785_398, 615_480);
+
+        for rec in &lockfile.entities {
+            if roof_cutaway_active
+                && (matches!(rec.merged_fields.get("cutaway_layer"), Some(IrValue::Int(l)) if *l > 0)
+                    || rec.id.to_ascii_lowercase().contains("roof"))
+            {
+                continue;
+            }
+            let size = rec.bounds_um.size_um();
+            let (sx, sz) = ((size[0].max(100_000) as f64 / 1e6) as f32, (size[2].max(100_000) as f64 / 1e6) as f32);
+            let mut sy = (size[1].max(100_000) as f64 / 1e6) as f32;
+            let (min_y_m, max_y_m) = ((rec.bounds_um.min_um[1] as f64 / 1e6) as f32, (rec.bounds_um.max_um[1] as f64 / 1e6) as f32);
+            let cx = ((rec.bounds_um.min_um[0] + rec.bounds_um.max_um[0]) as f64 / 2e6) as f32;
+            let mut cy = ((rec.bounds_um.min_um[1] + rec.bounds_um.max_um[1]) as f64 / 2e6) as f32;
+            let cz = ((rec.bounds_um.min_um[2] + rec.bounds_um.max_um[2]) as f64 / 2e6) as f32;
+
+            let sliced = roof_cutaway_active && rec.bounds_um.max_um[1] > 2_800_000 && min_y_m < 2.55;
+            let effective_max_y = if sliced {
+                sy = (2.6_f32 - min_y_m).max(0.1);
+                cy = (min_y_m + 2.6_f32) * 0.5;
+                2.6_f32
+            } else {
+                max_y_m
+            };
+
+            let base_tf = rec.world_pos.camera_relative_transform_f32(camera.origin, rec.yaw_micro_rad, 0);
+            let model = base_tf * Mat4::from_translation(Vec3::new(cx, cy, cz)) * Mat4::from_scale(Vec3::new(sx, sy, sz));
+            let (mut base_color, mut mr_mat) = classify_entity_material(rec);
+            let is_selected = selected_entity_id == Some(rec.id.as_str());
+            if is_selected {
+                base_color = [1.65, 1.30, 0.28, 1.0];
+                mr_mat = [0.25, 0.28, 0.10, mr_mat[3]];
+            }
+            snapshot.draws.push(SceneDrawItem {
+                uniforms: DrawUniforms { model: model.to_cols_array_2d(), base_color, metallic_roughness_mat_id: mr_mat },
+            });
+            if sliced {
+                let rim = base_tf * Mat4::from_translation(Vec3::new(cx, effective_max_y + 0.04, cz)) * Mat4::from_scale(Vec3::new(sx + 0.06, 0.08, sz + 0.06));
+                snapshot.draws.push(SceneDrawItem {
+                    uniforms: DrawUniforms { model: rim.to_cols_array_2d(), base_color: [1.35, 0.78, 0.30, 1.0], metallic_roughness_mat_id: [0.05, 0.45, 0.0, 9.0] },
+                });
+            }
+            if is_selected {
+                let marker = base_tf * Mat4::from_translation(Vec3::new(cx, effective_max_y + 0.85, cz)) * diamond_rot * Mat4::from_scale(Vec3::splat(0.65));
+                snapshot.draws.push(SceneDrawItem {
+                    uniforms: DrawUniforms { model: marker.to_cols_array_2d(), base_color: [2.10, 1.65, 0.32, 1.0], metallic_roughness_mat_id: [0.15, 0.22, 0.0, 8.0] },
+                });
+            }
+        }
+        snapshot
     }
 }

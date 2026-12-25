@@ -1,0 +1,30 @@
+[package]
+name = "nomos_player"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Nomos Engine v2.0 Native macOS Metal Playable Interactive Game Window (《清河寨：1122》 Mission 01 & 5,000km FPS/Warhorse Showcase)."
+
+[[bin]]
+name = "nomos-player"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+cartridge_fps_showcase = { path = "../../cartridges/fps_showcase" }
+cartridge_tactical_stealth = { path = "../../cartridges/tactical_stealth" }
+glam.workspace = true
+nomos_anim.workspace = true
+nomos_character.workspace = true
+nomos_core.workspace = true
+nomos_ecs.workspace = true
+nomos_input.workspace = true
+nomos_mcp.workspace = true
+nomos_physics.workspace = true
+nomos_rhi.workspace = true
+nomos_world_ir.workspace = true
+notify.workspace = true
+winit.workspace = true

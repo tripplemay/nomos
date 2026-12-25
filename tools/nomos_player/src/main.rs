@@ -1,0 +1,1517 @@
+#![forbid(unsafe_code)]
+//! `nomos-player` — Native macOS Metal Playable Interactive Game Window (`winit 0.30` + `wgpu 31`).
+//!
+//! Runs both:
+//! - *《清河寨：1122》* Mission 01 (`--cartridge qinghe`) with fixed `20 Hz` `Mission01Session`,
+//!   wall-clipped 3D sentry vision cones, Roof Cutaway (`ROOF_CUTAWAY_NO_LEAK`), 4 universal camera
+//!   rigs, and Spacebar-Pause 3D-SoM Mouse Raycast Director Anchor Bridge.
+//! - Cross-Perspective 5,000 km FPS Rifle Inspection & 1,000 km Quadruped Warhorse Gallop
+//!   (`--cartridge fps`).
+
+mod camera;
+mod fps_mode;
+mod hud;
+mod qinghe_mode;
+
+use std::collections::BTreeSet;
+use std::fmt::Write as _;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use std::sync::{mpsc, Arc};
+
+use nomos_mcp::{
+    inspect_scene, project_world_pos_to_pixel, DirectorSpatialAnchor, WorldAabbUm,
+};
+use nomos_rhi::{
+    CompiledShaderPair, RenderedFrame, SceneRenderSnapshot, SlangCompiler, WindowSurfaceBackend,
+};
+use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher};
+use winit::application::ApplicationHandler;
+use winit::dpi::LogicalSize;
+use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
+use winit::keyboard::{KeyCode, PhysicalKey};
+use winit::window::{Window, WindowAttributes, WindowId};
+
+use crate::camera::CameraRigMode;
+use crate::fps_mode::{FpsShowcaseMode, FpsSubMode};
+use crate::hud::{render_hud_canvas, HUD_HEIGHT, HUD_WIDTH};
+use crate::qinghe_mode::QingheMode;
+
+const WINDOW_TITLE: &str =
+    "Nomos Engine v2.0 — macOS Metal Playable Window (《清河寨：1122》 / FPS)";
+const DEFAULT_SCENE_REL: &str = "cartridges/tactical_stealth/scenes/m01_qinghe_relay";
+const DEFAULT_SHADER_REL: &str = "shaders/pbr_basic.slang";
+const DEFAULT_CAPTURE_DIR_REL: &str = "target/nomos_preview/window_smoke";
+const DIRECTOR_ANCHOR_REL: &str = "target/nomos_preview/director_anchor.json";
+const SOM_CAPTURE_DIR_REL: &str = "target/nomos_preview/som";
+const SCREENSHOT_DIR_REL: &str = "target/nomos_preview/screenshots";
+
+/// Fixed `20 Hz` authoritative simulation tick period (`50 ms`).
+const SIM_TICK_STEP_SECS: f64 = 0.05;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CartridgeKind {
+    Qinghe,
+    Fps,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PlayerConfig {
+    pub cartridge: CartridgeKind,
+    pub width: u32,
+    pub height: u32,
+    pub smoke_window: bool,
+    pub capture_dir: PathBuf,
+}
+
+impl Default for PlayerConfig {
+    fn default() -> Self {
+        Self {
+            cartridge: CartridgeKind::Qinghe,
+            width: 1280,
+            height: 720,
+            smoke_window: false,
+            capture_dir: PathBuf::from(DEFAULT_CAPTURE_DIR_REL),
+        }
+    }
+}
+
+fn resolve_workspace_path(rel: &str) -> PathBuf {
+    let direct = PathBuf::from(rel);
+    if Path::new(DEFAULT_SHADER_REL).exists() {
+        direct
+    } else {
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .join(rel)
+    }
+}
+
+fn parse_size_arg(spec: &str) -> Result<(u32, u32), String> {
+    let (w_str, h_str) = spec
+        .split_once('x')
+        .or_else(|| spec.split_once('X'))
+        .ok_or_else(|| format!("invalid --size '{spec}', expected <W>x<H> (e.g. 1280x720)"))?;
+    let w: u32 = w_str
+        .parse()
+        .map_err(|_| format!("invalid width in --size '{spec}'"))?;
+    let h: u32 = h_str
+        .parse()
+        .map_err(|_| format!("invalid height in --size '{spec}'"))?;
+    if w < 320 || h < 200 {
+        return Err(format!("--size '{spec}' too small (minimum 320x200)"));
+    }
+    Ok((w, h))
+}
+
+pub fn parse_cli_args(args: &[String]) -> Result<Option<PlayerConfig>, String> {
+    let mut cfg = PlayerConfig::default();
+    let mut i = 0_usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-h" | "--help" => {
+                print_help();
+                return Ok(None);
+            }
+            "--cartridge" => {
+                let val = args
+                    .get(i + 1)
+                    .ok_or_else(|| "missing value after --cartridge (qinghe|fps)".to_owned())?;
+                cfg.cartridge = match val.as_str() {
+                    "qinghe" => CartridgeKind::Qinghe,
+                    "fps" => CartridgeKind::Fps,
+                    other => {
+                        return Err(format!(
+                            "unknown --cartridge '{other}', expected 'qinghe' or 'fps'"
+                        ))
+                    }
+                };
+                i += 2;
+            }
+            "--size" => {
+                let val = args
+                    .get(i + 1)
+                    .ok_or_else(|| "missing value after --size (e.g. 1280x720)".to_owned())?;
+                let (w, h) = parse_size_arg(val)?;
+                cfg.width = w;
+                cfg.height = h;
+                i += 2;
+            }
+            "--smoke-window" => {
+                cfg.smoke_window = true;
+                i += 1;
+            }
+            "--capture-dir" => {
+                let val = args
+                    .get(i + 1)
+                    .ok_or_else(|| "missing path after --capture-dir".to_owned())?;
+                cfg.capture_dir = PathBuf::from(val);
+                i += 2;
+            }
+            other => {
+                return Err(format!(
+                    "unrecognized argument '{other}' (run with --help for options)"
+                ));
+            }
+        }
+    }
+    Ok(Some(cfg))
+}
+
+fn print_help() {
+    println!("Nomos Engine v2.0 — Native macOS Metal Playable Interactive Window (nomos-player)");
+    println!();
+    println!("USAGE:");
+    println!("  cargo run -p nomos_player -- [OPTIONS]");
+    println!();
+    println!("OPTIONS:");
+    println!("  --cartridge <qinghe|fps>  Select initial cartridge (default: qinghe)");
+    println!("  --size <WxH>              Window & smoke capture resolution (default: 1280x720)");
+    println!("  --smoke-window            Open real macOS Metal window, run 4-phase verification,");
+    println!("                            capture 4 PNGs + director_anchor.json, and exit 0");
+    println!("  --capture-dir <dir>       Output directory for --smoke-window PNGs");
+    println!("                            (default: target/nomos_preview/window_smoke)");
+    println!("  -h, --help                Show this help message");
+}
+
+fn json_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// Serializes a [`DirectorSpatialAnchor`] to RFC-8259 JSON for build-time AI coding agents.
+pub fn serialize_director_anchor_json(anchor: &DirectorSpatialAnchor, entity_name: &str) -> String {
+    let pos = anchor.hit_world_pos;
+    let cell = pos.cell_id();
+    let mut out = String::with_capacity(512);
+    out.push_str("{\n");
+    let _ = writeln!(out, "  \"paused_at_tick\": {},", anchor.paused_at_tick.0);
+    let _ = writeln!(
+        out,
+        "  \"selected_som_badge_id\": {},",
+        anchor.selected_som_badge_id
+    );
+    let _ = writeln!(
+        out,
+        "  \"selected_entity\": {{ \"index\": {}, \"generation\": {} }},",
+        anchor.selected_entity.index, anchor.selected_entity.generation
+    );
+    let _ = writeln!(out, "  \"entity_name\": {},", json_escape(entity_name));
+    let _ = writeln!(
+        out,
+        "  \"hit_world_pos\": [{}, {}, {}],",
+        pos.0.x, pos.0.y, pos.0.z
+    );
+    let _ = writeln!(
+        out,
+        "  \"hit_world_pos_m\": [{:.4}, {:.4}, {:.4}],",
+        (pos.0.x as f64) * 1e-6,
+        (pos.0.y as f64) * 1e-6,
+        (pos.0.z as f64) * 1e-6
+    );
+    let _ = writeln!(
+        out,
+        "  \"cell_id\": [{}, {}, {}],",
+        cell.0.x, cell.0.y, cell.0.z
+    );
+    let _ = writeln!(
+        out,
+        "  \"director_note\": {}",
+        json_escape(&anchor.director_note)
+    );
+    out.push_str("}\n");
+    out
+}
+
+/// Writes `director_anchor.json` atomically to `path`.
+pub fn write_director_anchor_json(
+    path: &Path,
+    anchor: &DirectorSpatialAnchor,
+    entity_name: &str,
+) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("create_dir_all failed: {e}"))?;
+    }
+    let json = serialize_director_anchor_json(anchor, entity_name);
+    fs::write(path, json).map_err(|e| format!("write director_anchor.json failed: {e}"))
+}
+
+/// Lightweight strict validator parsing `selected_som_badge_id` from `director_anchor.json`.
+pub fn validate_director_anchor_json(json_text: &str) -> Result<u32, String> {
+    let trimmed = json_text.trim();
+    if !(trimmed.starts_with('{') && trimmed.ends_with('}')) {
+        return Err("director_anchor.json is not a valid JSON object".to_owned());
+    }
+    for required_key in [
+        "\"paused_at_tick\":",
+        "\"selected_som_badge_id\":",
+        "\"selected_entity\":",
+        "\"hit_world_pos\":",
+        "\"director_note\":",
+    ] {
+        if !trimmed.contains(required_key) {
+            return Err(format!("director_anchor.json missing key {required_key}"));
+        }
+    }
+    let key = "\"selected_som_badge_id\":";
+    let start = trimmed
+        .find(key)
+        .ok_or_else(|| "missing selected_som_badge_id".to_owned())?
+        + key.len();
+    let rest = trimmed[start..].trim_start();
+    let end = rest
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(rest.len());
+    let badge_id: u32 = rest[..end]
+        .parse()
+        .map_err(|_| "invalid selected_som_badge_id integer".to_owned())?;
+    if badge_id == 0 {
+        return Err("selected_som_badge_id must be > 0".to_owned());
+    }
+    Ok(badge_id)
+}
+
+#[derive(Clone, Copy, Debug)]
+struct WatchSignal {
+    reload_scene: bool,
+    reload_shader: bool,
+}
+
+fn classify_watch_path(path: &Path) -> Option<WatchSignal> {
+    let name = path.file_name().and_then(|n| n.to_str())?;
+    if name == "scene.resolved.ron"
+        || name.ends_with(".resolved.ron")
+        || name.ends_with(".tmp")
+        || name.starts_with("._")
+    {
+        return None;
+    }
+    match path.extension().and_then(|e| e.to_str()) {
+        Some("ron") => Some(WatchSignal {
+            reload_scene: true,
+            reload_shader: false,
+        }),
+        Some("slang") => Some(WatchSignal {
+            reload_scene: false,
+            reload_shader: true,
+        }),
+        _ => None,
+    }
+}
+
+struct LiveAssetWatcher {
+    _watcher: RecommendedWatcher,
+    rx: mpsc::Receiver<WatchSignal>,
+}
+
+impl LiveAssetWatcher {
+    fn start(scene_dir: &Path, shader_path: &Path) -> Option<Self> {
+        let (tx, rx) = mpsc::channel::<WatchSignal>();
+        let mut watcher = notify::recommended_watcher(move |res: notify::Result<Event>| {
+            if let Ok(event) = res {
+                for path in &event.paths {
+                    if let Some(sig) = classify_watch_path(path) {
+                        let _ = tx.send(sig);
+                    }
+                }
+            }
+        })
+        .ok()?;
+
+        if scene_dir.exists() {
+            let _ = watcher.watch(scene_dir, RecursiveMode::Recursive);
+        }
+        if let Some(shader_parent) = shader_path.parent() {
+            if shader_parent.exists() {
+                let _ = watcher.watch(shader_parent, RecursiveMode::NonRecursive);
+            }
+        }
+        Some(Self {
+            _watcher: watcher,
+            rx,
+        })
+    }
+
+    fn drain(&self) -> (bool, bool) {
+        let mut scene = false;
+        let mut shader = false;
+        while let Ok(sig) = self.rx.try_recv() {
+            scene |= sig.reload_scene;
+            shader |= sig.reload_shader;
+        }
+        (scene, shader)
+    }
+}
+
+/// Host wall-clock frame timing & FPS telemetry (strictly host-only, NEVER read by `SimWorld`).
+#[allow(clippy::disallowed_types, clippy::disallowed_methods)]
+struct HostFrameClock {
+    last_frame: std::time::Instant,
+    sim_accum_secs: f64,
+    fps_window_start: std::time::Instant,
+    fps_frames: u32,
+    current_fps: u32,
+    toast_text: Option<String>,
+    toast_until: Option<std::time::Instant>,
+}
+
+#[allow(clippy::disallowed_types, clippy::disallowed_methods)]
+impl HostFrameClock {
+    fn new() -> Self {
+        let now = std::time::Instant::now();
+        Self {
+            last_frame: now,
+            sim_accum_secs: 0.0,
+            fps_window_start: now,
+            fps_frames: 0,
+            current_fps: 60,
+            toast_text: None,
+            toast_until: None,
+        }
+    }
+
+    fn tick_frame(&mut self) -> (f64, u32) {
+        let now = std::time::Instant::now();
+        let dt = now.duration_since(self.last_frame).as_secs_f64().clamp(0.0, 0.1);
+        self.last_frame = now;
+        self.sim_accum_secs = (self.sim_accum_secs + dt).min(0.25);
+
+        self.fps_frames += 1;
+        let win_secs = now.duration_since(self.fps_window_start).as_secs_f64();
+        if win_secs >= 0.4 {
+            self.current_fps = ((self.fps_frames as f64) / win_secs).round() as u32;
+            self.fps_frames = 0;
+            self.fps_window_start = now;
+        }
+
+        if self.toast_until.is_some_and(|until| now >= until) {
+            self.toast_text = None;
+            self.toast_until = None;
+        }
+
+        let mut sim_steps = 0_u32;
+        while self.sim_accum_secs >= SIM_TICK_STEP_SECS && sim_steps < 4 {
+            self.sim_accum_secs -= SIM_TICK_STEP_SECS;
+            sim_steps += 1;
+        }
+        (dt, sim_steps)
+    }
+
+    fn set_toast(&mut self, msg: impl Into<String>, duration_secs: f64) {
+        self.toast_text = Some(msg.into());
+        self.toast_until =
+            Some(std::time::Instant::now() + std::time::Duration::from_secs_f64(duration_secs));
+    }
+
+    fn active_toast(&self) -> Option<String> {
+        self.toast_text.clone()
+    }
+}
+
+struct SmokeWindowDriver {
+    phase: u8,
+    frames: Vec<RenderedFrame>,
+    error: Option<String>,
+    completed: bool,
+}
+
+impl SmokeWindowDriver {
+    fn new() -> Self {
+        Self {
+            phase: 0,
+            frames: Vec::with_capacity(4),
+            error: None,
+            completed: false,
+        }
+    }
+}
+
+struct PlayerApp {
+    config: PlayerConfig,
+    shader_path: PathBuf,
+    anchor_path: PathBuf,
+    som_dir: PathBuf,
+    screenshot_dir: PathBuf,
+    window: Option<Arc<Window>>,
+    backend: Option<WindowSurfaceBackend>,
+    shaders: CompiledShaderPair,
+    watcher: Option<LiveAssetWatcher>,
+    active_cartridge: CartridgeKind,
+    qinghe: QingheMode,
+    fps_mode: FpsShowcaseMode,
+    pressed_keys: BTreeSet<KeyCode>,
+    right_mouse_down: bool,
+    last_cursor_px: Option<(f64, f64)>,
+    clock: HostFrameClock,
+    screenshot_seq: u32,
+    smoke: Option<SmokeWindowDriver>,
+    fatal_error: Option<String>,
+}
+
+impl PlayerApp {
+    fn new(config: PlayerConfig) -> Result<Self, String> {
+        let shader_path = resolve_workspace_path(DEFAULT_SHADER_REL);
+        let scene_dir = resolve_workspace_path(DEFAULT_SCENE_REL);
+        let anchor_path = resolve_workspace_path(DIRECTOR_ANCHOR_REL);
+        let som_dir = resolve_workspace_path(SOM_CAPTURE_DIR_REL);
+        let screenshot_dir = resolve_workspace_path(SCREENSHOT_DIR_REL);
+
+        let shaders = SlangCompiler::compile_pbr_dual_track_with_fallback(&shader_path)
+            .map_err(|e| format!("failed to compile PBR shader: {e}"))?;
+
+        let watcher = if config.smoke_window {
+            None
+        } else {
+            LiveAssetWatcher::start(&scene_dir, &shader_path)
+        };
+
+        let qinghe = QingheMode::new(scene_dir.clone());
+        let fps_mode = FpsShowcaseMode::new();
+        let active_cartridge = config.cartridge;
+        let smoke = config.smoke_window.then(SmokeWindowDriver::new);
+
+        Ok(Self {
+            config,
+            shader_path,
+            anchor_path,
+            som_dir,
+            screenshot_dir,
+            window: None,
+            backend: None,
+            shaders,
+            watcher,
+            active_cartridge,
+            qinghe,
+            fps_mode,
+            pressed_keys: BTreeSet::new(),
+            right_mouse_down: false,
+            last_cursor_px: None,
+            clock: HostFrameClock::new(),
+            screenshot_seq: 0,
+            smoke,
+            fatal_error: None,
+        })
+    }
+
+    fn key_down(&self, code: KeyCode) -> bool {
+        self.pressed_keys.contains(&code)
+    }
+
+    fn poll_hot_reload(&mut self) {
+        let Some(watcher) = self.watcher.as_ref() else {
+            return;
+        };
+        let (reload_scene, reload_shader) = watcher.drain();
+        if reload_scene {
+            match self.qinghe.reload_scene_from_disk() {
+                Ok(msg) => {
+                    println!("[hot-reload] {msg}");
+                    self.clock.set_toast(msg, 3.0);
+                }
+                Err(err) => {
+                    eprintln!("[hot-reload] scene reload error: {err}");
+                    self.clock.set_toast("SCENE RELOAD ERR", 3.0);
+                }
+            }
+        }
+        if reload_shader {
+            match SlangCompiler::compile_pbr_dual_track_with_fallback(&self.shader_path) {
+                Ok(compiled) => {
+                    let msg = format!("SHADER RELOADED ({}ms)", compiled.compile_duration_ms);
+                    self.shaders = compiled;
+                    println!("[hot-reload] {msg}");
+                    self.clock.set_toast(msg, 3.0);
+                }
+                Err(err) => {
+                    eprintln!("[hot-reload] shader compile error: {err}");
+                    self.clock.set_toast("SHADER RELOAD ERR", 3.0);
+                }
+            }
+        }
+    }
+
+    fn apply_continuous_controls(&mut self, dt_s: f64, sim_steps: u32) {
+        let dt_f = dt_s as f32;
+        let yaw_step = ((1.85_f64 * dt_s) * 1_000_000.0) as i32;
+        let pitch_step = ((1.35_f64 * dt_s) * 1_000_000.0) as i32;
+
+        let mut dyaw = 0_i32;
+        let mut dpitch = 0_i32;
+        if self.key_down(KeyCode::ArrowLeft) || self.key_down(KeyCode::KeyQ) {
+            dyaw += yaw_step;
+        }
+        if self.key_down(KeyCode::ArrowRight) || self.key_down(KeyCode::KeyZ) {
+            dyaw -= yaw_step;
+        }
+        if self.key_down(KeyCode::ArrowUp) {
+            dpitch += pitch_step;
+        }
+        if self.key_down(KeyCode::ArrowDown) {
+            dpitch -= pitch_step;
+        }
+
+        let mut zoom_steps = 0.0_f32;
+        if self.key_down(KeyCode::Equal) {
+            zoom_steps += 2.5 * dt_f;
+        }
+        if self.key_down(KeyCode::Minus) {
+            zoom_steps -= 2.5 * dt_f;
+        }
+
+        match self.active_cartridge {
+            CartridgeKind::Qinghe => {
+                if dyaw != 0 || dpitch != 0 {
+                    self.qinghe.camera.orbit(dyaw, dpitch);
+                }
+                if zoom_steps != 0.0 {
+                    self.qinghe.camera.zoom(zoom_steps);
+                }
+
+                let fwd = f64::from(i8::from(self.key_down(KeyCode::KeyW)) - i8::from(self.key_down(KeyCode::KeyS)));
+                let right = f64::from(i8::from(self.key_down(KeyCode::KeyD)) - i8::from(self.key_down(KeyCode::KeyA)));
+
+                if self.qinghe.camera.mode == CameraRigMode::FreeFlight {
+                    let up = f32::from(i8::from(self.key_down(KeyCode::KeyE)) - i8::from(self.key_down(KeyCode::KeyC)));
+                    self.qinghe
+                        .camera
+                        .step_free_flight((right as f32) * 10.0, up * 8.0, (fwd as f32) * 10.0, dt_f);
+                    for _ in 0..sim_steps {
+                        self.qinghe.step_sim_tick(0, 0);
+                    }
+                } else {
+                    let (mx, mz) = self.qinghe.camera.camera_relative_move_permille(right, fwd);
+                    for _ in 0..sim_steps {
+                        self.qinghe.step_sim_tick(mx, mz);
+                    }
+                }
+                self.qinghe.tick_visual_frame();
+            }
+            CartridgeKind::Fps => {
+                if dyaw != 0 || dpitch != 0 {
+                    self.fps_mode.orbit(dyaw, dpitch);
+                }
+                if zoom_steps != 0.0 {
+                    self.fps_mode.zoom(zoom_steps);
+                }
+                if self.fps_mode.sub_mode == FpsSubMode::WarhorseGallop1000Km {
+                    if self.key_down(KeyCode::KeyW) {
+                        self.fps_mode.warhorse.adjust_speed(6.0 * dt_f);
+                    }
+                    if self.key_down(KeyCode::KeyS) {
+                        self.fps_mode.warhorse.adjust_speed(-6.0 * dt_f);
+                    }
+                    if self.key_down(KeyCode::KeyA) {
+                        self.fps_mode.warhorse.steer(yaw_step);
+                    }
+                    if self.key_down(KeyCode::KeyD) {
+                        self.fps_mode.warhorse.steer(-yaw_step);
+                    }
+                }
+                for _ in 0..sim_steps {
+                    self.fps_mode.step_tick();
+                }
+            }
+        }
+    }
+
+    fn build_current_snapshot_and_hud(&self, width: u32, height: u32) -> (SceneRenderSnapshot, nomos_mcp::RgbaCanvas) {
+        let fps = self.clock.current_fps;
+        let toast = self.clock.active_toast();
+        match self.active_cartridge {
+            CartridgeKind::Qinghe => {
+                let (snap, _) = self.qinghe.build_snapshot(width, height);
+                let cursor_norm = self.last_cursor_px.and_then(|(cx, cy)| {
+                    self.backend.as_ref().map(|b| {
+                        let (bw, bh) = b.size();
+                        (
+                            (cx as f32) / (bw.max(1) as f32),
+                            (cy as f32) / (bh.max(1) as f32),
+                        )
+                    })
+                });
+                let hud_state = self.qinghe.build_hud_state(fps, toast, cursor_norm);
+                (snap, render_hud_canvas(&hud_state))
+            }
+            CartridgeKind::Fps => {
+                let snap = self.fps_mode.build_snapshot(width, height);
+                let hud_state = self.fps_mode.build_hud_state(fps, toast);
+                (snap, render_hud_canvas(&hud_state))
+            }
+        }
+    }
+
+    fn capture_som_4in1(&mut self) {
+        if self.active_cartridge != CartridgeKind::Qinghe {
+            self.clock.set_toast("SOM AVAILABLE IN QINGHE", 2.5);
+            return;
+        }
+        let Some(backend) = self.backend.as_mut() else {
+            return;
+        };
+        let (snap, _) = self.qinghe.build_snapshot(560, 360);
+        let rendered = backend.render_offscreen_with_hud(&self.shaders, &snap, None).ok();
+        match inspect_scene(
+            &self.qinghe.live_lockfile,
+            self.qinghe.session.sim.tick(),
+            &self.som_dir,
+            560,
+            360,
+            rendered.as_ref(),
+        ) {
+            Ok(bundle) => {
+                println!("[3D-SoM] captured 4-in-1 panel -> {}", bundle.som_4in1_composite_image_path);
+                self.clock.set_toast("3D-SOM CAPTURED", 3.0);
+            }
+            Err(err) => {
+                eprintln!("[3D-SoM] capture failed: {err}");
+                self.clock.set_toast("3D-SOM ERR", 3.0);
+            }
+        }
+    }
+
+    fn save_screenshot_png(&mut self) {
+        let (snap, hud_canvas) =
+            self.build_current_snapshot_and_hud(self.config.width, self.config.height);
+        let Some(backend) = self.backend.as_mut() else {
+            return;
+        };
+        match backend.render_offscreen_with_hud(
+            &self.shaders,
+            &snap,
+            Some((&hud_canvas.pixels, HUD_WIDTH, HUD_HEIGHT)),
+        ) {
+            Ok(frame) => {
+                self.screenshot_seq += 1;
+                let path = self
+                    .screenshot_dir
+                    .join(format!("nomos_player_{:03}.png", self.screenshot_seq));
+                if let Err(err) = frame.write_png(&path) {
+                    eprintln!("[screenshot] write failed: {err}");
+                    self.clock.set_toast("PNG SAVE ERR", 3.0);
+                } else {
+                    println!("[screenshot] saved -> {}", path.display());
+                    self.clock.set_toast(format!("SAVED PNG #{:03}", self.screenshot_seq), 3.0);
+                }
+            }
+            Err(err) => {
+                eprintln!("[screenshot] render failed: {err}");
+                self.clock.set_toast("PNG RENDER ERR", 3.0);
+            }
+        }
+    }
+
+    fn handle_left_click_som_select(&mut self) {
+        if self.active_cartridge != CartridgeKind::Qinghe || !self.qinghe.paused {
+            return;
+        }
+        let Some((px, py)) = self.last_cursor_px else {
+            return;
+        };
+        let Some(backend) = self.backend.as_ref() else {
+            return;
+        };
+        let (bw, bh) = backend.size();
+        if let Some(info) = self.qinghe.raycast_select_at_pixel(
+            px as f32,
+            py as f32,
+            bw,
+            bh,
+            "Interactive Spacebar-Pause 3D-SoM Director Anchor",
+        ) {
+            match write_director_anchor_json(&self.anchor_path, &info.anchor, &info.entity_name) {
+                Ok(()) => {
+                    println!(
+                        "[3D-SoM Anchor] selected [#{}] {} at {:?} -> {}",
+                        info.anchor.selected_som_badge_id,
+                        info.entity_name,
+                        info.anchor.hit_world_pos.0,
+                        self.anchor_path.display()
+                    );
+                    self.clock.set_toast(
+                        format!(
+                            "ANCHOR [#{}] {}",
+                            info.anchor.selected_som_badge_id, info.entity_name
+                        ),
+                        3.5,
+                    );
+                }
+                Err(err) => {
+                    eprintln!("[3D-SoM Anchor] write failed: {err}");
+                    self.clock.set_toast("ANCHOR WRITE ERR", 3.0);
+                }
+            }
+        } else {
+            self.clock.set_toast("NO ENTITY HIT", 2.0);
+        }
+    }
+
+    /// Drives the 4 automated real-window smoke verification phases inside `RedrawRequested`.
+    fn run_smoke_window_step(&mut self, event_loop: &ActiveEventLoop) {
+        let phase = match self.smoke.as_ref() {
+            Some(s) if !s.completed && s.error.is_none() => s.phase,
+            _ => {
+                event_loop.exit();
+                return;
+            }
+        };
+
+        let capture_dir = if self.config.capture_dir.is_absolute()
+            || Path::new(DEFAULT_SHADER_REL).exists()
+        {
+            self.config.capture_dir.clone()
+        } else {
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../..")
+                .join(&self.config.capture_dir)
+        };
+        let (cap_w, cap_h) = (self.config.width, self.config.height);
+
+        let step_result: Result<(String, RenderedFrame), String> = (|| {
+            match phase {
+                0 => {
+                    // Phase 1: Tactical Top-Down live Mission 01 with scout moving & sentries patrolling + 3D vision cones
+                    self.active_cartridge = CartridgeKind::Qinghe;
+                    self.qinghe.reset();
+                    self.qinghe.switch_camera_rig(CameraRigMode::Tactical);
+                    for _ in 0..18 {
+                        self.qinghe.step_sim_tick(-350, -920);
+                        self.qinghe.tick_visual_frame();
+                    }
+                    self.clock.set_toast("SMOKE 1/4: QINGHE TACTICAL LIVE", 5.0);
+                }
+                1 => {
+                    // Phase 2: Over-The-Shoulder + Roof Cutaway ON + Crouch ON + 1 suppressed rifle round (AMMO: 29/30)
+                    self.active_cartridge = CartridgeKind::Qinghe;
+                    self.qinghe.switch_camera_rig(CameraRigMode::OverTheShoulder);
+                    if !self.qinghe.roof_cutaway_active {
+                        self.qinghe.toggle_roof_cutaway();
+                    }
+                    self.qinghe.queue_crouch_toggle();
+                    self.qinghe.step_sim_tick(0, -1000);
+                    self.qinghe.queue_fire_suppressed();
+                    self.qinghe.step_sim_tick(0, 0);
+                    self.qinghe.tick_visual_frame();
+                    if self.qinghe.session.scout_ammo().current_rounds != 29 {
+                        return Err(format!(
+                            "expected AMMO 29/30 after 1 suppressed shot, got {}",
+                            self.qinghe.session.scout_ammo().current_rounds
+                        ));
+                    }
+                    self.clock.set_toast("SMOKE 2/4: OTS CUTAWAY + FIRED 29/30", 5.0);
+                }
+                2 => {
+                    // Phase 3: Spacebar Pause + real projected-pixel raycast selecting `watchtower_east` + director_anchor.json
+                    self.active_cartridge = CartridgeKind::Qinghe;
+                    self.qinghe.switch_camera_rig(CameraRigMode::Tactical);
+                    if self.qinghe.roof_cutaway_active {
+                        self.qinghe.toggle_roof_cutaway();
+                    }
+                    self.qinghe.paused = true;
+
+                    let tower_rec = self
+                        .qinghe
+                        .live_lockfile
+                        .entities
+                        .iter()
+                        .find(|e| e.id == "watchtower_east")
+                        .ok_or_else(|| "watchtower_east missing from live lockfile".to_owned())?;
+                    let center = WorldAabbUm::from_record(tower_rec).center_world_pos();
+                    let cam = self.qinghe.current_camera_view();
+                    let (px, py, _) = project_world_pos_to_pixel(
+                        center,
+                        cam.origin,
+                        cam.target,
+                        cam.fov_y_rad,
+                        cap_w,
+                        cap_h,
+                    )
+                    .ok_or_else(|| "watchtower_east did not project inside tactical viewport".to_owned())?;
+
+                    let info = self
+                        .qinghe
+                        .raycast_select_at_pixel(
+                            px,
+                            py,
+                            cap_w,
+                            cap_h,
+                            "Smoke-window Spacebar-Pause 3D-SoM selection on watchtower_east",
+                        )
+                        .ok_or_else(|| {
+                            format!("raycast_select_entity missed watchtower_east at ({px:.1}, {py:.1})")
+                        })?;
+                    if info.entity_name != "watchtower_east" {
+                        return Err(format!(
+                            "expected raycast hit 'watchtower_east', got '{}'",
+                            info.entity_name
+                        ));
+                    }
+                    if info.anchor.selected_som_badge_id == 0 {
+                        return Err("selected_som_badge_id must be > 0".to_owned());
+                    }
+                    write_director_anchor_json(&self.anchor_path, &info.anchor, &info.entity_name)?;
+                    let written = fs::read_to_string(&self.anchor_path)
+                        .map_err(|e| format!("read back director_anchor.json failed: {e}"))?;
+                    let parsed_badge = validate_director_anchor_json(&written)?;
+                    if parsed_badge != info.anchor.selected_som_badge_id {
+                        return Err("director_anchor.json badge mismatch".to_owned());
+                    }
+                    self.clock.set_toast("SMOKE 3/4: 3D-SOM ANCHOR WATCHTOWER", 5.0);
+                }
+                3 => {
+                    // Phase 4: 5,000 km LWC 10-25 cm Close-Up Articulated Carbine Inspection with pulled charging handle
+                    self.active_cartridge = CartridgeKind::Fps;
+                    self.fps_mode.sub_mode = FpsSubMode::CarbineInspect5000Km;
+                    self.fps_mode.carbine.set_charging_handle_immediate(68_000);
+                    self.fps_mode.carbine.inspect_distance_um = 250_000;
+                    self.clock.set_toast("SMOKE 4/4: 5000KM BOLT PULLED", 5.0);
+                }
+                _ => unreachable!(),
+            }
+
+            let file_name = match phase {
+                0 => "01_qinghe_tactical_live.png",
+                1 => "02_qinghe_cutaway_ots.png",
+                2 => "03_qinghe_paused_som_select.png",
+                3 => "04_fps_5000km_closeup.png",
+                _ => unreachable!(),
+            };
+
+            // 1. Present REAL frame to the live macOS Metal swapchain!
+            let (surf_w, surf_h) = self
+                .backend
+                .as_ref()
+                .ok_or_else(|| "Metal window surface not initialized".to_owned())?
+                .size();
+            let (surf_snap, surf_hud) = self.build_current_snapshot_and_hud(surf_w, surf_h);
+            let present_info = self
+                .backend
+                .as_mut()
+                .expect("backend")
+                .render_and_present(
+                    &self.shaders,
+                    &surf_snap,
+                    Some((&surf_hud.pixels, HUD_WIDTH, HUD_HEIGHT)),
+                )
+                .map_err(|e| format!("Metal swapchain present failed on phase {}: {e}", phase + 1))?;
+
+            // 2. Render exact capture PNG through the exact same 3D+HUD Metal compositor!
+            let (cap_snap, cap_hud) = self.build_current_snapshot_and_hud(cap_w, cap_h);
+            let frame = self
+                .backend
+                .as_mut()
+                .expect("backend")
+                .render_offscreen_with_hud(
+                    &self.shaders,
+                    &cap_snap,
+                    Some((&cap_hud.pixels, HUD_WIDTH, HUD_HEIGHT)),
+                )
+                .map_err(|e| format!("offscreen capture failed on phase {}: {e}", phase + 1))?;
+
+            let out_path = capture_dir.join(file_name);
+            frame
+                .write_png(&out_path)
+                .map_err(|e| format!("write PNG {} failed: {e}", out_path.display()))?;
+
+            if frame.non_background_pixels <= 10_000 {
+                return Err(format!(
+                    "phase {} ({file_name}) rendered only {} non-bg pixels (must be > 10,000)",
+                    phase + 1,
+                    frame.non_background_pixels
+                ));
+            }
+
+            println!(
+                "[smoke-window] phase {}/4 PASS :: {} | swapchain={}x{} ({}/{}) | non_bg_px={} | draws={} | hud={}",
+                phase + 1,
+                out_path.display(),
+                present_info.width,
+                present_info.height,
+                present_info.backend_name,
+                present_info.adapter_name,
+                frame.non_background_pixels,
+                present_info.draw_count,
+                present_info.hud_composited,
+            );
+
+            Ok((file_name.to_owned(), frame))
+        })();
+
+        match step_result {
+            Ok((_name, frame)) => {
+                let smoke = self.smoke.as_mut().expect("smoke driver");
+                smoke.frames.push(frame);
+                smoke.phase += 1;
+                if smoke.phase >= 4 {
+                    // Assert consecutive Qinghe frames have unmistakable visual deltas (MAD > 3/255)
+                    let mad_12 = smoke.frames[0].mean_abs_rgb_diff(&smoke.frames[1]);
+                    let mad_23 = smoke.frames[1].mean_abs_rgb_diff(&smoke.frames[2]);
+                    let mad_13 = smoke.frames[0].mean_abs_rgb_diff(&smoke.frames[2]);
+                    let threshold = 3.0_f32 / 255.0_f32;
+                    println!(
+                        "[smoke-window] visual diffs :: MAD(1,2)={:.4} ({:.2}/255), MAD(2,3)={:.4} ({:.2}/255), MAD(1,3)={:.4} ({:.2}/255)",
+                        mad_12,
+                        mad_12 * 255.0,
+                        mad_23,
+                        mad_23 * 255.0,
+                        mad_13,
+                        mad_13 * 255.0
+                    );
+                    if mad_12 <= threshold || mad_23 <= threshold || mad_13 <= threshold {
+                        smoke.error = Some(format!(
+                            "Qinghe frames did not differ enough (need > 3/255): MAD12={:.2}/255 MAD23={:.2}/255 MAD13={:.2}/255",
+                            mad_12 * 255.0,
+                            mad_23 * 255.0,
+                            mad_13 * 255.0
+                        ));
+                    } else {
+                        println!(
+                            "[smoke-window] ALL 4 PHASES + {} VERIFIED PASS!",
+                            self.anchor_path.display()
+                        );
+                        smoke.completed = true;
+                    }
+                    event_loop.exit();
+                } else if let Some(w) = self.window.as_ref() {
+                    w.request_redraw();
+                }
+            }
+            Err(err) => {
+                if let Some(smoke) = self.smoke.as_mut() {
+                    smoke.error = Some(err);
+                }
+                event_loop.exit();
+            }
+        }
+    }
+}
+
+impl ApplicationHandler for PlayerApp {
+    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+        if self.window.is_some() {
+            return;
+        }
+        let attrs = WindowAttributes::default()
+            .with_title(WINDOW_TITLE)
+            .with_inner_size(LogicalSize::new(
+                f64::from(self.config.width),
+                f64::from(self.config.height),
+            ));
+        let window = match event_loop.create_window(attrs) {
+            Ok(w) => Arc::new(w),
+            Err(err) => {
+                self.fatal_error = Some(format!("failed to create winit window: {err}"));
+                event_loop.exit();
+                return;
+            }
+        };
+
+        let phys = window.inner_size();
+        let backend = match WindowSurfaceBackend::new_for_surface(
+            Arc::clone(&window),
+            phys.width.max(1),
+            phys.height.max(1),
+        ) {
+            Ok(b) => b,
+            Err(err) => {
+                self.fatal_error = Some(format!("failed to initialize Metal surface: {err}"));
+                event_loop.exit();
+                return;
+            }
+        };
+
+        println!(
+            "[nomos-player] Metal window ready :: {} ({}) | physical={}x{} | scale={:.2}",
+            backend.adapter_name(),
+            backend.backend_name(),
+            phys.width,
+            phys.height,
+            window.scale_factor()
+        );
+
+        window.request_redraw();
+        self.window = Some(window);
+        self.backend = Some(backend);
+    }
+
+    fn window_event(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        _window_id: WindowId,
+        event: WindowEvent,
+    ) {
+        match event {
+            WindowEvent::CloseRequested => {
+                event_loop.exit();
+            }
+            WindowEvent::Resized(new_size) => {
+                if let Some(backend) = self.backend.as_mut() {
+                    backend.resize(new_size.width.max(1), new_size.height.max(1));
+                }
+            }
+            WindowEvent::ScaleFactorChanged { .. } => {
+                if let (Some(w), Some(backend)) = (self.window.as_ref(), self.backend.as_mut()) {
+                    let phys = w.inner_size();
+                    backend.resize(phys.width.max(1), phys.height.max(1));
+                }
+            }
+            WindowEvent::CursorMoved { position, .. } => {
+                if let Some((lx, ly)) = self.last_cursor_px {
+                    if self.right_mouse_down {
+                        let dx = position.x - lx;
+                        let dy = position.y - ly;
+                        let dyaw = (-dx * 4_500.0) as i32;
+                        let dpitch = (-dy * 3_500.0) as i32;
+                        match self.active_cartridge {
+                            CartridgeKind::Qinghe => self.qinghe.camera.orbit(dyaw, dpitch),
+                            CartridgeKind::Fps => self.fps_mode.orbit(dyaw, dpitch),
+                        }
+                    }
+                }
+                self.last_cursor_px = Some((position.x, position.y));
+            }
+            WindowEvent::MouseInput { state, button, .. } => match button {
+                MouseButton::Right => {
+                    self.right_mouse_down = state == ElementState::Pressed;
+                }
+                MouseButton::Left if state == ElementState::Pressed => {
+                    self.handle_left_click_som_select();
+                }
+                _ => {}
+            },
+            WindowEvent::MouseWheel { delta, .. } => {
+                let steps = match delta {
+                    MouseScrollDelta::LineDelta(_, y) => y,
+                    MouseScrollDelta::PixelDelta(pos) => (pos.y as f32) * 0.04,
+                };
+                match self.active_cartridge {
+                    CartridgeKind::Qinghe => self.qinghe.camera.zoom(steps),
+                    CartridgeKind::Fps => self.fps_mode.zoom(steps),
+                }
+            }
+            WindowEvent::KeyboardInput { event, .. } => {
+                let PhysicalKey::Code(code) = event.physical_key else {
+                    return;
+                };
+                if event.state == ElementState::Released {
+                    self.pressed_keys.remove(&code);
+                    return;
+                }
+                let is_fresh_press = self.pressed_keys.insert(code) && !event.repeat;
+                if !is_fresh_press {
+                    return;
+                }
+
+                match code {
+                    KeyCode::Escape => {
+                        event_loop.exit();
+                    }
+                    KeyCode::F12 => {
+                        self.save_screenshot_png();
+                    }
+                    KeyCode::Tab => {
+                        if self.active_cartridge == CartridgeKind::Fps {
+                            self.fps_mode.toggle_sub_mode();
+                            let label = match self.fps_mode.sub_mode {
+                                FpsSubMode::CarbineInspect5000Km => "5000KM RIFLE INSPECT",
+                                FpsSubMode::WarhorseGallop1000Km => "1000KM WARHORSE GALLOP",
+                            };
+                            self.clock.set_toast(label, 2.5);
+                        } else {
+                            self.active_cartridge = CartridgeKind::Fps;
+                            self.clock.set_toast("SWITCHED TO FPS CARTRIDGE", 2.5);
+                        }
+                    }
+                    KeyCode::F5 => {
+                        self.active_cartridge = match self.active_cartridge {
+                            CartridgeKind::Qinghe => CartridgeKind::Fps,
+                            CartridgeKind::Fps => CartridgeKind::Qinghe,
+                        };
+                        let label = match self.active_cartridge {
+                            CartridgeKind::Qinghe => "CARTRIDGE: QINGHE 1122",
+                            CartridgeKind::Fps => "CARTRIDGE: FPS SHOWCASE",
+                        };
+                        self.clock.set_toast(label, 2.5);
+                    }
+                    KeyCode::KeyC if self.active_cartridge == CartridgeKind::Qinghe => {
+                        self.qinghe.queue_crouch_toggle();
+                    }
+                    KeyCode::KeyE if self.active_cartridge == CartridgeKind::Qinghe => {
+                        self.qinghe.queue_silent_takedown();
+                        self.qinghe.queue_interact();
+                    }
+                    KeyCode::KeyF => match self.active_cartridge {
+                        CartridgeKind::Qinghe => self.qinghe.queue_fire_suppressed(),
+                        CartridgeKind::Fps => {
+                            if self.fps_mode.sub_mode == FpsSubMode::CarbineInspect5000Km {
+                                self.fps_mode.carbine.pull_charging_handle();
+                                self.clock.set_toast("CHARGING HANDLE PULLED 78MM", 2.0);
+                            }
+                        }
+                    },
+                    KeyCode::KeyG if self.active_cartridge == CartridgeKind::Fps => {
+                        if self.fps_mode.sub_mode == FpsSubMode::CarbineInspect5000Km {
+                            self.fps_mode.carbine.release_charging_handle();
+                            self.clock.set_toast("BOLT RELEASED", 2.0);
+                        }
+                    }
+                    KeyCode::KeyM if self.active_cartridge == CartridgeKind::Fps => {
+                        if self.fps_mode.sub_mode == FpsSubMode::CarbineInspect5000Km {
+                            self.fps_mode.carbine.toggle_magazine_tilt();
+                        }
+                    }
+                    KeyCode::KeyR => match self.active_cartridge {
+                        CartridgeKind::Qinghe => {
+                            self.qinghe.toggle_roof_cutaway();
+                            let msg = if self.qinghe.roof_cutaway_active {
+                                "ROOF CUTAWAY ON (NO LEAK)"
+                            } else {
+                                "ROOF CUTAWAY OFF"
+                            };
+                            self.clock.set_toast(msg, 2.5);
+                        }
+                        CartridgeKind::Fps => {
+                            if self.fps_mode.sub_mode == FpsSubMode::CarbineInspect5000Km {
+                                self.fps_mode.carbine.toggle_auto_sway();
+                            }
+                        }
+                    },
+                    KeyCode::Digit1 if self.active_cartridge == CartridgeKind::Qinghe => {
+                        self.qinghe.switch_camera_rig(CameraRigMode::Tactical);
+                        self.clock.set_toast("RIG: 1 TACTICAL TOP-DOWN", 2.0);
+                    }
+                    KeyCode::Digit2 if self.active_cartridge == CartridgeKind::Qinghe => {
+                        self.qinghe.switch_camera_rig(CameraRigMode::OverTheShoulder);
+                        self.clock.set_toast("RIG: 2 OVER-THE-SHOULDER", 2.0);
+                    }
+                    KeyCode::Digit3 if self.active_cartridge == CartridgeKind::Qinghe => {
+                        self.qinghe.switch_camera_rig(CameraRigMode::FirstPerson);
+                        self.clock.set_toast("RIG: 3 FIRST-PERSON", 2.0);
+                    }
+                    KeyCode::Digit4 if self.active_cartridge == CartridgeKind::Qinghe => {
+                        self.qinghe.switch_camera_rig(CameraRigMode::FreeFlight);
+                        self.clock.set_toast("RIG: 4 FREE-FLIGHT 6-DOF", 2.0);
+                    }
+                    KeyCode::Space if self.active_cartridge == CartridgeKind::Qinghe => {
+                        self.qinghe.toggle_pause();
+                        let msg = if self.qinghe.paused {
+                            "PAUSED: CLICK ENTITY TO ANCHOR"
+                        } else {
+                            "SIMULATION RESUMED"
+                        };
+                        self.clock.set_toast(msg, 2.5);
+                    }
+                    KeyCode::KeyI if self.active_cartridge == CartridgeKind::Qinghe => {
+                        self.capture_som_4in1();
+                    }
+                    KeyCode::KeyH if self.active_cartridge == CartridgeKind::Qinghe => {
+                        self.qinghe.reset();
+                        self.clock.set_toast("MISSION 01 RESET (30/30 AMMO)", 2.5);
+                    }
+                    _ => {}
+                }
+            }
+            WindowEvent::RedrawRequested => {
+                if self.smoke.is_some() {
+                    self.run_smoke_window_step(event_loop);
+                    return;
+                }
+                self.poll_hot_reload();
+                let (dt_s, sim_steps) = self.clock.tick_frame();
+                self.apply_continuous_controls(dt_s, sim_steps);
+
+                let Some((surf_w, surf_h)) = self.backend.as_ref().map(WindowSurfaceBackend::size)
+                else {
+                    return;
+                };
+                let (snap, hud_canvas) = self.build_current_snapshot_and_hud(surf_w, surf_h);
+                if let Some(backend) = self.backend.as_mut() {
+                    if let Err(err) = backend.render_and_present(
+                        &self.shaders,
+                        &snap,
+                        Some((&hud_canvas.pixels, HUD_WIDTH, HUD_HEIGHT)),
+                    ) {
+                        eprintln!("[nomos-player] present error: {err}");
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn about_to_wait(&mut self, _event_loop: &ActiveEventLoop) {
+        if let Some(window) = self.window.as_ref() {
+            window.request_redraw();
+        }
+    }
+}
+
+fn main() -> ExitCode {
+    let raw_args: Vec<String> = std::env::args().skip(1).collect();
+    let config = match parse_cli_args(&raw_args) {
+        Ok(Some(c)) => c,
+        Ok(None) => return ExitCode::SUCCESS,
+        Err(err) => {
+            eprintln!("error: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let mut app = match PlayerApp::new(config) {
+        Ok(a) => a,
+        Err(err) => {
+            eprintln!("error: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let event_loop = match EventLoop::new() {
+        Ok(el) => el,
+        Err(err) => {
+            eprintln!("error: failed to create winit event loop: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    event_loop.set_control_flow(ControlFlow::Poll);
+
+    if let Err(err) = event_loop.run_app(&mut app) {
+        eprintln!("error: event loop failed: {err}");
+        return ExitCode::FAILURE;
+    }
+
+    if let Some(err) = app.fatal_error {
+        eprintln!("error: {err}");
+        return ExitCode::FAILURE;
+    }
+    if let Some(smoke) = app.smoke {
+        if let Some(err) = smoke.error {
+            eprintln!("[smoke-window] FAIL: {err}");
+            return ExitCode::FAILURE;
+        }
+        if !smoke.completed {
+            eprintln!("[smoke-window] FAIL: exited before completing all 4 phases");
+            return ExitCode::FAILURE;
+        }
+    }
+
+    ExitCode::SUCCESS
+}
+
+#[cfg(test)]
+mod tests {
+    use cartridge_tactical_stealth::vision::{
+        extract_scene_occluders, load_m01_resolved_scene, OccluderAabb,
+    };
+    use cartridge_tactical_stealth::SentryVisionInterlock;
+    use glam::Vec3;
+    use nomos_core::{CellId, Tick, WorldPos, MICROMETERS_PER_METER};
+    use nomos_ecs::EntityId;
+
+    use super::*;
+    use crate::camera::{CameraRigMode, QingheCameraController};
+    use crate::fps_mode::{FpsShowcaseMode, FpsSubMode};
+    use crate::hud::{render_hud_canvas, HudSelectedAnchor, HudState, QingheHudInfo, HUD_HEIGHT, HUD_WIDTH};
+    use crate::qinghe_mode::{build_sentry_vision_cone_mesh, clip_ray_distance_um, VISION_CONE_SECTORS};
+
+    #[test]
+    fn vision_cone_rays_clip_against_wall_and_wind_upward_ccw() {
+        let wall = OccluderAabb {
+            entity_id: "test_wall".to_owned(),
+            min_um: [-4 * MICROMETERS_PER_METER, 0, -6 * MICROMETERS_PER_METER],
+            max_um: [4 * MICROMETERS_PER_METER, 3 * MICROMETERS_PER_METER, -5 * MICROMETERS_PER_METER],
+            floor_layer: 0,
+        };
+        let sentry_pos = WorldPos::ZERO;
+        let vision = SentryVisionInterlock {
+            sight_range_um: 14 * MICROMETERS_PER_METER,
+            half_fov_micro_rad: 523_599,
+            alertness_permille: 0,
+            floor_cutaway_layer: 0,
+        };
+
+        // Looking straight North (-Z) toward wall at z = -5m must clip tightly around 5.0m!
+        let clipped = clip_ray_distance_um(sentry_pos, 0, vision.sight_range_um, std::slice::from_ref(&wall));
+        assert!(
+            (4_950_000..=5_020_000).contains(&clipped),
+            "expected ray clipped at ~5m wall face, got {clipped} um"
+        );
+
+        // Looking South (+Z) away from wall stays full 14m range
+        let open = clip_ray_distance_um(
+            sentry_pos,
+            3_141_593,
+            vision.sight_range_um,
+            std::slice::from_ref(&wall),
+        );
+        assert_eq!(open, 14 * MICROMETERS_PER_METER);
+
+        let (fan, rim) = build_sentry_vision_cone_mesh(
+            sentry_pos,
+            0,
+            vision,
+            std::slice::from_ref(&wall),
+            WorldPos::from_meters_i64(0, 10, 10).unwrap(),
+            VISION_CONE_SECTORS,
+        );
+        assert_eq!(fan.len(), VISION_CONE_SECTORS * 3);
+        assert!(!rim.is_empty());
+
+        // Every fan triangle must wind CCW with upward (+Y) normal so Face::Back never culls it!
+        for tri in fan.as_chunks::<3>().0 {
+            let a = Vec3::new(tri[0].pos_u[0], tri[0].pos_u[1], tri[0].pos_u[2]);
+            let b = Vec3::new(tri[1].pos_u[0], tri[1].pos_u[1], tri[1].pos_u[2]);
+            let c = Vec3::new(tri[2].pos_u[0], tri[2].pos_u[1], tri[2].pos_u[2]);
+            let normal = (b - a).cross(c - a);
+            assert!(
+                normal.y >= 0.0,
+                "vision cone triangle wound upside-down: normal={normal:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn hud_canvas_has_opaque_bars_and_clear_transparent_center() {
+        let state = HudState {
+            cartridge_badge: "QINGHE 1122 M01".to_owned(),
+            tick: 42,
+            fps: 60,
+            camera_rig_label: "TACTICAL",
+            qinghe: Some(QingheHudInfo {
+                ammo_current: 29,
+                ammo_cap: 30,
+                crouched: true,
+                alert_state: cartridge_tactical_stealth::mission::AlertState::Suspicious,
+                roof_cutaway: true,
+                objective_complete: false,
+                sentries_alive: 3,
+                sentries_total: 3,
+            }),
+            fps_rifle: None,
+            fps_warhorse: None,
+            paused: true,
+            selected_anchor: Some(HudSelectedAnchor {
+                badge_id: 2,
+                entity_name: "watchtower_east".to_owned(),
+                hit_pos_m: [10.0, 3.25, -12.0],
+            }),
+            world_pos_m: [-1.5, 0.0, -4.2],
+            cell_id: CellId::new(0, 0, -1),
+            toast: Some("ROOF CUTAWAY ON".to_owned()),
+            crosshair_norm: None,
+        };
+        let canvas = render_hud_canvas(&state);
+        assert_eq!(canvas.width, HUD_WIDTH);
+        assert_eq!(canvas.height, HUD_HEIGHT);
+
+        let alpha_at = |x: u32, y: u32| canvas.pixels[((y * HUD_WIDTH + x) * 4 + 3) as usize];
+        // Top bar, pause banner, and bottom bar are visible (alpha > 150)
+        assert!(alpha_at(16, 10) > 150);
+        assert!(alpha_at(HUD_WIDTH / 2, 42) > 150);
+        assert!(alpha_at(16, HUD_HEIGHT - 10) > 150);
+        // Center 3D viewport must remain 100% transparent (alpha == 0)
+        assert_eq!(alpha_at(HUD_WIDTH / 2, HUD_HEIGHT / 2), 0);
+        assert_eq!(alpha_at(120, 180), 0);
+    }
+
+    #[test]
+    fn all_four_camera_rigs_produce_valid_lwc_views_and_wasd_mapping() {
+        let mut cam = QingheCameraController::new();
+        let scout = WorldPos::from_meters_i64(-2, 0, -6).unwrap();
+
+        for mode in [
+            CameraRigMode::Tactical,
+            CameraRigMode::OverTheShoulder,
+            CameraRigMode::FirstPerson,
+            CameraRigMode::FreeFlight,
+        ] {
+            cam.switch_mode(mode, scout, 0, false);
+            let view = cam.scene_camera_view(scout, false);
+            let delta = view.target.camera_relative_meters_f32(view.origin);
+            assert!(
+                delta.length() > 1.0,
+                "camera rig {mode:?} produced degenerate look vector: {delta:?}"
+            );
+        }
+
+        // At yaw = 0, W moves strictly North (-Z = -1000), D moves East (+X = +1000)
+        cam.switch_mode(CameraRigMode::OverTheShoulder, scout, 0, false);
+        assert_eq!(cam.camera_relative_move_permille(0.0, 1.0), (0, -1000));
+        assert_eq!(cam.camera_relative_move_permille(1.0, 0.0), (1000, 0));
+    }
+
+    #[test]
+    fn fps_5000km_rifle_and_1000km_warhorse_snapshots_build_cleanly() {
+        let mut fps = FpsShowcaseMode::new();
+        fps.carbine.set_charging_handle_immediate(78_000);
+        assert_eq!(fps.carbine.last_frame.cell_id, CellId::new(78_125, 0, -78_125));
+        assert!(fps.carbine.last_frame.camera_relative_error_mm < 0.05);
+        assert!(fps.carbine.last_frame.naive_absolute_f32_error_mm > 100.0);
+
+        let rifle_snap = fps.build_snapshot(640, 360);
+        assert!(rifle_snap.draws.len() >= 18);
+
+        fps.toggle_sub_mode();
+        assert_eq!(fps.sub_mode, FpsSubMode::WarhorseGallop1000Km);
+        for _ in 0..6 {
+            fps.step_tick();
+        }
+        assert_eq!(fps.warhorse.position.cell_id(), CellId::new(15_625, 0, -15_625));
+        let horse_snap = fps.build_snapshot(640, 360);
+        assert!(horse_snap.draws.len() >= 20);
+    }
+
+    #[test]
+    fn cli_parser_and_director_anchor_json_roundtrip() {
+        let args: Vec<String> = [
+            "--cartridge",
+            "fps",
+            "--size",
+            "1024x600",
+            "--smoke-window",
+            "--capture-dir",
+            "target/custom_smoke",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        let cfg = parse_cli_args(&args).unwrap().unwrap();
+        assert_eq!(cfg.cartridge, CartridgeKind::Fps);
+        assert_eq!((cfg.width, cfg.height), (1024, 600));
+        assert!(cfg.smoke_window);
+        assert_eq!(cfg.capture_dir, PathBuf::from("target/custom_smoke"));
+
+        let anchor = DirectorSpatialAnchor {
+            paused_at_tick: Tick(24),
+            selected_som_badge_id: 2,
+            selected_entity: EntityId::new(1, 1),
+            hit_world_pos: WorldPos::from_meters_i64(10, 3, -12).unwrap(),
+            director_note: "Move watchtower \"east\" 2m west".to_owned(),
+        };
+        let json = serialize_director_anchor_json(&anchor, "watchtower_east");
+        assert_eq!(validate_director_anchor_json(&json).unwrap(), 2);
+
+        // Verify QingheMode builds complete snapshot with vision cones + occluders cleanly
+        let lock = load_m01_resolved_scene();
+        assert!(!extract_scene_occluders(&lock).is_empty());
+        let q = QingheMode::new(resolve_workspace_path(DEFAULT_SCENE_REL));
+        let (snap, _) = q.build_snapshot(640, 360);
+        assert!(snap.draws.len() > 10);
+        assert!(snap.custom_draws.len() >= 6); // 3 sentries x (fan + rim)
+    }
+}

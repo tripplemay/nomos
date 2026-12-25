@@ -24,7 +24,7 @@ use objc2_metal::{
 };
 
 use crate::scene_renderer::{
-    DrawUniforms, RenderedFrame, SceneRenderSnapshot, CLEAR_COLOR_RGBA,
+    DrawUniforms, RenderedFrame, SceneRenderSnapshot, CLEAR_COLOR_RGBA, UNIT_CUBE_VERTEX_COUNT,
 };
 use crate::shader::CompiledShaderPair;
 use crate::{RhiBackendTrack, RhiError};
@@ -315,7 +315,7 @@ impl MetalBackend {
             encoder.setFragmentSamplerState_atIndex(Some(sampler), 0);
         }
 
-        let vertex_count = snapshot.vertices.len();
+        let cube_vertex_count = (UNIT_CUBE_VERTEX_COUNT as usize).min(snapshot.vertices.len());
         for draw in &snapshot.draws {
             let draw_bytes = bytemuck::bytes_of(&draw.uniforms);
             // SAFETY: setVertexBytes/setFragmentBytes copies draw_bytes inline (96B << 4KB limit).
@@ -335,7 +335,25 @@ impl MetalBackend {
                 encoder.drawPrimitives_vertexStart_vertexCount(
                     MTLPrimitiveType::Triangle,
                     0,
-                    vertex_count,
+                    cube_vertex_count,
+                );
+            }
+        }
+        for draw in &snapshot.custom_draws {
+            if draw.vertex_count == 0 {
+                continue;
+            }
+            let draw_bytes = bytemuck::bytes_of(&draw.uniforms);
+            // SAFETY: setVertexBytes/setFragmentBytes copies draw_bytes inline (96B << 4KB limit).
+            unsafe {
+                let ptr = NonNull::new(draw_bytes.as_ptr().cast_mut().cast::<c_void>())
+                    .ok_or_else(|| RhiError::Backend("null custom draw uniforms ptr".to_owned()))?;
+                encoder.setVertexBytes_length_atIndex(ptr, core::mem::size_of::<DrawUniforms>(), 1);
+                encoder.setFragmentBytes_length_atIndex(ptr, core::mem::size_of::<DrawUniforms>(), 1);
+                encoder.drawPrimitives_vertexStart_vertexCount(
+                    MTLPrimitiveType::Triangle,
+                    draw.vertex_start as usize,
+                    draw.vertex_count as usize,
                 );
             }
         }

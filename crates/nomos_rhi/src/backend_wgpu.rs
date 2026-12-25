@@ -4,7 +4,9 @@ use std::sync::Mutex;
 
 use wgpu::util::DeviceExt;
 
-use crate::scene_renderer::{RenderedFrame, SceneRenderSnapshot, CLEAR_COLOR_RGBA};
+use crate::scene_renderer::{
+    RenderedFrame, SceneRenderSnapshot, CLEAR_COLOR_RGBA, UNIT_CUBE_VERTEX_COUNT,
+};
 use crate::shader::CompiledShaderPair;
 use crate::{RhiBackendTrack, RhiError};
 
@@ -331,16 +333,18 @@ impl WgpuBackend {
         let depth_view = depth_tex.create_view(&wgpu::TextureViewDescriptor::default());
 
         // Dedicated DrawUniforms buffer + BindGroup per draw avoids overwrite hazards inside one pass.
-        let mut draw_bind_groups = Vec::with_capacity(snapshot.draws.len());
-        for draw in &snapshot.draws {
+        let cube_vertex_count = UNIT_CUBE_VERTEX_COUNT.min(snapshot.vertices.len() as u32);
+        let mut draw_calls =
+            Vec::with_capacity(snapshot.draws.len() + snapshot.custom_draws.len());
+        let make_draw_bg = |uniforms: &crate::scene_renderer::DrawUniforms| {
             let draw_buf = self
                 .device
                 .create_buffer_init(&wgpu::util::BufferInitDescriptor {
                     label: Some("nomos_draw_uniforms"),
-                    contents: bytemuck::bytes_of(&draw.uniforms),
+                    contents: bytemuck::bytes_of(uniforms),
                     usage: wgpu::BufferUsages::UNIFORM,
                 });
-            let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            self.device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("nomos_draw_bg"),
                 layout: bind_group_layout,
                 entries: &[
@@ -365,8 +369,16 @@ impl WgpuBackend {
                         resource: wgpu::BindingResource::Sampler(&sampler),
                     },
                 ],
-            });
-            draw_bind_groups.push(bg);
+            })
+        };
+        for draw in &snapshot.draws {
+            draw_calls.push((make_draw_bg(&draw.uniforms), 0..cube_vertex_count));
+        }
+        for draw in &snapshot.custom_draws {
+            if draw.vertex_count > 0 {
+                let end = draw.vertex_start.saturating_add(draw.vertex_count);
+                draw_calls.push((make_draw_bg(&draw.uniforms), draw.vertex_start..end));
+            }
         }
 
         let unpadded_bytes_per_row = snapshot.width * 4;
@@ -415,10 +427,9 @@ impl WgpuBackend {
                 multiview_mask: None,
             });
             rpass.set_pipeline(pipeline);
-            let vertex_count = snapshot.vertices.len() as u32;
-            for bg in &draw_bind_groups {
+            for (bg, range) in &draw_calls {
                 rpass.set_bind_group(0, bg, &[]);
-                rpass.draw(0..vertex_count, 0..1);
+                rpass.draw(range.clone(), 0..1);
             }
         }
 

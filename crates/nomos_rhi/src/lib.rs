@@ -20,6 +20,7 @@ pub mod plugins;
 pub mod rayquery_gi;
 pub mod scene_renderer;
 pub mod shader;
+pub mod surface;
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -61,13 +62,15 @@ pub use rayquery_gi::{
 };
 pub use scene_renderer::{
     look_at_rh_deterministic, perspective_rh_zero_to_one, procedural_song_timber_albedo_64x64,
-    unit_cube_vertices, DrawUniforms, FrameUniforms, RenderedFrame, SceneDrawItem,
-    SceneRenderSnapshot, VertexData, CLEAR_COLOR_RGBA,
+    unit_cube_vertices, CustomDrawItem, DrawUniforms, FrameUniforms, RenderedFrame,
+    SceneCameraView, SceneDrawItem, SceneRenderSnapshot, VertexData, CLEAR_COLOR_RGBA,
+    UNIT_CUBE_VERTEX_COUNT,
 };
 pub use shader::{
     validate_spirv_binary, CompiledComputeTriTrack, CompiledShaderPair, ShaderCompileError,
     ShaderCompilerOrigin, SlangCompiler, SPIRV_MAGIC,
 };
+pub use surface::{SurfacePresentInfo, WindowSurfaceBackend};
 
 /// Number of engine-wide immutable static samplers (`SamplerState[8]`).
 pub const STATIC_SAMPLER_COUNT: usize = 8;

@@ -32,3 +32,4 @@ nomos_ui.workspace = true
 nomos_wasm_host.workspace = true
 nomos_world_ir.workspace = true
 notify.workspace = true
+winit.workspace = true

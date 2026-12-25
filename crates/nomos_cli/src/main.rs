@@ -7,6 +7,7 @@
 mod commands;
 mod dev;
 mod doctor_ext;
+mod play;
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -86,6 +87,7 @@ fn main() -> ExitCode {
         "resolve" => run_resolve(&args[1..]),
         "parity" => run_parity(&args[1..]),
         "inspect" => run_inspect(&args[1..]),
+        "play" => play::run_play(&args[1..]),
         "dev" => dev::run_dev(&args[1..]),
         "cook" => commands::run_cook(&args[1..]),
         "qc" => commands::run_qc(&args[1..]),
@@ -115,6 +117,8 @@ fn print_help() {
     println!("  parity [--wasm <p>] [--seed <n>]  Verify 1,000-tick Native ARM64 vs WASM32 BLAKE3 parity");
     println!("  inspect [--scene <dir>] [--out <dir>] [--size <WxH>]");
     println!("                               Render 4-in-1 3D-SoM diagnostic panels & spatial_hypergraph.json");
+    println!("  play [--scene <dir>] [--size <WxH>] [--smoke-window] [--capture-dir <dir>]");
+    println!("                               Launch native macOS Metal interactive sandbox (KCC + 4 cams + Cutaway + 3D-SoM)");
     println!("  dev [--once|--smoke-hot-reload]  Live <500ms Slang/RON hot-reload Metal & WebGPU loop");
     println!("  cook [--scene <dir>] [--out <dir>] [--wasm <path>]");
     println!("                               Distill scene into <25 MiB instant-play WebGPU bundle");
@@ -348,7 +352,7 @@ fn run_parity(args: &[String]) -> ExitCode {
     }
 }
 
-fn parse_size_arg(raw: &str) -> Result<(u32, u32), String> {
+pub(crate) fn parse_size_arg(raw: &str) -> Result<(u32, u32), String> {
     let (w_str, h_str) = raw
         .split_once('x')
         .or_else(|| raw.split_once('X'))
@@ -365,7 +369,7 @@ fn parse_size_arg(raw: &str) -> Result<(u32, u32), String> {
     Ok((w, h))
 }
 
-fn resolve_default_shader_path() -> std::path::PathBuf {
+pub(crate) fn resolve_default_shader_path() -> std::path::PathBuf {
     let cwd_path = Path::new("shaders/pbr_basic.slang");
     if cwd_path.exists() {
         cwd_path.to_path_buf()

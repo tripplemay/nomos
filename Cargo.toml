@@ -21,6 +21,7 @@ members = [
     "cartridges/tactical_stealth",
     "cartridges/fps_showcase",
     "tools/wasm_parity_guest",
+    "tools/nomos_player",
 ]
 
 [workspace.package]
@@ -74,3 +75,4 @@ objc2 = "0.6"
 objc2-metal = "0.3.2"
 objc2-foundation = "0.3.2"
 taffy = "0.17.0"
+winit = "0.30"

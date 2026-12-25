@@ -1,0 +1,747 @@
+//! Playable *《清河寨：1122》* Mission 01 (`m01_qinghe_relay`) interactive mode.
+//!
+//! Drives real `cartridge_tactical_stealth::Mission01Session` at fixed `20 Hz` authoritative ticks,
+//! keeps a live synchronized `ResolvedSceneLockfile` for both Metal 3D rendering AND
+//! `nomos_mcp::raycast_select_entity`, and builds wall-clipped 3D sentry vision-cone meshes,
+//! pulsing objective beacon, and suppressed rifle tracers.
+
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+
+use cartridge_tactical_stealth::mission::{
+    input_bits, AlertState, Mission01Session, SentryRuntimeState,
+};
+use cartridge_tactical_stealth::vision::{
+    compute_floor_cutaway_masks, extract_scene_occluders, is_line_of_sight_occluded,
+    load_m01_resolved_scene, OccluderAabb,
+};
+use cartridge_tactical_stealth::SentryVisionInterlock;
+use glam::{I64Vec3, Mat4, Vec3};
+use nomos_core::{math::DetMath, WorldPos, MICROMETERS_PER_METER};
+use nomos_ecs::SimTransform;
+use nomos_input::QuantizedInputFrame;
+use nomos_mcp::{raycast_select_entity, DirectorSpatialAnchor};
+use nomos_rhi::{DrawUniforms, SceneCameraView, SceneRenderSnapshot, VertexData};
+use nomos_world_ir::{
+    resolve_scene_directory, BoundsUm, PrefabColliderSpec, PrefabRef, ResolvedEntityRecord,
+    ResolvedSceneLockfile,
+};
+
+use crate::camera::{CameraRigMode, QingheCameraController};
+use crate::hud::{HudSelectedAnchor, HudState, QingheHudInfo};
+
+/// Number of rays across each sentry's `[-half_fov, +half_fov]` fan (`16` sectors -> `17` rays).
+pub const VISION_CONE_SECTORS: usize = 16;
+
+/// Ground-hugging elevation (`8 cm`) for floor-projected 3D sentry sight cones.
+const VISION_CONE_Y_UM: i64 = 80_000;
+
+/// Luminous suppressed rifle tracer rendered briefly after firing.
+#[derive(Clone, Copy, Debug)]
+pub struct ActiveTracer {
+    pub start: WorldPos,
+    pub end: WorldPos,
+    pub frames_remaining: u32,
+}
+
+/// Active Spacebar-Pause 3D-SoM raycast selection anchor.
+#[derive(Clone, Debug)]
+pub struct SelectedAnchorInfo {
+    pub anchor: DirectorSpatialAnchor,
+    pub entity_name: String,
+}
+
+/// Live Mission 01 gameplay + 3D tactical visualization state.
+pub struct QingheMode {
+    pub session: Mission01Session,
+    pub scene_dir: PathBuf,
+    pub base_lockfile: ResolvedSceneLockfile,
+    pub live_lockfile: ResolvedSceneLockfile,
+    pub camera: QingheCameraController,
+    pub roof_cutaway_active: bool,
+    pub paused: bool,
+    pub selected_anchor: Option<SelectedAnchorInfo>,
+    pub active_tracer: Option<ActiveTracer>,
+    pub visual_frame_counter: u64,
+    pending_crouch: bool,
+    pending_fire: bool,
+    pending_takedown: bool,
+    pending_interact: bool,
+}
+
+impl QingheMode {
+    /// Loads `m01_qinghe_relay` from `scene_dir` (falling back to embedded lockfile) and boots Mission 01.
+    pub fn new(scene_dir: PathBuf) -> Self {
+        let base_lockfile =
+            resolve_scene_directory(&scene_dir).unwrap_or_else(|_| load_m01_resolved_scene());
+        let mut session = Mission01Session::new();
+        session.occluders = extract_scene_occluders(&base_lockfile);
+        let live_lockfile = base_lockfile.clone();
+        let mut mode = Self {
+            session,
+            scene_dir,
+            base_lockfile,
+            live_lockfile,
+            camera: QingheCameraController::new(),
+            roof_cutaway_active: false,
+            paused: false,
+            selected_anchor: None,
+            active_tracer: None,
+            visual_frame_counter: 0,
+            pending_crouch: false,
+            pending_fire: false,
+            pending_takedown: false,
+            pending_interact: false,
+        };
+        mode.sync_live_lockfile();
+        mode
+    }
+
+    /// Hot-reloads architectural & prop `.ron` files from disk without losing live gameplay state.
+    pub fn reload_scene_from_disk(&mut self) -> Result<String, String> {
+        let reloaded = resolve_scene_directory(&self.scene_dir).map_err(|e| e.to_string())?;
+        self.session.occluders = extract_scene_occluders(&reloaded);
+        self.base_lockfile = reloaded;
+        self.sync_live_lockfile();
+        Ok(format!(
+            "SCENE RELOADED ({} ENTITIES)",
+            self.live_lockfile.entities.len()
+        ))
+    }
+
+    /// Resets Mission 01 back to tick 0 with full 30/30 expedition rifle ammo.
+    pub fn reset(&mut self) {
+        self.session = Mission01Session::new();
+        self.session.occluders = extract_scene_occluders(&self.base_lockfile);
+        self.paused = false;
+        self.selected_anchor = None;
+        self.active_tracer = None;
+        self.pending_crouch = false;
+        self.pending_fire = false;
+        self.pending_takedown = false;
+        self.pending_interact = false;
+        self.sync_live_lockfile();
+    }
+
+    pub fn queue_crouch_toggle(&mut self) {
+        self.pending_crouch = true;
+    }
+
+    pub fn queue_fire_suppressed(&mut self) {
+        self.pending_fire = true;
+    }
+
+    pub fn queue_silent_takedown(&mut self) {
+        self.pending_takedown = true;
+    }
+
+    pub fn queue_interact(&mut self) {
+        self.pending_interact = true;
+    }
+
+    /// Toggles presentation-only Roof Cutaway (`ROOF_CUTAWAY_NO_LEAK`) without mutating `SimWorld`.
+    pub fn toggle_roof_cutaway(&mut self) {
+        self.roof_cutaway_active = !self.roof_cutaway_active;
+        self.session.active_cutaway_floor = u16::from(self.roof_cutaway_active);
+        self.session.floor_visibility_masks =
+            compute_floor_cutaway_masks(self.session.active_cutaway_floor, 1);
+    }
+
+    /// Toggles `Space` simulation pause / 3D-SoM Director Raycast Anchor Mode.
+    pub fn toggle_pause(&mut self) {
+        self.paused = !self.paused;
+    }
+
+    /// Switches universal camera rig (`1`..`4`).
+    pub fn switch_camera_rig(&mut self, rig: CameraRigMode) {
+        let tf = self.session.scout_transform();
+        let crouched = self.session.scout_state().crouched == 1;
+        self.camera
+            .switch_mode(rig, tf.position, tf.yaw_micro_rad, crouched);
+    }
+
+    /// Steps one authoritative `20 Hz` simulation tick with quantized movement input.
+    pub fn step_sim_tick(&mut self, move_x_permille: i16, move_z_permille: i16) {
+        if self.paused {
+            return;
+        }
+        let mut mask = 0_u32;
+        if self.pending_crouch {
+            mask |= input_bits::CROUCH_TOGGLE;
+            self.pending_crouch = false;
+        }
+        if self.pending_fire {
+            mask |= input_bits::FIRE_SUPPRESSED;
+            self.pending_fire = false;
+        }
+        if self.pending_takedown {
+            mask |= input_bits::SILENT_TAKEDOWN;
+            self.pending_takedown = false;
+        }
+        if self.pending_interact {
+            mask |= input_bits::INTERACT_OBJECTIVE;
+            self.pending_interact = false;
+        }
+
+        let ammo_before = self.session.scout_ammo().current_rounds;
+        let frame = QuantizedInputFrame {
+            tick: self.session.sim.tick(),
+            move_x_permille,
+            move_z_permille,
+            aim_yaw_delta_micro_rad: 0,
+            aim_pitch_delta_micro_rad: 0,
+            action_buttons_mask: mask,
+        };
+        let _ = self.session.step_frame(frame);
+        let ammo_after = self.session.scout_ammo().current_rounds;
+
+        if ammo_after < ammo_before {
+            let scout_tf = self.session.scout_transform();
+            let crouched = self.session.scout_state().crouched == 1;
+            let muzzle_y = if crouched { 880_000 } else { 1_320_000 };
+            let start = scout_tf
+                .position
+                .saturating_translate(I64Vec3::new(0, muzzle_y, 0));
+            let hit_dist = clip_ray_distance_um(
+                scout_tf.position,
+                scout_tf.yaw_micro_rad,
+                24 * MICROMETERS_PER_METER,
+                &self.session.occluders,
+            );
+            let (sy, cy) = DetMath::sin_cos_f64(f64::from(scout_tf.yaw_micro_rad) * 1e-6_f64);
+            let end = start.saturating_translate(I64Vec3::new(
+                DetMath::round_f64(-sy * (hit_dist as f64)) as i64,
+                0,
+                DetMath::round_f64(-cy * (hit_dist as f64)) as i64,
+            ));
+            self.active_tracer = Some(ActiveTracer {
+                start,
+                end,
+                frames_remaining: 16,
+            });
+        }
+
+        self.sync_live_lockfile();
+    }
+
+    /// Advances presentation-only render animation timers (objective pulse & tracer fade).
+    pub fn tick_visual_frame(&mut self) {
+        self.visual_frame_counter = self.visual_frame_counter.wrapping_add(1);
+        if let Some(tracer) = self.active_tracer.as_mut() {
+            if tracer.frames_remaining > 1 {
+                tracer.frames_remaining -= 1;
+            } else {
+                self.active_tracer = None;
+            }
+        }
+    }
+
+    /// Synchronizes live dynamic scout & sentry transforms into `live_lockfile` so rendering and
+    /// `nomos_mcp::raycast_select_entity` share 100% identical world-space bounds.
+    pub fn sync_live_lockfile(&mut self) {
+        let mut lock = self.base_lockfile.clone();
+        let scout_tf = self.session.scout_transform();
+        let scout_state = self.session.scout_state();
+        let scout_height_um = if scout_state.crouched == 1 {
+            1_100_000
+        } else {
+            1_800_000
+        };
+
+        if let Some(rec) = lock.entities.iter_mut().find(|e| e.id == "vanguard_scout") {
+            rec.world_pos = scout_tf.position;
+            rec.cell_id = scout_tf.position.cell_id();
+            rec.yaw_micro_rad = scout_tf.yaw_micro_rad;
+            rec.bounds_um.max_um[1] = scout_height_um;
+        }
+
+        for (idx, spec) in self.session.sentries.iter().enumerate() {
+            let sentry_ent = self.session.sentry_entities[idx];
+            let Some(tf) = self.session.sim.get_component::<SimTransform>(sentry_ent) else {
+                continue;
+            };
+            let alive = self
+                .session
+                .sim
+                .get_component::<SentryRuntimeState>(sentry_ent)
+                .is_none_or(|r| r.alive == 1);
+            let height_um = if alive { 1_800_000 } else { 320_000 };
+
+            if let Some(rec) = lock.entities.iter_mut().find(|e| e.id == spec.id) {
+                rec.world_pos = tf.position;
+                rec.cell_id = tf.position.cell_id();
+                rec.yaw_micro_rad = tf.yaw_micro_rad;
+                rec.bounds_um.max_um[1] = height_um;
+            } else {
+                // Append courtyard patrol sentry cleanly at the end (preserving indices 0..8).
+                lock.entities.push(ResolvedEntityRecord {
+                    id: spec.id.clone(),
+                    prefab: PrefabRef("cas://qinghe_1122/jin_heavy_sentry_v1".to_owned()),
+                    world_pos: tf.position,
+                    cell_id: tf.position.cell_id(),
+                    yaw_micro_rad: tf.yaw_micro_rad,
+                    bounds_um: BoundsUm {
+                        min_um: [-350_000, 0, -350_000],
+                        max_um: [350_000, height_um, 350_000],
+                    },
+                    merged_fields: BTreeMap::new(),
+                    collider: Some(PrefabColliderSpec::Capsule {
+                        half_cylinder_height_um: 550_000,
+                        radius_um: 350_000,
+                    }),
+                });
+            }
+        }
+
+        lock.resolved_blake3 = ResolvedSceneLockfile::compute_resolved_blake3(&lock.entities);
+        self.live_lockfile = lock;
+    }
+
+    /// Runs Spacebar-Pause `nomos_mcp::raycast_select_entity` at pixel `(px, py)` against `live_lockfile`.
+    pub fn raycast_select_at_pixel(
+        &mut self,
+        px: f32,
+        py: f32,
+        viewport_w: u32,
+        viewport_h: u32,
+        note: &str,
+    ) -> Option<SelectedAnchorInfo> {
+        let cam = self.current_camera_view();
+        let anchor = raycast_select_entity(
+            &self.live_lockfile,
+            cam.origin,
+            cam.target,
+            cam.fov_y_rad,
+            viewport_w,
+            viewport_h,
+            px,
+            py,
+            self.session.sim.tick(),
+            note,
+        )?;
+        let idx = anchor.selected_entity.index as usize;
+        let entity_name = self
+            .live_lockfile
+            .entities
+            .get(idx)
+            .map_or_else(|| format!("entity_{idx}"), |e| e.id.clone());
+        let info = SelectedAnchorInfo {
+            anchor,
+            entity_name,
+        };
+        self.selected_anchor = Some(info.clone());
+        Some(info)
+    }
+
+    /// Current resolved `SceneCameraView` for Mission 01.
+    pub fn current_camera_view(&self) -> SceneCameraView {
+        let scout_tf = self.session.scout_transform();
+        let crouched = self.session.scout_state().crouched == 1;
+        self.camera.scene_camera_view(scout_tf.position, crouched)
+    }
+
+    /// Builds the full 3D PBR `SceneRenderSnapshot` including static architecture, live actors,
+    /// roof cutaway, selection beacon, wall-clipped 3D sentry vision cones, pulsing objective
+    /// pillar, and active rifle tracer beam.
+    pub fn build_snapshot(&self, width: u32, height: u32) -> (SceneRenderSnapshot, SceneCameraView) {
+        let cam = self.current_camera_view();
+        let selected_id = self
+            .selected_anchor
+            .as_ref()
+            .map(|s| s.entity_name.as_str());
+
+        let mut snap = SceneRenderSnapshot::from_resolved_scene_with_camera(
+            &self.live_lockfile,
+            cam,
+            width,
+            height,
+            self.roof_cutaway_active,
+            selected_id,
+        );
+
+        // 1. Scout directional visor + suppressed rifle silhouette indicator
+        let scout_tf = self.session.scout_transform();
+        let scout_state = self.session.scout_state();
+        let crouched = scout_state.crouched == 1;
+        let rifle_y = if crouched { 0.78_f32 } else { 1.24_f32 };
+        snap.append_world_box(
+            cam.origin,
+            scout_tf.position,
+            scout_tf.yaw_micro_rad,
+            Vec3::new(0.10, 0.10, 0.85),
+            Vec3::new(0.22, rifle_y, -0.45),
+            [0.24, 0.88, 0.84, 1.0],
+            [0.65, 0.30, 0.0, 7.0],
+        );
+
+        // 2. Real-time wall-clipped 3D sentry vision cone fans (custom meshes at y = 0.08 m)
+        for (idx, &sentry_ent) in self.session.sentry_entities.iter().enumerate() {
+            let Some(rt) = self.session.sim.get_component::<SentryRuntimeState>(sentry_ent) else {
+                continue;
+            };
+            if rt.alive == 0 {
+                continue;
+            }
+            let Some(tf) = self.session.sim.get_component::<SimTransform>(sentry_ent) else {
+                continue;
+            };
+            let Some(vis) = self
+                .session
+                .sim
+                .get_component::<SentryVisionInterlock>(sentry_ent)
+            else {
+                continue;
+            };
+
+            let alert = AlertState::from_code(rt.alert_state_code);
+            let (fill_color, edge_color) = match alert {
+                AlertState::Unaware => ([0.14, 0.82, 0.38, 1.0], [0.32, 1.35, 0.64, 1.0]),
+                AlertState::Suspicious => ([1.25, 0.76, 0.12, 1.0], [1.75, 1.15, 0.24, 1.0]),
+                AlertState::Alarmed => ([1.45, 0.16, 0.14, 1.0], [2.10, 0.36, 0.28, 1.0]),
+            };
+
+            // Stagger cone elevation by alert priority & sentry index to eliminate z-fighting
+            // where vision cones overlap in the courtyard, keeping higher-alert cones on top.
+            let cone_y_um = VISION_CONE_Y_UM
+                + (idx as i64) * 18_000
+                + match alert {
+                    AlertState::Unaware => 0,
+                    AlertState::Suspicious => 60_000,
+                    AlertState::Alarmed => 120_000,
+                };
+            let (fan_verts, rim_verts) = build_sentry_vision_cone_mesh_at_y(
+                tf.position,
+                tf.yaw_micro_rad,
+                vis,
+                &self.session.occluders,
+                cam.origin,
+                VISION_CONE_SECTORS,
+                cone_y_um,
+            );
+            let identity = Mat4::IDENTITY.to_cols_array_2d();
+            snap.append_custom_mesh(
+                &fan_verts,
+                DrawUniforms {
+                    model: identity,
+                    base_color: fill_color,
+                    metallic_roughness_mat_id: [0.0, 0.78, 0.0, 11.0],
+                },
+            );
+            snap.append_custom_mesh(
+                &rim_verts,
+                DrawUniforms {
+                    model: identity,
+                    base_color: edge_color,
+                    metallic_roughness_mat_id: [0.0, 0.45, 0.0, 12.0],
+                },
+            );
+
+            // Subtle sentry lantern/facing marker on chest so sentry facing is crisp in 3D.
+            let _ = idx;
+            snap.append_world_box(
+                cam.origin,
+                tf.position,
+                tf.yaw_micro_rad,
+                Vec3::new(0.18, 0.18, 0.36),
+                Vec3::new(0.0, 1.35, -0.35),
+                edge_color,
+                [0.2, 0.4, 0.0, 6.0],
+            );
+        }
+
+        // 3. Pulsing emerald/cyan infiltration objective pillar at relay_gatehouse (0, 0, -18 m)
+        let pulse_phase = ((self.visual_frame_counter as f32) * 0.11)
+            + ((self.session.sim.tick().0 as f32) * 0.25);
+        let pulse = 0.5_f32 + 0.5_f32 * DetMath::sin_f32(pulse_phase);
+        let obj_done = scout_state.objective_complete == 1;
+        let pillar_color = if obj_done {
+            [1.65, 1.45, 0.32, 1.0]
+        } else {
+            [
+                0.14 + pulse * 0.12,
+                1.05 + pulse * 0.55,
+                0.92 + pulse * 0.48,
+                1.0,
+            ]
+        };
+        let pillar_h = 3.2_f32 + pulse * 0.7_f32;
+        let pillar_r = 0.24_f32 + pulse * 0.08_f32;
+        snap.append_world_box(
+            cam.origin,
+            self.session.objective_pos,
+            0,
+            Vec3::new(pillar_r, pillar_h, pillar_r),
+            Vec3::new(0.0, pillar_h * 0.5, 0.0),
+            pillar_color,
+            [0.05, 0.25, 0.0, 13.0],
+        );
+        // Objective ground threshold ring (4 flat bars around 1.4m square)
+        for (ox, oz, sx, sz) in [
+            (0.0_f32, -1.2_f32, 2.4_f32, 0.12_f32),
+            (0.0, 1.2, 2.4, 0.12),
+            (-1.2, 0.0, 0.12, 2.4),
+            (1.2, 0.0, 0.12, 2.4),
+        ] {
+            snap.append_world_box(
+                cam.origin,
+                self.session.objective_pos,
+                0,
+                Vec3::new(sx, 0.06, sz),
+                Vec3::new(ox, 0.05, oz),
+                pillar_color,
+                [0.05, 0.35, 0.0, 13.0],
+            );
+        }
+
+        // 4. Brief luminous suppressed rifle tracer beam
+        if let Some(tracer) = self.active_tracer {
+            let [dx, dy, dz] = tracer.end.delta_um_i128(tracer.start);
+            let len_m = DetMath::sqrt_f64(
+                ((dx as f64) * 1e-6).powi(2)
+                    + ((dy as f64) * 1e-6).powi(2)
+                    + ((dz as f64) * 1e-6).powi(2),
+            ) as f32;
+            if len_m > 0.2 {
+                let mid = WorldPos::from_micrometers(
+                    (i128::from(tracer.start.0.x) + i128::from(tracer.end.0.x)) as i64 / 2,
+                    (i128::from(tracer.start.0.y) + i128::from(tracer.end.0.y)) as i64 / 2,
+                    (i128::from(tracer.start.0.z) + i128::from(tracer.end.0.z)) as i64 / 2,
+                );
+                let yaw = DetMath::round_f64(
+                    DetMath::atan2_f64(-(dx as f64), -(dz as f64)) * 1_000_000.0,
+                ) as i32;
+                snap.append_world_box(
+                    cam.origin,
+                    mid,
+                    yaw,
+                    Vec3::new(0.07, 0.07, len_m),
+                    Vec3::ZERO,
+                    [2.40, 2.10, 0.65, 1.0],
+                    [0.0, 0.2, 0.0, 14.0],
+                );
+            }
+        }
+
+        (snap, cam)
+    }
+
+    /// Builds the HUD state snapshot for the current Mission 01 frame.
+    pub fn build_hud_state(
+        &self,
+        fps: u32,
+        toast: Option<String>,
+        cursor_norm: Option<(f32, f32)>,
+    ) -> HudState {
+        let ammo = self.session.scout_ammo();
+        let state = self.session.scout_state();
+        let tf = self.session.scout_transform();
+        let sentries_alive = self
+            .session
+            .sentry_entities
+            .iter()
+            .filter(|&&e| {
+                self.session
+                    .sim
+                    .get_component::<SentryRuntimeState>(e)
+                    .is_some_and(|r| r.alive == 1)
+            })
+            .count();
+
+        let selected_anchor = self.selected_anchor.as_ref().map(|s| HudSelectedAnchor {
+            badge_id: s.anchor.selected_som_badge_id,
+            entity_name: s.entity_name.clone(),
+            hit_pos_m: [
+                (s.anchor.hit_world_pos.0.x as f64) * 1e-6,
+                (s.anchor.hit_world_pos.0.y as f64) * 1e-6,
+                (s.anchor.hit_world_pos.0.z as f64) * 1e-6,
+            ],
+        });
+
+        let crosshair_norm = if self.paused {
+            cursor_norm.or(Some((0.5, 0.5)))
+        } else if matches!(
+            self.camera.mode,
+            CameraRigMode::OverTheShoulder | CameraRigMode::FirstPerson
+        ) {
+            Some((0.5, 0.5))
+        } else {
+            None
+        };
+
+        HudState {
+            cartridge_badge: "QINGHE 1122 M01".to_owned(),
+            tick: self.session.sim.tick().0,
+            fps,
+            camera_rig_label: self.camera.mode.label(),
+            qinghe: Some(QingheHudInfo {
+                ammo_current: ammo.current_rounds,
+                ammo_cap: ammo.initial_supply_cap,
+                crouched: state.crouched == 1,
+                alert_state: AlertState::from_code(state.alert_state_code),
+                roof_cutaway: self.roof_cutaway_active,
+                objective_complete: state.objective_complete == 1,
+                sentries_alive,
+                sentries_total: self.session.sentry_entities.len(),
+            }),
+            fps_rifle: None,
+            fps_warhorse: None,
+            paused: self.paused,
+            selected_anchor,
+            world_pos_m: [
+                (tf.position.0.x as f64) * 1e-6,
+                (tf.position.0.y as f64) * 1e-6,
+                (tf.position.0.z as f64) * 1e-6,
+            ],
+            cell_id: tf.position.cell_id(),
+            toast,
+            crosshair_norm,
+        }
+    }
+}
+
+/// Binary-searches the exact unobstructed horizontal ray length in micrometers (`[0, max_range_um]`)
+/// against `occluders` using `is_line_of_sight_occluded` (12 iterations -> `< 5 mm` precision).
+pub fn clip_ray_distance_um(
+    sentry_pos: WorldPos,
+    ray_yaw_micro_rad: i32,
+    max_range_um: i64,
+    occluders: &[OccluderAabb],
+) -> i64 {
+    if max_range_um <= 0 {
+        return 0;
+    }
+    let (sy, cy) = DetMath::sin_cos_f64(f64::from(ray_yaw_micro_rad) * 1e-6_f64);
+    let sample_end = |dist_um: i64| -> WorldPos {
+        let d = dist_um as f64;
+        let dx = DetMath::round_f64(-sy * d) as i64;
+        let dz = DetMath::round_f64(-cy * d) as i64;
+        // Project onto ground courtyard elevation (y = 0) so watchtower archer cones clip cleanly against walls/crates.
+        WorldPos::from_micrometers(
+            sentry_pos.0.x.saturating_add(dx),
+            0,
+            sentry_pos.0.z.saturating_add(dz),
+        )
+    };
+
+    if !is_line_of_sight_occluded(sentry_pos, sample_end(max_range_um), occluders) {
+        return max_range_um;
+    }
+
+    let mut lo = 0_i64;
+    let mut hi = max_range_um;
+    for _ in 0..12 {
+        let mid = lo + (hi - lo) / 2;
+        if is_line_of_sight_occluded(sentry_pos, sample_end(mid), occluders) {
+            hi = mid;
+        } else {
+            lo = mid;
+        }
+    }
+    lo
+}
+
+/// Builds a wall-clipped floor-hugging 3D vision cone fan (`fan_verts`) plus bright perimeter
+/// edge strips (`rim_verts`) in camera-relative meters (`+Y` upward CCW winding) at default height.
+#[cfg(test)]
+pub fn build_sentry_vision_cone_mesh(
+    sentry_pos: WorldPos,
+    sentry_yaw_micro_rad: i32,
+    vision: SentryVisionInterlock,
+    occluders: &[OccluderAabb],
+    camera_origin: WorldPos,
+    sectors: usize,
+) -> (Vec<VertexData>, Vec<VertexData>) {
+    build_sentry_vision_cone_mesh_at_y(
+        sentry_pos,
+        sentry_yaw_micro_rad,
+        vision,
+        occluders,
+        camera_origin,
+        sectors,
+        VISION_CONE_Y_UM,
+    )
+}
+
+/// Builds a wall-clipped 3D vision cone fan at explicit elevation `cone_y_um` (`+Y` upward CCW).
+pub fn build_sentry_vision_cone_mesh_at_y(
+    sentry_pos: WorldPos,
+    sentry_yaw_micro_rad: i32,
+    vision: SentryVisionInterlock,
+    occluders: &[OccluderAabb],
+    camera_origin: WorldPos,
+    sectors: usize,
+    cone_y_um: i64,
+) -> (Vec<VertexData>, Vec<VertexData>) {
+    let sectors = sectors.max(4);
+    let origin_world = WorldPos::from_micrometers(sentry_pos.0.x, cone_y_um, sentry_pos.0.z);
+    let origin_rel = origin_world.camera_relative_meters_f32(camera_origin);
+
+    let mut endpoints_rel = Vec::with_capacity(sectors + 1);
+    let half_fov = i64::from(vision.half_fov_micro_rad);
+
+    for i in 0..=sectors {
+        let frac = (i as f64) / (sectors as f64);
+        let angle_offset = DetMath::round_f64((-1.0 + 2.0 * frac) * (half_fov as f64)) as i64;
+        let ray_yaw = (i64::from(sentry_yaw_micro_rad) + angle_offset) as i32;
+        let clipped_um =
+            clip_ray_distance_um(sentry_pos, ray_yaw, vision.sight_range_um, occluders);
+        let (sy, cy) = DetMath::sin_cos_f64(f64::from(ray_yaw) * 1e-6_f64);
+        let end_world = WorldPos::from_micrometers(
+            sentry_pos
+                .0
+                .x
+                .saturating_add(DetMath::round_f64(-sy * (clipped_um as f64)) as i64),
+            cone_y_um,
+            sentry_pos
+                .0
+                .z
+                .saturating_add(DetMath::round_f64(-cy * (clipped_um as f64)) as i64),
+        );
+        endpoints_rel.push(end_world.camera_relative_meters_f32(camera_origin));
+    }
+
+    let mut fan_verts = Vec::with_capacity(sectors * 3);
+    let mut rim_verts = Vec::with_capacity((sectors + 2) * 6);
+
+    let push_up_tri = |out: &mut Vec<VertexData>, a: Vec3, b: Vec3, c: Vec3| {
+        let n = (b - a).cross(c - a);
+        let (v1, v2) = if n.y >= 0.0 { (b, c) } else { (c, b) };
+        for (p, uv) in [(a, [0.5, 0.5]), (v1, [1.0, 0.0]), (v2, [0.0, 1.0])] {
+            out.push(VertexData {
+                pos_u: [p.x, p.y, p.z, uv[0]],
+                norm_v: [0.0, 1.0, 0.0, uv[1]],
+            });
+        }
+    };
+
+    let push_edge_ribbon = |out: &mut Vec<VertexData>, p0: Vec3, p1: Vec3, half_w: f32| {
+        let dir = Vec3::new(p1.x - p0.x, 0.0, p1.z - p0.z);
+        let len = DetMath::sqrt_f32(dir.x * dir.x + dir.z * dir.z);
+        if len < 1e-4 {
+            return;
+        }
+        let perp = Vec3::new(-dir.z / len * half_w, 0.0, dir.x / len * half_w);
+        let lift = Vec3::new(0.0, 0.015, 0.0);
+        let a = p0 + lift - perp;
+        let b = p0 + lift + perp;
+        let c = p1 + lift + perp;
+        let d = p1 + lift - perp;
+        push_up_tri(out, a, b, c);
+        push_up_tri(out, a, c, d);
+    };
+
+    for i in 0..sectors {
+        let p0 = endpoints_rel[i];
+        let p1 = endpoints_rel[i + 1];
+        push_up_tri(&mut fan_verts, origin_rel, p0, p1);
+        push_edge_ribbon(&mut rim_verts, p0, p1, 0.06);
+    }
+
+    // Left and right radial boundary edges
+    if let (Some(&first), Some(&last)) = (endpoints_rel.first(), endpoints_rel.last()) {
+        push_edge_ribbon(&mut rim_verts, origin_rel, first, 0.06);
+        push_edge_ribbon(&mut rim_verts, origin_rel, last, 0.06);
+    }
+
+    (fan_verts, rim_verts)
+}

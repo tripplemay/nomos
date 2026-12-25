@@ -47,7 +47,7 @@
 | 14 | **`nomos_nav`** | `crates/nomos_nav` | 运行支柱 | 必过 | 确定性体素导航网格、`DynamicTileCache`（`<2ms` 动态障碍）、人群避障及 `<15ms` 页式 CoW 走廊连通性验毒沙箱。 |
 | 15 | **`nomos_save`** | `crates/nomos_save` | 运行支柱 | 必过 | `StreamingChunkManager` 防坠落 `PhysicsReadinessGate`、`SaveMigrationRegistry`（BLAKE3 校验 + `v1 -> v3` 链式迁移）与 `TimeTravelRecorder` 比特级时间旅行调试器。 |
 | 16 | **`nomos_mcp`** | `crates/nomos_mcp` | AI 视觉接地 | Host | 4 合 1 `3D-SoM`（`inspect_scene`）、`UI-SoM`（`inspect_ui`）、空格暂停射线框选锚点桥与 3 阶段无头审片室 `StudioQcGate`（`studio_qc_turntable.png`）。 |
-| 17 | **`nomos_cli`** | `crates/nomos_cli` | 统一 CLI | Host | 二进制 `nomos`：整合 `doctor`（12 项自检）、`info`、`resolve`、`parity`、`dev`、`inspect`、`cook`、`qc`、`net-range`。 |
+| 17 | **`nomos_cli`** | `crates/nomos_cli` | 统一 CLI | Host | 二进制 `nomos`：整合 `doctor`（12 项自检）、`info`、`resolve`、`parity`、`dev`、`inspect`、`play`（原生 Metal 交互沙盒）、`cook`、`qc`、`net-range`。 |
 | C1 | **`cartridge_tactical_stealth`** | `cartridges/tactical_stealth` | 标杆卡带 #1 | 必过 | 《清河寨：1122》：宋代清河驿夜袭关系空间场景、视野互锁图、屋顶剖面双掩码、L2 弹药守恒律与 64x 蒙特卡洛关卡定级。 |
 | C2 | **`cartridge_fps_showcase`** | `cartridges/fps_showcase` | 标杆卡带 #2 | 必过 | 跨视角通用性切片：5,000km LWC 10cm 贴脸枪械检视（`asset_spec.ron`）、52 表情 `.timeline.ron` 对话过场、四足战马奔跑（`MotionMatching` + KCC + 弹簧臂 + 表现域 `SpringBoneChain`）与 `.ui.ron` HUD。 |
 
@@ -65,9 +65,58 @@
 | **`nomos parity`** | `cargo run -p nomos_cli -- parity [--wasm <p>] [--seed <n>]` | 运行 1,000-Tick Native ARM64 vs `wasm32`（Wasmtime Cranelift）双端物理+ECS BLAKE3 状态树逐比特对拍。 |
 | **`nomos dev`** | `cargo run -p nomos_cli -- dev [--once \| --smoke-hot-reload]` | 启动 `<500ms` 实时 `.slang` / `.ron` 热重载 Metal + WebGPU 双轨渲染预览循环及自动化热更冒烟校验。 |
 | **`nomos inspect`** | `cargo run -p nomos_cli -- inspect [--scene <dir>] [--out <dir>] [--size <WxH>]` | 生成 4 合 1 `3D-SoM` 诊断拼图（默认 `target/nomos_preview/som/som_4in1_panel.png`）与 `spatial_hypergraph.json`。 |
+| **`nomos play`** | `cargo run -p nomos_cli -- play [--scene <dir>] [--size <WxH>] [--smoke-window] [--capture-dir <dir>]` | 启动原生 macOS Metal 通用零品类交互沙盒窗口：支持任意已求解 `.ron` 场景、`oxijolt` `CharacterVirtual` KCC、4 类通用相机（含越肩 Jolt 弹簧臂防穿墙）、屋顶剖面无漏光、空格暂停 3D-SoM 射线锚点与 `<500ms` `.ron`/`.slang` 在线热重载。 |
 | **`nomos cook`** | `cargo run -p nomos_cli -- cook [--scene <dir>] [--out <dir>] [--wasm <path>]` | 运行同源 WebGPU `<25 MiB` 蒸馏管线（默认输出 `target/nomos_web_dist/`：`probes.sh.bin`、`meshlets.bin`、`atlas.ktx2`、`scene.resolved.ron`、`index.html`、`manifest.json` 及自动检测挂载的 `.wasm`），打印逐文件字节占比与 `bundle_blake3`。 |
 | **`nomos qc`** | `cargo run -p nomos_cli -- qc [--out <dir>]` | 运行 3 阶段无头审片室 `StudioQcGate` 自测，输出 Stage 1 水密/微米/Socket、Stage 2 8 相机极端姿态拉伸、Stage 3 3 光照掠射角 PBR 与 `target/nomos_preview/studio_qc/studio_qc_turntable.png`。 |
 | **`nomos net-range`** | `cargo run -p nomos_cli -- net-range` | 同步运行 `120ms RTT + 3% 丢包` 双人联机靶场（回滚/250ms 延迟补偿/零隔墙泄露/`T+30`/回放）与 DeepMind `CaMeL` 四闸安全+五档显存审计。 |
+
+---
+
+## macOS 原生 Metal 可玩交互窗口（Native Interactive Window）
+
+Nomos 提供两条零 `unsafe`（`winit 0.30` + `wgpu` Metal 交换链 + GPU Alpha 合成 2D HUD）的 macOS 原生实时渲染与交互入口，均支持实时 `<500ms` `.ron` / `.slang` 在线热重载与空格暂停 `3D-SoM` 导演射线框选桥（写出 `target/nomos_preview/director_anchor.json`）：
+
+### 1. 完整可玩卡带窗口：`nomos_player`（`tools/nomos_player`）
+
+```bash
+# 默认启动《清河寨：1122》Mission 01 实时战术潜行（20Hz 权威步进 + 60fps Metal + 墙体裁剪 3D 视野锥）
+cargo run -p nomos_player
+
+# 启动 5,000 km LWC 跨视角技术切片（10cm 贴脸枪械检视 + Tab 切换四足战马奔跑）
+cargo run -p nomos_player -- --cartridge fps
+
+# 可选窗口分辨率与全自动 4 阶段原生实窗冒烟验收（输出 target/nomos_preview/window_smoke/01..04*.png）
+cargo run -p nomos_player -- --size 1280x720
+cargo run -p nomos_player -- --smoke-window [--capture-dir target/nomos_preview/window_smoke]
+```
+
+### 2. 通用引擎交互沙盒：`nomos play`（`crates/nomos_cli`，零卡带反向依赖）
+
+```bash
+# 加载任意已求解 .ron 场景（默认清河驿夜袭场景），在原生 Metal 窗口中实时漫游与审查
+cargo run -p nomos_cli -- play
+cargo run -p nomos_cli -- play --scene cartridges/tactical_stealth/scenes/m01_qinghe_relay --size 1280x720
+
+# 原生实窗自动化冒烟验收（驱动 KCC + 4 相机 + 屋顶剖面 + 空格射线锚点，输出 nomos_play_smoke.png）
+cargo run -p nomos_cli -- play --smoke-window [--capture-dir target/nomos_preview/play_smoke]
+```
+
+### 3. 原生交互窗口键位对照表
+
+| 按键 / 鼠标 | 适用模式 | 功能说明 |
+| :--- | :---: | :--- |
+| **`W` / `A` / `S` / `D`** | 通用 | 沿当前相机朝向移动角色（`nomos play` 驱动真实 `oxijolt` `CharacterVirtual` KCC；`nomos_player` 驱动《清河寨》侦察兵或 6-DoF 自由飞行） |
+| **`Shift`** | `nomos play` | 按住冲刺（自由飞行模式中加速飞行） |
+| **`C`** | 通用 | 切换蹲伏潜行姿态（降低角色轮廓高度与移动速度） |
+| **`E`** | `nomos_player` / 自由飞行 | 《清河寨》：`<= 2.2m` 静默近战制服（消耗 `0` 弹药）；自由飞行模式：上升（`Q` 下降） |
+| **`F`（与 `G` / `Tab` / `H`）** | `nomos_player` | 《清河寨》：`F` 发射消音步枪（严格守恒 L2 弹药并绘制弹道曳光）、`H` 重置任务；FPS 切片：`F`/`G` 拉动枪械拉机柄（`0..78mm`）、`Tab` 切换枪械检视与四足战马奔跑 |
+| **`R`** | 通用 | 实时切换**屋顶剖面无漏光模式（`ROOF_CUTAWAY_NO_LEAK`）**，隐藏屋顶层并将高建筑剖切至 `2.6m` 琥珀色剖面边沿 |
+| **`1` / `2` / `3` / `4`** | 通用 | 即时切换全部 4 类通用相机：`1` 战术俯仰、`2` 越肩第三人称（含 Jolt 弹簧臂防穿墙）、`3` 第一人称（`5cm` 近裁剪面）、`4` 自由飞行 |
+| **右键拖拽 / 方向键 / 滚轮（`=`/`-`）** | 通用 | 旋转相机偏航与俯仰角、平滑缩放战术/越肩臂长距离 |
+| **`Space` + 左键点击** | 通用 | **暂停仿真并进入 Director `3D-SoM` 射线框选模式**：左键点击任意 3D 实体即金色高亮 + 悬浮棱标，并写入 `target/nomos_preview/director_anchor.json` |
+| **`I`** | 通用 | 运行期一键捕获当前视角 4 合 1 `3D-SoM` 诊断包至 `target/nomos_preview/som/` |
+| **`F12`** | 通用 | 保存当前 3D + HUD 合成帧 PNG 截图 |
+| **`Esc`** | 通用 | 干净退出原生交互窗口 |
 
 ---
 
@@ -128,6 +177,10 @@ cargo run -p nomos_cli -- qc
 
 # 120ms/3% 弱网双人联机靶场 + DeepMind CaMeL 运行期 AI 导演安全审计
 cargo run -p nomos_cli -- net-range
+
+# macOS 原生 Metal 实窗自动化冒烟验收（通用沙盒 + 可玩卡带窗口）
+cargo run -p nomos_cli -- play --smoke-window
+cargo run -p nomos_player -- --smoke-window
 ```
 
 ---
