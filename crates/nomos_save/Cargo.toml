@@ -4,13 +4,16 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "Nomos streaming chunk PhysicsReadinessGate anti-fallthrough state machine and deterministic savegame schema migrator."
+description = "Nomos streaming chunk PhysicsReadinessGate anti-fallthrough state machine, chained savegame schema migrator, and deterministic time-travel debugger."
 
 [lints]
 workspace = true
 
 [dependencies]
 blake3.workspace = true
+glam.workspace = true
 nomos_core.workspace = true
+nomos_ecs.workspace = true
+ron.workspace = true
 serde.workspace = true
 thiserror.workspace = true

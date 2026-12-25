@@ -1,18 +1,63 @@
 #![forbid(unsafe_code)]
-//! `nomos_net` — Dual-Mode Authoritative Network & Replay Kernel.
+//! `nomos_net` — Dual-Mode Authoritative Network, Replay Kernel & Runtime AI Director.
 //!
 //! Architectural Laws Enforced:
 //! 1. **Dual-Mode Homology**: [`NetMode::ServerAuthoritative`] (fixed-step prediction/rollback,
-//!    250ms hitbox lag compensation, anti-DMA-wallhack AOI) and [`NetMode::DeterministicReplay`]
-//!    (single-player / tactical deterministic input-stream replay) share the exact same `SimWorld`.
+//!    250ms hitbox lag compensation, anti-DMA-wallhack AOI, Iris-style delta replication,
+//!    instant mid-match join) and [`NetMode::DeterministicReplay`] (single-player / tactical
+//!    deterministic input-stream replay) share the exact same `SimWorld` & `JoltPhysicsWorld`.
 //! 2. **Two-Phase Frame-Aligned Runtime AI Sync**: Authoritative AI director patches distribute as
 //!    [`WorldPatchTransaction`] scheduled at `activate_at_tick = T + 30` (default lookahead) and
 //!    record verbatim into the deterministic replay stream.
+//! 3. **DeepMind `CaMeL` 4 Gates & 5-Tier VRAM Arbiter**: Server-authoritative Runtime AI Director
+//!    enforces compile-time zero raw-text contact, dynamic `CapabilityMask -> ConstrainedGrammarMask`
+//!    token masking, `<15MB` sanitized 3-layer causal memory, `<15ms` `nomos_nav` CoW poison check
+//!    with `0ms` offline fallback, room token-bucket anti-DoS, and 5-tier `1 Token/Frame <= 1.5ms`
+//!    VRAM arbitration.
+
+pub mod aoi;
+pub mod director;
+pub mod prediction;
+pub mod session;
+pub mod weak_net;
 
 use nomos_core::{CellId, Tick};
 use nomos_ecs::EntityId;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+
+pub use aoi::{
+    AntiWallhackAoiFilter, AoiOccluderAabb, ClientReplicatedView, DeltaReplicationPacket,
+    DirtyComponentBitmap, ObserverReplicationState, ReplicatedEntityDelta, ReplicatedEntityState,
+    TransportChannelKind, COMP_ALERT_STATE, COMP_AMMO, COMP_HEALTH, COMP_STANCE, COMP_TRANSFORM,
+    COMP_VELOCITY,
+};
+pub use director::{
+    run_camel_director_security_audit, ActSummaryCard, CamelSecurityAuditReport, CausalEventEntry,
+    CausalFactTriple, CausalMemoryLedger, CausalTripleKey, ConstrainedGrammarMask,
+    ConstrainedNpcAction, CurtainCheckMode, DirectorPatchOutcome, DirectorPatchRequest,
+    DirectorSecurityError, GenerativeSlotKind, GrammarTokenSymbol, GrammarViolationError,
+    HardwareVramTier, L2ConservationRules, LlmModelTier, NpcCapabilityMask, PrefillSchedule,
+    PrivilegedDirectorTelemetry, RegisteredGenerativeSlot, RoomTokenBucket,
+    RoomTokenBucketConfig, RuntimeAiDirector, TokenFrameThrottler, TokenStepDecision,
+    VramAllocationPolicy, VramBudgetArbiter, MAX_CAUSAL_MEMORY_BYTES,
+    MAX_FRAME_DECODE_BUDGET_US, MAX_TOKENS_PER_FRAME,
+};
+pub use prediction::{
+    ray_vs_vertical_capsule_um, step_actor_kinematics, ActorMoveConfig, AuthoritativeActorSnapshot,
+    ClientInputCmd, ClientPredictionSession, HitboxCapsule, HitboxFrameSnapshot, HitboxHistoryRing,
+    InterpolatedRemotePose, LagCompHitResult, PredictedActorState, ReconciliationReport,
+    RemoteInterpolationBuffer, RemoteTransformSnapshot, INPUT_FLAG_CROUCH, INPUT_FLAG_FIRE,
+    INPUT_FLAG_INTERACT, INPUT_FLAG_JUMP, INPUT_FLAG_SPRINT,
+};
+pub use session::{
+    DeterministicReplayStream, MidMatchSnapshot, ReplayVerificationReport,
+    ServerAuthoritativeSession, ServerTickSummary, SessionActorRecord, WorldPatchPayload,
+};
+pub use weak_net::{
+    run_weak_net_coop_range_scenario, DeterministicSplitMix64, WeakNetProfile, WeakNetRangeReport,
+    WeakNetSimulator,
+};
 
 /// Default lookahead buffer (`30` ticks = `500 ms` @ 60Hz) for atomic [`WorldPatchTransaction`] activation.
 pub const DEFAULT_PATCH_LOOKAHEAD_TICKS: u64 = 30;
@@ -45,7 +90,7 @@ pub struct WorldPatchTransaction {
     pub payload_blake3: [u8; 32],
 }
 
-/// Errors returned while scheduling or verifying [`WorldPatchTransaction`].
+/// Errors returned while scheduling, verifying, or executing networking contracts.
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum NetContractError {
     #[error("tick overflow while computing activate_at_tick from {0:?} + {1}")]
@@ -58,6 +103,26 @@ pub enum NetContractError {
     },
     #[error("WorldPatchTransaction BLAKE3 payload digest mismatch for tx #{0}")]
     PayloadDigestMismatch(u64),
+    #[error("hitbox rewind window exceeded: requested {requested_ms}ms > max {max_ms}ms")]
+    RewindWindowExceeded { requested_ms: u32, max_ms: u32 },
+    #[error("invalid tick_rate_hz: must be non-zero")]
+    InvalidTickRate,
+    #[error("unknown peer id: {0}")]
+    UnknownPeer(u32),
+    #[error("unknown entity id: {0:?}")]
+    UnknownEntity(EntityId),
+    #[error("missing rollback checkpoint for tick {0:?}")]
+    MissingRollbackCheckpoint(Tick),
+    #[error("MidMatchSnapshot BLAKE3 digest verification failed at tick {0:?}")]
+    SnapshotDigestMismatch(Tick),
+    #[error("deterministic replay state mismatch: {0}")]
+    ReplayMismatch(String),
+    #[error("serialization error: {0}")]
+    Serialization(String),
+    #[error("physics backend error: {0}")]
+    Physics(String),
+    #[error("ECS kernel error: {0}")]
+    Ecs(String),
 }
 
 impl WorldPatchTransaction {

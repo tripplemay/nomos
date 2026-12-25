@@ -11,8 +11,12 @@
 
 #[cfg(target_os = "macos")]
 pub mod backend_metal;
+pub mod backend_vulkan;
 pub mod backend_wgpu;
+pub mod distill;
 pub mod graph;
+pub mod meshlet;
+pub mod rayquery_gi;
 pub mod scene_renderer;
 pub mod shader;
 
@@ -21,17 +25,47 @@ use thiserror::Error;
 
 #[cfg(target_os = "macos")]
 pub use backend_metal::MetalBackend;
+pub use backend_vulkan::{
+    map_state_to_vk_sync2, BindlessDescriptorKind, ClasBuildBatch, ClasBuildMode,
+    DescriptorHandle, VkAccessFlags2, VkPipelineStageFlags2, Vulkan14BackendDescriptor,
+    VulkanBindlessHeapLayout, VulkanDenoiserTrack, VulkanGlobalBarrierRecorder,
+    VulkanMemoryBarrier2, VulkanPassBarrierBatch, VulkanRecordedCommandStream, VulkanRecordedOp,
+    VulkanSpirvModuleRecord, VULKAN_1_4_API_VERSION,
+};
 pub use backend_wgpu::WgpuBackend;
+pub use distill::{
+    distill_scene_to_webgpu_bundle, DistilledAssetEntry, DistilledBundleReport,
+    WebGpuDistillConfig, KTX2_IDENTIFIER, MESHLETS_BIN_MAGIC, WEBGPU_MAX_BUNDLE_BYTES,
+};
 pub use graph::{
     CompiledRenderGraph, GlobalBarrierScope, PassId, RenderGraphBuilder, RenderGraphError,
     RenderPassDecl, ResourceAccess, ResourceId, ResourceKind,
+};
+pub use meshlet::{
+    build_meshlets, build_meshlets_from_positions, cull_meshlets_compute_indirect,
+    generate_subdivided_grid_mesh, AstcBlockFormat, AstcSvtRingPool, ClasDescriptor,
+    ClusterBlasCandidate, ClusterBlasPool, ClusterBlasSlot, ClusterBlasStreamReport,
+    ComputeIndirectCullResult, DrawIndexedIndirectCommand, FrustumPlanes, MeshletBoundingSphere,
+    MeshletBuildResult, MeshletDescriptor, MeshletNormalCone, ProxyBlas, ResidencySetTracker,
+    SvtPageHandle, SvtPageKey, CLUSTER_BLAS_STREAM_RADIUS_M, MAX_MESHLET_TRIANGLES,
+    MAX_MESHLET_VERTICES,
+};
+pub use rayquery_gi::{
+    sh_basis_l2, GiBoxPrimitive, GiPointLightDesc, GiRayHit, MetalFxUnifiedDenoiser,
+    NeuralRadianceCacheConfig, NrcWeightPrecision, NrdReblurFsr4, RayQueryGiSolver, ShProbeCell,
+    StreamlineDlss4Rr, SurfaceGiEstimate, TemporalReconstructionBridgeFrame,
+    WorldSpaceSpatialHashSh, L2_SH_COEFF_COUNT, NRC_MAX_VRAM_BYTES, SH_PROBES_MAGIC,
+    TEMPORAL_BRIDGE_ATTACHMENTS,
 };
 pub use scene_renderer::{
     look_at_rh_deterministic, perspective_rh_zero_to_one, procedural_song_timber_albedo_64x64,
     unit_cube_vertices, DrawUniforms, FrameUniforms, RenderedFrame, SceneDrawItem,
     SceneRenderSnapshot, VertexData, CLEAR_COLOR_RGBA,
 };
-pub use shader::{CompiledShaderPair, ShaderCompileError, ShaderCompilerOrigin, SlangCompiler};
+pub use shader::{
+    validate_spirv_binary, CompiledComputeTriTrack, CompiledShaderPair, ShaderCompileError,
+    ShaderCompilerOrigin, SlangCompiler, SPIRV_MAGIC,
+};
 
 /// Number of engine-wide immutable static samplers (`SamplerState[8]`).
 pub const STATIC_SAMPLER_COUNT: usize = 8;
@@ -102,13 +136,17 @@ pub enum RenderGraphBarrierError {
     ReadBeforeWrite(RenderResourceState),
 }
 
-/// High-level runtime error returned by Metal/WebGPU RHI backends.
+/// High-level runtime error returned by Metal/Vulkan/WebGPU RHI backends and pipelines.
 #[derive(Debug, Error)]
 pub enum RhiError {
     #[error("RHI backend error: {0}")]
     Backend(String),
     #[error("I/O error: {0}")]
     Io(String),
+    #[error("RHI validation error: {0}")]
+    Validation(String),
+    #[error("RHI memory/bundle budget exceeded: {actual_bytes} bytes > limit {limit_bytes} bytes")]
+    BudgetExceeded { actual_bytes: u64, limit_bytes: u64 },
 }
 
 /// Validates a Global-Pass-Barrier state transition before emitting Metal/Vulkan barriers.
@@ -195,5 +233,25 @@ mod tests {
             mad,
             mad * 255.0
         );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn tri_track_rayquery_gi_shader_compiles_on_live_metal_wgpu_and_spirv() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let gi_path = root.join("shaders/rayquery_gi.slang");
+        let tri = SlangCompiler::compile_compute_tri_track(&gi_path)
+            .expect("compile rayquery_gi.slang tri-track");
+        assert_eq!(tri.spirv_magic(), Some(SPIRV_MAGIC));
+
+        let metal = MetalBackend::new_headless().expect("init Metal backend");
+        let max_threads = metal
+            .verify_compute_shader_msl(&tri.msl_source, &tri.entry_point)
+            .expect("Metal hardware compute PSO compile for cs_restir_gi");
+        assert!(max_threads >= 64, "expected >=64 threads/group, got {max_threads}");
+
+        let wgpu = WgpuBackend::new_headless().expect("init wgpu backend");
+        wgpu.verify_compute_shader_wgsl(&tri.wgsl_source, &tri.entry_point)
+            .expect("wgpu/Naga compute pipeline compile for cs_restir_gi");
     }
 }

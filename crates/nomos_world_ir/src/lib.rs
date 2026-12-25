@@ -9,6 +9,7 @@
 //!    `FlushAgainst`, `Facing`, `KeepClearWalkway`) in Right-Handed `Y-Up, -Z Forward` space.
 //! 3. **Two-Stage Topological Solver**: Deterministic Kahn sort + `KeepClearWalkway` AABB checks.
 
+pub mod asset_spec;
 pub mod loader;
 pub mod prefab;
 pub mod solver;
@@ -18,6 +19,8 @@ use std::collections::BTreeMap;
 use nomos_core::WorldPos;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+
+pub use asset_spec::*;
 
 pub use loader::{
     load_scene_directory, resolve_scene_directory, write_resolved_lockfile, EntityLayerDocument,

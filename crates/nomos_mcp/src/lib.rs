@@ -12,6 +12,7 @@ pub mod anomaly;
 pub mod canvas;
 pub mod raycast;
 pub mod som;
+pub mod studio_qc;
 pub mod ui_som;
 
 use nomos_core::{Tick, WorldPos};
@@ -33,6 +34,7 @@ pub use raycast::{
     DEFAULT_PERSPECTIVE_Z_FAR, DEFAULT_PERSPECTIVE_Z_NEAR,
 };
 pub use som::{inspect_scene, inspect_scene_with_options, SomCameraParams};
+pub use studio_qc::*;
 pub use ui_som::{inspect_ui, UiWidgetProbe};
 
 /// Errors produced by `nomos_mcp` rendering, I/O, or inspection routines.

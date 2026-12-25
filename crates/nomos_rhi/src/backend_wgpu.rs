@@ -68,6 +68,32 @@ impl WgpuBackend {
         &self.backend_name
     }
 
+    /// Compiles a Slang-emitted WGSL compute shader (`cs_restir_gi`) through `wgpu`/Naga into a
+    /// live compute pipeline, proving WebGPU shader legality end-to-end.
+    pub fn verify_compute_shader_wgsl(
+        &self,
+        wgsl_source: &str,
+        entry_point: &str,
+    ) -> Result<(), RhiError> {
+        let module = self
+            .device
+            .create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("nomos_compute_verify_wgsl"),
+                source: wgpu::ShaderSource::Wgsl(wgsl_source.into()),
+            });
+        let _pipeline = self
+            .device
+            .create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some("nomos_compute_verify_pso"),
+                layout: None,
+                module: &module,
+                entry_point: Some(entry_point),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                cache: None,
+            });
+        Ok(())
+    }
+
     /// Compiles (or reuses cached) `shaders.wgsl_source` pipeline and renders `snapshot`.
     pub fn render_scene(
         &self,

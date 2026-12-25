@@ -1209,8 +1209,12 @@ name = "nomos_net"
 version = "0.1.0"
 dependencies = [
  "blake3",
+ "glam",
  "nomos_core",
  "nomos_ecs",
+ "nomos_nav",
+ "nomos_physics",
+ "ron",
  "serde",
  "thiserror",
 ]
@@ -1253,7 +1257,10 @@ name = "nomos_save"
 version = "0.1.0"
 dependencies = [
  "blake3",
+ "glam",
  "nomos_core",
+ "nomos_ecs",
+ "ron",
  "serde",
  "thiserror",
 ]

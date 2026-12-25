@@ -11,7 +11,11 @@ workspace = true
 
 [dependencies]
 blake3.workspace = true
+glam.workspace = true
 nomos_core.workspace = true
 nomos_ecs.workspace = true
+nomos_nav.workspace = true
+nomos_physics.workspace = true
+ron.workspace = true
 serde.workspace = true
 thiserror.workspace = true

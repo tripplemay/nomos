@@ -14,7 +14,8 @@ use objc2::runtime::ProtocolObject;
 use objc2_foundation::NSString;
 use objc2_metal::{
     MTLBarrierScope, MTLClearColor, MTLCommandBuffer, MTLCommandEncoder, MTLCommandQueue,
-    MTLCompareFunction, MTLCreateSystemDefaultDevice, MTLCullMode, MTLDepthStencilDescriptor,
+    MTLCompareFunction, MTLComputePipelineState, MTLCreateSystemDefaultDevice, MTLCullMode,
+    MTLDepthStencilDescriptor,
     MTLDevice, MTLLibrary, MTLLoadAction, MTLOrigin, MTLPixelFormat, MTLPrimitiveType, MTLRegion,
     MTLRenderCommandEncoder, MTLRenderPassDescriptor, MTLRenderPipelineDescriptor,
     MTLResourceOptions, MTLSamplerAddressMode, MTLSamplerDescriptor, MTLSamplerMinMagFilter,
@@ -74,6 +75,29 @@ impl MetalBackend {
     /// Hardware adapter name reported by Metal.
     pub fn device_name(&self) -> &str {
         &self.device_name
+    }
+
+    /// Compiles a Slang-emitted MSL compute shader (`cs_restir_gi`) into a live Metal compute PSO
+    /// on the active Apple Silicon device, verifying hardware MSL legality end-to-end.
+    pub fn verify_compute_shader_msl(
+        &self,
+        msl_source: &str,
+        entry_point: &str,
+    ) -> Result<usize, RhiError> {
+        let source = NSString::from_str(msl_source);
+        let library = self
+            .device
+            .newLibraryWithSource_options_error(&source, None)
+            .map_err(|e| RhiError::Backend(format!("Metal compute shader compile failed: {e}")))?;
+        let fn_name = NSString::from_str(entry_point);
+        let func = library.newFunctionWithName(&fn_name).ok_or_else(|| {
+            RhiError::Backend(format!("Metal compute library missing '{entry_point}'"))
+        })?;
+        let pso = self
+            .device
+            .newComputePipelineStateWithFunction_error(&func)
+            .map_err(|e| RhiError::Backend(format!("Metal compute PSO build failed: {e}")))?;
+        Ok(pso.maxTotalThreadsPerThreadgroup())
     }
 
     /// Compiles (or reuses cached) `shaders.msl_source` pipeline and renders `snapshot`.

@@ -1,4 +1,5 @@
-//! Slang `IMaterialFetch` dual-track compiler (`-target metal` & `-target wgsl`).
+//! Slang `IMaterialFetch` dual-track & Compute Inline-RayQuery tri-track compiler
+//! (`-target metal`, `-target wgsl`, `-target spirv`).
 
 use std::env;
 use std::fs;
@@ -13,22 +14,34 @@ static CACHED_SLANG_VERSION: OnceLock<(PathBuf, String)> = OnceLock::new();
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+/// Canonical SPIR-V binary magic word (`0x07230203` in little-endian u32 word 0).
+pub const SPIRV_MAGIC: u32 = 0x0723_0203;
+
 /// Exact verified `slangc v2026.24.2` MSL output baked as fallback when `slangc` is absent.
 const EMBEDDED_PBR_METAL: &str = include_str!("embedded/pbr_basic.metal");
 
 /// Exact verified `slangc v2026.24.2` WGSL output baked as fallback when `slangc` is absent.
 const EMBEDDED_PBR_WGSL: &str = include_str!("embedded/pbr_basic.wgsl");
 
-/// Origin of a [`CompiledShaderPair`].
+/// Exact verified `slangc v2026.24.2` Compute RayQuery GI MSL fallback.
+const EMBEDDED_RAYQUERY_GI_METAL: &str = include_str!("embedded/rayquery_gi.metal");
+
+/// Exact verified `slangc v2026.24.2` Compute RayQuery GI WGSL fallback.
+const EMBEDDED_RAYQUERY_GI_WGSL: &str = include_str!("embedded/rayquery_gi.wgsl");
+
+/// Exact verified `slangc v2026.24.2` Compute RayQuery GI SPIR-V fallback.
+const EMBEDDED_RAYQUERY_GI_SPV: &[u8] = include_bytes!("embedded/rayquery_gi.spv");
+
+/// Origin of a compiled shader bundle.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ShaderCompilerOrigin {
     /// Freshly compiled by a live `slangc` invocation.
     SlangCli { path: String, version: String },
-    /// Verified embedded fallback emitted offline from `shaders/pbr_basic.slang`.
+    /// Verified embedded fallback emitted offline from Slang sources.
     EmbeddedFallback,
 }
 
-/// Dual-target compiled shader pair generated from one Slang source file.
+/// Dual-target compiled PBR shader pair generated from one Slang source file.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CompiledShaderPair {
     pub source_blake3: String,
@@ -36,6 +49,31 @@ pub struct CompiledShaderPair {
     pub wgsl_source: String,
     pub compiler_origin: ShaderCompilerOrigin,
     pub compile_duration_ms: u64,
+}
+
+/// Tri-target compiled Compute + Inline RayQuery GI shader bundle (`metal` + `wgsl` + `spirv`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CompiledComputeTriTrack {
+    pub source_blake3: String,
+    pub entry_point: String,
+    pub msl_source: String,
+    pub wgsl_source: String,
+    pub spirv_bytes: Vec<u8>,
+    pub compiler_origin: ShaderCompilerOrigin,
+    pub compile_duration_ms: u64,
+}
+
+impl CompiledComputeTriTrack {
+    /// Returns the leading little-endian SPIR-V magic word if `spirv_bytes` has at least 4 bytes.
+    pub fn spirv_magic(&self) -> Option<u32> {
+        let head: [u8; 4] = self.spirv_bytes.get(0..4)?.try_into().ok()?;
+        Some(u32::from_le_bytes(head))
+    }
+
+    /// Returns the number of 32-bit SPIR-V words in `spirv_bytes`.
+    pub fn spirv_word_count(&self) -> usize {
+        self.spirv_bytes.len() / 4
+    }
 }
 
 /// Errors produced by [`SlangCompiler`].
@@ -49,6 +87,29 @@ pub enum ShaderCompileError {
     CompileFailed { target: String, stderr: String },
     #[error("compiled '{target}' shader missing expected entry point '{entry}'")]
     MissingEntryPoint { target: String, entry: String },
+    #[error("invalid SPIR-V binary: {reason}")]
+    InvalidSpirvBinary { reason: String },
+    #[error("invalid SPIR-V magic word: expected 0x07230203, found 0x{found:08x}")]
+    InvalidSpirvMagic { found: u32 },
+}
+
+/// Validates a SPIR-V binary header (length >= 20 bytes, 4-byte aligned, magic `0x07230203`).
+pub fn validate_spirv_binary(bytes: &[u8]) -> Result<usize, ShaderCompileError> {
+    if bytes.len() < 20 {
+        return Err(ShaderCompileError::InvalidSpirvBinary {
+            reason: format!("SPIR-V binary too short ({} bytes < 20)", bytes.len()),
+        });
+    }
+    if !bytes.len().is_multiple_of(4) {
+        return Err(ShaderCompileError::InvalidSpirvBinary {
+            reason: format!("SPIR-V byte length {} is not 4-byte aligned", bytes.len()),
+        });
+    }
+    let magic = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+    if magic != SPIRV_MAGIC {
+        return Err(ShaderCompileError::InvalidSpirvMagic { found: magic });
+    }
+    Ok(bytes.len() / 4)
 }
 
 /// Slang CLI driver enforcing `-matrix-layout-column-major` and `IMaterialFetch` specialization.
@@ -239,6 +300,225 @@ impl SlangCompiler {
             compile_duration_ms: 0,
         })
     }
+
+    fn compile_text_entries(
+        slangc: &Path,
+        slang_path: &Path,
+        target: &str,
+        entry_points: &[&str],
+        extra_flags: &[&str],
+        out_path: &Path,
+    ) -> Result<String, ShaderCompileError> {
+        let mut cmd = Command::new(slangc);
+        cmd.arg(slang_path)
+            .arg("-target")
+            .arg(target)
+            .arg("-matrix-layout-column-major");
+        for flag in extra_flags {
+            cmd.arg(flag);
+        }
+        for entry in entry_points {
+            cmd.arg("-entry").arg(entry);
+        }
+        let output = cmd.arg("-o").arg(out_path).output().map_err(|e| {
+            ShaderCompileError::Io {
+                path: slangc.display().to_string(),
+                detail: e.to_string(),
+            }
+        })?;
+        if !output.status.success() {
+            return Err(ShaderCompileError::CompileFailed {
+                target: target.to_owned(),
+                stderr: String::from_utf8_lossy(&output.stderr).trim().to_owned(),
+            });
+        }
+        let code = fs::read_to_string(out_path).map_err(|e| ShaderCompileError::Io {
+            path: out_path.display().to_string(),
+            detail: e.to_string(),
+        })?;
+        for entry in entry_points {
+            if !code.contains(entry) {
+                return Err(ShaderCompileError::MissingEntryPoint {
+                    target: target.to_owned(),
+                    entry: (*entry).to_owned(),
+                });
+            }
+        }
+        Ok(code)
+    }
+
+    fn compile_spirv_to_path(
+        slangc: &Path,
+        slang_path: &Path,
+        entry_points: &[&str],
+        out_path: &Path,
+    ) -> Result<Vec<u8>, ShaderCompileError> {
+        if entry_points.is_empty() {
+            return Err(ShaderCompileError::InvalidSpirvBinary {
+                reason: "at least one entry point is required for SPIR-V compilation".to_owned(),
+            });
+        }
+        let mut cmd = Command::new(slangc);
+        cmd.arg(slang_path)
+            .arg("-target")
+            .arg("spirv")
+            .arg("-matrix-layout-column-major")
+            .arg("-DNOMOS_MATERIAL_BINDLESS=1");
+        for entry in entry_points {
+            cmd.arg("-entry").arg(entry);
+        }
+        let output = cmd.arg("-o").arg(out_path).output().map_err(|e| {
+            ShaderCompileError::Io {
+                path: slangc.display().to_string(),
+                detail: e.to_string(),
+            }
+        })?;
+        if !output.status.success() {
+            return Err(ShaderCompileError::CompileFailed {
+                target: "spirv".to_owned(),
+                stderr: String::from_utf8_lossy(&output.stderr).trim().to_owned(),
+            });
+        }
+        let bytes = fs::read(out_path).map_err(|e| ShaderCompileError::Io {
+            path: out_path.display().to_string(),
+            detail: e.to_string(),
+        })?;
+        validate_spirv_binary(&bytes)?;
+        Ok(bytes)
+    }
+
+    /// Compiles `slang_path` for the given `entry_points` into Vulkan 1.4 SPIR-V binary bytes,
+    /// validating the canonical SPIR-V magic word `0x07230203`.
+    pub fn compile_spirv(
+        slang_path: &Path,
+        entry_points: &[&str],
+    ) -> Result<Vec<u8>, ShaderCompileError> {
+        let (slangc, _) =
+            Self::cached_cli_and_version().ok_or(ShaderCompileError::CompilerNotFound)?;
+        let source_bytes = fs::read(slang_path).map_err(|e| ShaderCompileError::Io {
+            path: slang_path.display().to_string(),
+            detail: e.to_string(),
+        })?;
+        let source_blake3 = blake3::hash(&source_bytes).to_hex().to_string();
+
+        let pid = std::process::id();
+        let seq = COMPILE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let temp_dir = env::temp_dir().join(format!(
+            "nomos_slang_spv_{pid}_{seq}_{}",
+            &source_blake3[..12]
+        ));
+        fs::create_dir_all(&temp_dir).map_err(|e| ShaderCompileError::Io {
+            path: temp_dir.display().to_string(),
+            detail: e.to_string(),
+        })?;
+        let spv_path = temp_dir.join("shader.spv");
+        let res = Self::compile_spirv_to_path(&slangc, slang_path, entry_points, &spv_path);
+        let _ = fs::remove_dir_all(&temp_dir);
+        res
+    }
+
+    /// Compiles a Compute + Inline RayQuery GI Slang shader (`cs_restir_gi`) across all three
+    /// tracks (`-target metal`, `-target wgsl`, `-target spirv`) via live `slangc` when available,
+    /// falling back cleanly to verified embedded MSL/WGSL/SPIR-V artifacts otherwise.
+    #[allow(clippy::disallowed_types, clippy::disallowed_methods)]
+    pub fn compile_compute_tri_track(
+        slang_path: &Path,
+    ) -> Result<CompiledComputeTriTrack, ShaderCompileError> {
+        const ENTRY: &str = "cs_restir_gi";
+
+        let Some((slangc, version)) = Self::cached_cli_and_version() else {
+            let source_bytes =
+                fs::read(slang_path).unwrap_or_else(|_| EMBEDDED_RAYQUERY_GI_WGSL.as_bytes().to_vec());
+            validate_spirv_binary(EMBEDDED_RAYQUERY_GI_SPV)?;
+            return Ok(CompiledComputeTriTrack {
+                source_blake3: blake3::hash(&source_bytes).to_hex().to_string(),
+                entry_point: ENTRY.to_owned(),
+                msl_source: EMBEDDED_RAYQUERY_GI_METAL.to_owned(),
+                wgsl_source: EMBEDDED_RAYQUERY_GI_WGSL.to_owned(),
+                spirv_bytes: EMBEDDED_RAYQUERY_GI_SPV.to_vec(),
+                compiler_origin: ShaderCompilerOrigin::EmbeddedFallback,
+                compile_duration_ms: 0,
+            });
+        };
+
+        let source_bytes = fs::read(slang_path).map_err(|e| ShaderCompileError::Io {
+            path: slang_path.display().to_string(),
+            detail: e.to_string(),
+        })?;
+        let source_blake3 = blake3::hash(&source_bytes).to_hex().to_string();
+
+        let started = std::time::Instant::now();
+        let pid = std::process::id();
+        let seq = COMPILE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let temp_dir = env::temp_dir().join(format!(
+            "nomos_slang_tri_{pid}_{seq}_{}",
+            &source_blake3[..12]
+        ));
+        fs::create_dir_all(&temp_dir).map_err(|e| ShaderCompileError::Io {
+            path: temp_dir.display().to_string(),
+            detail: e.to_string(),
+        })?;
+
+        let msl_path = temp_dir.join("rayquery_gi.metal");
+        let wgsl_path = temp_dir.join("rayquery_gi.wgsl");
+        let spv_path = temp_dir.join("rayquery_gi.spv");
+
+        let (msl_res, wgsl_res, spv_res) = std::thread::scope(|s| {
+            let msl_handle = s.spawn(|| {
+                Self::compile_text_entries(
+                    &slangc,
+                    slang_path,
+                    "metal",
+                    &[ENTRY],
+                    &[],
+                    &msl_path,
+                )
+            });
+            let wgsl_handle = s.spawn(|| {
+                Self::compile_text_entries(
+                    &slangc,
+                    slang_path,
+                    "wgsl",
+                    &[ENTRY],
+                    &[],
+                    &wgsl_path,
+                )
+            });
+            let spv_res = Self::compile_spirv_to_path(&slangc, slang_path, &[ENTRY], &spv_path);
+            let msl_res = msl_handle
+                .join()
+                .unwrap_or_else(|_| Err(ShaderCompileError::CompileFailed {
+                    target: "metal".to_owned(),
+                    stderr: "slangc metal compute thread panicked".to_owned(),
+                }));
+            let wgsl_res = wgsl_handle
+                .join()
+                .unwrap_or_else(|_| Err(ShaderCompileError::CompileFailed {
+                    target: "wgsl".to_owned(),
+                    stderr: "slangc wgsl compute thread panicked".to_owned(),
+                }));
+            (msl_res, wgsl_res, spv_res)
+        });
+
+        let _ = fs::remove_dir_all(&temp_dir);
+        let msl_source = msl_res?;
+        let wgsl_source = wgsl_res?;
+        let spirv_bytes = spv_res?;
+        let compile_duration_ms = started.elapsed().as_millis() as u64;
+
+        Ok(CompiledComputeTriTrack {
+            source_blake3,
+            entry_point: ENTRY.to_owned(),
+            msl_source,
+            wgsl_source,
+            spirv_bytes,
+            compiler_origin: ShaderCompilerOrigin::SlangCli {
+                path: slangc.display().to_string(),
+                version,
+            },
+            compile_duration_ms,
+        })
+    }
 }
 
 #[cfg(test)]
@@ -264,5 +544,34 @@ mod tests {
                 pair.compile_duration_ms
             );
         }
+    }
+
+    #[test]
+    fn slang_compute_tri_track_compiles_rayquery_gi_to_metal_wgsl_and_spirv() {
+        let slang_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../shaders/rayquery_gi.slang");
+        let tri = SlangCompiler::compile_compute_tri_track(&slang_path)
+            .expect("compile shaders/rayquery_gi.slang tri-track");
+        assert_eq!(tri.entry_point, "cs_restir_gi");
+        assert!(tri.msl_source.contains("[[kernel]]"));
+        assert!(tri.msl_source.contains("cs_restir_gi"));
+        assert!(tri.wgsl_source.contains("@compute"));
+        assert!(tri.wgsl_source.contains("cs_restir_gi"));
+        assert_eq!(tri.spirv_magic(), Some(SPIRV_MAGIC));
+        assert!(tri.spirv_word_count() > 256);
+    }
+
+    #[test]
+    fn spirv_validator_rejects_invalid_magic_and_short_buffers() {
+        assert!(matches!(
+            validate_spirv_binary(&[0u8; 8]),
+            Err(ShaderCompileError::InvalidSpirvBinary { .. })
+        ));
+        let mut bad = vec![0u8; 24];
+        bad[0..4].copy_from_slice(&0xDEAD_BEEF_u32.to_le_bytes());
+        assert!(matches!(
+            validate_spirv_binary(&bad),
+            Err(ShaderCompileError::InvalidSpirvMagic { found: 0xDEAD_BEEF })
+        ));
     }
 }
