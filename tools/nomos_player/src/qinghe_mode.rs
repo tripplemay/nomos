@@ -8,12 +8,12 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
+use cartridge_tactical_stealth::campaign::{load_mission_resolved_scene, MissionId};
 use cartridge_tactical_stealth::mission::{
-    input_bits, AlertState, Mission01Session, SentryRuntimeState,
+    input_bits, AlertState, Mission01Session, SentryRuntimeState, M01_INITIAL_MODERN_ROUNDS,
 };
 use cartridge_tactical_stealth::vision::{
-    compute_floor_cutaway_masks, extract_scene_occluders, is_line_of_sight_occluded,
-    load_m01_resolved_scene, OccluderAabb,
+    compute_floor_cutaway_masks, extract_scene_occluders, is_line_of_sight_occluded, OccluderAabb,
 };
 use cartridge_tactical_stealth::SentryVisionInterlock;
 use glam::{I64Vec3, Mat4, Vec3};
@@ -58,8 +58,9 @@ pub struct SelectedAnchorInfo {
     pub entity_name: String,
 }
 
-/// Live Mission 01 gameplay + 3D tactical visualization state.
+/// Live tactical stealth mission gameplay + 3D visualization state (`M01` / `M02` / `M03`).
 pub struct QingheMode {
+    pub active_mission: MissionId,
     pub session: Mission01Session,
     pub scene_dir: PathBuf,
     pub base_lockfile: ResolvedSceneLockfile,
@@ -80,12 +81,21 @@ pub struct QingheMode {
 
 impl QingheMode {
     /// Loads `m01_qinghe_relay` from `scene_dir` (falling back to embedded lockfile) and boots Mission 01.
+    #[cfg(test)]
     pub fn new(scene_dir: PathBuf) -> Self {
-        let base_lockfile =
-            resolve_scene_directory(&scene_dir).unwrap_or_else(|_| load_m01_resolved_scene());
+        Self::new_for_mission(MissionId::M01QingheRelay, scene_dir, M01_INITIAL_MODERN_ROUNDS)
+    }
+
+    /// Loads any campaign [`MissionId`] from `scene_dir` (falling back to embedded lockfile).
+    pub fn new_for_mission(
+        mission: MissionId,
+        scene_dir: PathBuf,
+        initial_rounds: u32,
+    ) -> Self {
+        let base_lockfile = resolve_scene_directory(&scene_dir)
+            .unwrap_or_else(|_| load_mission_resolved_scene(mission));
         let base_occluders = extract_scene_occluders(&base_lockfile);
-        let mut session = Mission01Session::new();
-        session.occluders = base_occluders.clone();
+        let session = Mission01Session::for_mission(mission, &base_lockfile, initial_rounds);
         let save_path = if std::path::Path::new("shaders/pbr_basic.slang").exists() {
             PathBuf::from(DEFAULT_QUICKSAVE_REL)
         } else {
@@ -93,9 +103,10 @@ impl QingheMode {
                 .join("../..")
                 .join(DEFAULT_QUICKSAVE_REL)
         };
-        let living_world = QingheLivingWorld::new(&base_lockfile, &session.sim, save_path);
+        let living_world = QingheLivingWorld::new(mission, &base_lockfile, &session.sim, save_path);
         let live_lockfile = base_lockfile.clone();
         let mut mode = Self {
+            active_mission: mission,
             session,
             scene_dir,
             base_lockfile,
@@ -117,6 +128,50 @@ impl QingheMode {
         mode
     }
 
+    /// Switches live gameplay to `mission` carrying `carried_ammo` conserved modern rounds.
+    pub fn switch_mission(&mut self, mission: MissionId, scene_dir: PathBuf, carried_ammo: u32) {
+        let base_lockfile = resolve_scene_directory(&scene_dir)
+            .unwrap_or_else(|_| load_mission_resolved_scene(mission));
+        self.base_occluders = extract_scene_occluders(&base_lockfile);
+        self.session = Mission01Session::for_mission(mission, &base_lockfile, carried_ammo);
+        self.living_world
+            .switch_mission(mission, &base_lockfile, &self.session.sim);
+        self.active_mission = mission;
+        self.scene_dir = scene_dir;
+        self.base_lockfile = base_lockfile;
+        self.roof_cutaway_active = false;
+        self.paused = false;
+        self.selected_anchor = None;
+        self.active_tracer = None;
+        self.pending_crouch = false;
+        self.pending_fire = false;
+        self.pending_takedown = false;
+        self.pending_interact = false;
+        self.sync_live_lockfile();
+    }
+
+    /// Advances to the next campaign mission if the current mission's objective is complete,
+    /// carrying over the exact conserved rifle ammunition balance.
+    pub fn advance_campaign_if_complete(
+        &mut self,
+        resolve_scene_dir: impl Fn(MissionId) -> PathBuf,
+    ) -> Result<Option<MissionId>, String> {
+        let outcome = self.session.outcome();
+        if !outcome.objective_complete {
+            return Err("objective not yet complete".to_owned());
+        }
+        let next = self
+            .living_world
+            .campaign
+            .record_mission_completion(self.active_mission, &outcome)
+            .map_err(|e| format!("campaign ammo conservation error: {e}"))?;
+        if let Some(next_mission) = next {
+            let carried = self.living_world.campaign.carried_ammo_rounds;
+            self.switch_mission(next_mission, resolve_scene_dir(next_mission), carried);
+        }
+        Ok(next)
+    }
+
     /// Hot-reloads architectural & prop `.ron` files from disk without losing live gameplay state.
     pub fn reload_scene_from_disk(&mut self) -> Result<String, String> {
         let reloaded = resolve_scene_directory(&self.scene_dir).map_err(|e| e.to_string())?;
@@ -130,9 +185,13 @@ impl QingheMode {
         ))
     }
 
-    /// Resets Mission 01 back to tick 0 with full 30/30 expedition rifle ammo.
+    /// Resets the current campaign mission back to tick 0 with full conserved loadout.
     pub fn reset(&mut self) {
-        self.session = Mission01Session::new();
+        self.session = Mission01Session::for_mission(
+            self.active_mission,
+            &self.base_lockfile,
+            M01_INITIAL_MODERN_ROUNDS,
+        );
         self.session.occluders = self.base_occluders.clone();
         self.living_world
             .reset(&self.base_lockfile, &self.session.sim);
@@ -688,6 +747,118 @@ impl QingheMode {
             }
         }
 
+        // 7. Northern Song architectural silhouette details (corner columns, dougong eaves,
+        //    pitched ridge beams 正脊, and warm glowing lantern halos) respecting roof cutaway.
+        for rec in &self.live_lockfile.entities {
+            let uri = rec.prefab.0.as_str();
+            let size = rec.bounds_um.size_um();
+            let sx = (size[0] as f64 / 1e6) as f32;
+            let sy = (size[1] as f64 / 1e6) as f32;
+            let sz = (size[2] as f64 / 1e6) as f32;
+            let timber_dark = [0.22, 0.14, 0.09, 1.0];
+            let slate_tile = [0.24, 0.27, 0.31, 1.0];
+            let vermilion_trim = [0.64, 0.19, 0.14, 1.0];
+
+            if uri.contains("watchtower") || uri.contains("gatehouse") || uri.contains("granary_hall") {
+                let col_h = if self.roof_cutaway_active {
+                    sy.min(2.58)
+                } else {
+                    sy
+                };
+                for (cx, cz) in [
+                    (-sx * 0.5, -sz * 0.5),
+                    (sx * 0.5, -sz * 0.5),
+                    (-sx * 0.5, sz * 0.5),
+                    (sx * 0.5, sz * 0.5),
+                ] {
+                    snap.append_world_box(
+                        cam.origin,
+                        rec.world_pos,
+                        rec.yaw_micro_rad,
+                        Vec3::new(0.24, col_h, 0.24),
+                        Vec3::new(cx, col_h * 0.5, cz),
+                        timber_dark,
+                        [0.08, 0.72, 0.0, 2.0],
+                    );
+                }
+
+                // Dougong bracket collar & flared eaves (hidden cleanly during roof cutaway).
+                if !self.roof_cutaway_active {
+                    let eave_y = if uri.contains("double_watchtower") {
+                        5.98
+                    } else {
+                        (sy - 0.18).max(2.8)
+                    };
+                    snap.append_world_box(
+                        cam.origin,
+                        rec.world_pos,
+                        rec.yaw_micro_rad,
+                        Vec3::new(sx + 0.65, 0.22, sz + 0.65),
+                        Vec3::new(0.0, eave_y, 0.0),
+                        vermilion_trim,
+                        [0.05, 0.62, 0.0, 2.0],
+                    );
+                    if uri.contains("double_watchtower") {
+                        // Crisp non-coplanar slate roof collar sitting +3cm above the tower deck.
+                        snap.append_world_box(
+                            cam.origin,
+                            rec.world_pos,
+                            rec.yaw_micro_rad,
+                            Vec3::new(sx + 1.28, 0.18, sz + 1.28),
+                            Vec3::new(0.0, sy + 0.03, 0.0),
+                            slate_tile,
+                            [0.05, 0.68, 0.0, 8.0],
+                        );
+                    }
+                    if uri.contains("gatehouse") || uri.contains("granary_hall") {
+                        // Northern Song pitched ridge cap (正脊) + upturned gable finials
+                        snap.append_world_box(
+                            cam.origin,
+                            rec.world_pos,
+                            rec.yaw_micro_rad,
+                            Vec3::new(sx + 0.90, 0.36, sz + 0.90),
+                            Vec3::new(0.0, sy + 0.18, 0.0),
+                            slate_tile,
+                            [0.05, 0.68, 0.0, 8.0],
+                        );
+                        snap.append_world_box(
+                            cam.origin,
+                            rec.world_pos,
+                            rec.yaw_micro_rad,
+                            Vec3::new(sx + 0.40, 0.38, 0.45),
+                            Vec3::new(0.0, sy + 0.52, 0.0),
+                            timber_dark,
+                            [0.08, 0.55, 0.0, 8.0],
+                        );
+                    }
+                }
+            } else if uri.contains("granary_roof") && !self.roof_cutaway_active {
+                snap.append_world_box(
+                    cam.origin,
+                    rec.world_pos,
+                    rec.yaw_micro_rad,
+                    Vec3::new(sx + 0.30, 0.32, 0.42),
+                    Vec3::new(0.0, sy + 0.14, 0.0),
+                    timber_dark,
+                    [0.08, 0.55, 0.0, 8.0],
+                );
+            } else if uri.contains("oil_lantern")
+                && matches!(rec.merged_fields.get("lit"), Some(IrValue::Bool(true)))
+            {
+                let glow_pulse = 0.85_f32
+                    + 0.15_f32 * DetMath::sin_f32((self.visual_frame_counter as f32) * 0.18);
+                snap.append_world_box(
+                    cam.origin,
+                    rec.world_pos,
+                    0,
+                    Vec3::new(0.42, 0.42, 0.42),
+                    Vec3::ZERO,
+                    [2.20 * glow_pulse, 1.38 * glow_pulse, 0.40 * glow_pulse, 1.0],
+                    [0.0, 0.25, 0.0, 5.0],
+                );
+            }
+        }
+
         (snap, cam)
     }
 
@@ -802,7 +973,7 @@ impl QingheMode {
         };
 
         HudState {
-            cartridge_badge: "QINGHE 1122 M01".to_owned(),
+            cartridge_badge: self.active_mission.hud_badge().to_owned(),
             tick: self.session.sim.tick().0,
             fps,
             camera_rig_label: self.camera.mode.label(),

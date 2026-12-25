@@ -192,9 +192,19 @@ pub fn grade_m01_monte_carlo_with_config(
     config: MonteCarloConfig,
 ) -> (MonteCarloDifficultyReport, Vec<MonteCarloRunSummary>) {
     let lockfile = load_m01_resolved_scene();
-    let occluders = extract_scene_occluders(&lockfile);
     let sentries = build_m01_qinghe_sentries(&lockfile);
     let baseline = verify_m01_qinghe_stealth();
+    grade_scene_monte_carlo(&lockfile, &sentries, &baseline, config)
+}
+
+/// Shared deterministic 64x Human-Error Monte Carlo difficulty grader for any campaign scene.
+pub fn grade_scene_monte_carlo(
+    lockfile: &nomos_world_ir::ResolvedSceneLockfile,
+    sentries: &[crate::vision::JinSentrySpec],
+    baseline: &crate::verifier_4d::SpaceTimeVerificationReport,
+    config: MonteCarloConfig,
+) -> (MonteCarloDifficultyReport, Vec<MonteCarloRunSummary>) {
+    let occluders = extract_scene_occluders(lockfile);
     let tpb = DEFAULT_TICKS_PER_BUCKET;
 
     let mut run_summaries = Vec::with_capacity(config.runs as usize);
@@ -318,7 +328,7 @@ pub fn grade_m01_monte_carlo_with_config(
                             sentry_alive[s_idx] = false;
                             // Check if any living sentry witnessed this open takedown via VisionInterlockGraph!
                             let graph = VisionInterlockGraph::build(
-                                &sentries,
+                                sentries,
                                 &occluders,
                                 cur_tick,
                                 0,

@@ -1,0 +1,256 @@
+(
+    format_version: 1,
+    scene_id: "qinghe_1122_m03_granary_extraction",
+    anchor_cell: ((0, 0, 0)),
+    source_blake3: "be508d0bec1e6df9aa89db68f0ae499074583141c6f694595a49de6e3c9fd901",
+    resolved_blake3: "88b747c4774675c73a83abd5e62ba811aeca770d592c00c70272e159d3dd4820",
+    entities: [
+        (
+            id: "granary_main_hall",
+            prefab: ("cas://qinghe_1122/song_granary_hall_v1"),
+            world_pos: ((0, 0, -20000000)),
+            cell_id: ((0, 0, -1)),
+            yaw_micro_rad: 3141593,
+            bounds_um: (
+                min_um: (-5000000, 0, -2500000),
+                max_um: (5000000, 5200000, 2500000),
+            ),
+            merged_fields: {
+                "architecture_style": Symbol("northern_song_granary"),
+                "cutaway_layer": Int(1),
+            },
+            collider: Some(Box(
+                half_extents_um: (5000000, 2600000, 2500000),
+            )),
+        ),
+        (
+            id: "granary_pitched_roof",
+            prefab: ("cas://qinghe_1122/song_granary_roof_v1"),
+            world_pos: ((0, 5200000, -20000000)),
+            cell_id: ((0, 0, -1)),
+            yaw_micro_rad: 3141593,
+            bounds_um: (
+                min_um: (-5500000, 0, -3000000),
+                max_um: (5500000, 1300000, 3000000),
+            ),
+            merged_fields: {
+                "architecture_style": Symbol("northern_song_tile_roof"),
+                "cutaway_layer": Int(1),
+            },
+            collider: None,
+        ),
+        (
+            id: "compound_wall_west",
+            prefab: ("cas://qinghe_1122/rammed_earth_wall_v1"),
+            world_pos: ((-9000000, 0, -10000000)),
+            cell_id: ((-1, 0, -1)),
+            yaw_micro_rad: -1570796,
+            bounds_um: (
+                min_um: (-4000000, 0, -500000),
+                max_um: (4000000, 3000000, 500000),
+            ),
+            merged_fields: {
+                "material": Symbol("rammed_earth_lime"),
+            },
+            collider: Some(Box(
+                half_extents_um: (4000000, 1500000, 500000),
+            )),
+        ),
+        (
+            id: "compound_wall_east",
+            prefab: ("cas://qinghe_1122/rammed_earth_wall_v1"),
+            world_pos: ((9000000, 0, -10000000)),
+            cell_id: ((0, 0, -1)),
+            yaw_micro_rad: 1570796,
+            bounds_um: (
+                min_um: (-4000000, 0, -500000),
+                max_um: (4000000, 3000000, 500000),
+            ),
+            merged_fields: {
+                "material": Symbol("rammed_earth_lime"),
+            },
+            collider: Some(Box(
+                half_extents_um: (4000000, 1500000, 500000),
+            )),
+        ),
+        (
+            id: "inner_gate_pillar_west",
+            prefab: ("cas://qinghe_1122/courtyard_gate_pillar_v1"),
+            world_pos: ((-4000000, 0, -10000000)),
+            cell_id: ((-1, 0, -1)),
+            yaw_micro_rad: 3141593,
+            bounds_um: (
+                min_um: (-1000000, 0, -750000),
+                max_um: (1000000, 3600000, 750000),
+            ),
+            merged_fields: {
+                "material": Symbol("carved_limestone"),
+            },
+            collider: Some(Box(
+                half_extents_um: (1000000, 1800000, 750000),
+            )),
+        ),
+        (
+            id: "inner_gate_pillar_east",
+            prefab: ("cas://qinghe_1122/courtyard_gate_pillar_v1"),
+            world_pos: ((4000000, 0, -10000000)),
+            cell_id: ((0, 0, -1)),
+            yaw_micro_rad: 3141593,
+            bounds_um: (
+                min_um: (-1000000, 0, -750000),
+                max_um: (1000000, 3600000, 750000),
+            ),
+            merged_fields: {
+                "material": Symbol("carved_limestone"),
+            },
+            collider: Some(Box(
+                half_extents_um: (1000000, 1800000, 750000),
+            )),
+        ),
+        (
+            id: "grain_baffle_center",
+            prefab: ("cas://qinghe_1122/rammed_earth_wall_v1"),
+            world_pos: ((0, 0, -5000000)),
+            cell_id: ((0, 0, -1)),
+            yaw_micro_rad: 0,
+            bounds_um: (
+                min_um: (-4000000, 0, -500000),
+                max_um: (4000000, 3000000, 500000),
+            ),
+            merged_fields: {
+                "material": Symbol("rammed_earth_lime"),
+            },
+            collider: Some(Box(
+                half_extents_um: (4000000, 1500000, 500000),
+            )),
+        ),
+        (
+            id: "granary_lantern",
+            prefab: ("cas://qinghe_1122/oil_lantern_v1"),
+            world_pos: ((1, 3650000, -17500000)),
+            cell_id: ((0, 0, -1)),
+            yaw_micro_rad: 3141593,
+            bounds_um: (
+                min_um: (-150000, -250000, -150000),
+                max_um: (150000, 250000, 150000),
+            ),
+            merged_fields: {
+                "fuel_permille": FixedPermille(900),
+                "lit": Bool(true),
+            },
+            collider: None,
+        ),
+        (
+            id: "grain_sack_stack_west",
+            prefab: ("cas://qinghe_1122/supply_crate_v1"),
+            world_pos: ((-10050000, 500000, -10000000)),
+            cell_id: ((-1, 0, -1)),
+            yaw_micro_rad: -1570796,
+            bounds_um: (
+                min_um: (-500000, -500000, -500000),
+                max_um: (500000, 500000, 500000),
+            ),
+            merged_fields: {
+                "contents": Symbol("grain_rations"),
+                "mass_kg": Int(40),
+            },
+            collider: Some(Box(
+                half_extents_um: (500000, 500000, 500000),
+            )),
+        ),
+        (
+            id: "grain_sack_top",
+            prefab: ("cas://qinghe_1122/supply_crate_v1"),
+            world_pos: ((-10050000, 1500000, -10000000)),
+            cell_id: ((-1, 0, -1)),
+            yaw_micro_rad: -1570796,
+            bounds_um: (
+                min_um: (-500000, -500000, -500000),
+                max_um: (500000, 500000, 500000),
+            ),
+            merged_fields: {
+                "contents": Symbol("salt_rations"),
+                "mass_kg": Int(28),
+            },
+            collider: Some(Box(
+                half_extents_um: (500000, 500000, 500000),
+            )),
+        ),
+        (
+            id: "jin_granary_captain",
+            prefab: ("cas://qinghe_1122/jin_heavy_sentry_v1"),
+            world_pos: ((-2000000, 0, -15000000)),
+            cell_id: ((-1, 0, -1)),
+            yaw_micro_rad: 3141593,
+            bounds_um: (
+                min_um: (-350000, 0, -350000),
+                max_um: (350000, 1800000, 350000),
+            ),
+            merged_fields: {
+                "faction": Symbol("jin_garrison"),
+                "lantern_lit": Bool(true),
+            },
+            collider: Some(Capsule(
+                half_cylinder_height_um: 550000,
+                radius_um: 350000,
+            )),
+        ),
+        (
+            id: "jin_east_warden",
+            prefab: ("cas://qinghe_1122/jin_heavy_sentry_v1"),
+            world_pos: ((6500000, 0, -7000000)),
+            cell_id: ((0, 0, -1)),
+            yaw_micro_rad: 1570796,
+            bounds_um: (
+                min_um: (-350000, 0, -350000),
+                max_um: (350000, 1800000, 350000),
+            ),
+            merged_fields: {
+                "faction": Symbol("jin_garrison"),
+                "lantern_lit": Bool(true),
+            },
+            collider: Some(Capsule(
+                half_cylinder_height_um: 550000,
+                radius_um: 350000,
+            )),
+        ),
+        (
+            id: "jin_west_warden",
+            prefab: ("cas://qinghe_1122/jin_heavy_sentry_v1"),
+            world_pos: ((-6000000, 0, -13000000)),
+            cell_id: ((-1, 0, -1)),
+            yaw_micro_rad: -1570796,
+            bounds_um: (
+                min_um: (-350000, 0, -350000),
+                max_um: (350000, 1800000, 350000),
+            ),
+            merged_fields: {
+                "faction": Symbol("jin_garrison"),
+                "lantern_lit": Bool(true),
+            },
+            collider: Some(Capsule(
+                half_cylinder_height_um: 550000,
+                radius_um: 350000,
+            )),
+        ),
+        (
+            id: "vanguard_scout",
+            prefab: ("cas://qinghe_1122/operative_scout_v1"),
+            world_pos: ((0, 0, 0)),
+            cell_id: ((0, 0, 0)),
+            yaw_micro_rad: 132552,
+            bounds_um: (
+                min_um: (-350000, 0, -350000),
+                max_um: (350000, 1800000, 350000),
+            ),
+            merged_fields: {
+                "faction": Symbol("qinghe_vanguard"),
+                "modern_rifle_rounds": Int(30),
+            },
+            collider: Some(Capsule(
+                half_cylinder_height_um: 550000,
+                radius_um: 350000,
+            )),
+        ),
+    ],
+)

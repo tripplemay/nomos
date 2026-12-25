@@ -1,0 +1,107 @@
+(
+    layer_name: "02_actors_and_props",
+    entities: [
+        (
+            id: "granary_lantern",
+            prefab: ("cas://qinghe_1122/oil_lantern_v1"),
+            placement: SnapToSocket(
+                target_entity: "granary_main_hall",
+                target_socket: "lantern_eave_socket",
+                self_socket: "mount_base",
+            ),
+            overrides: {
+                "lit": Bool(true),
+            },
+        ),
+        (
+            id: "grain_sack_stack_west",
+            prefab: ("cas://qinghe_1122/supply_crate_v1"),
+            placement: FlushAgainst(
+                wall_entity: "compound_wall_west",
+                lateral_offset_um: 0,
+                clearance_um: 50000,
+            ),
+            overrides: {},
+        ),
+        (
+            id: "grain_sack_top",
+            prefab: ("cas://qinghe_1122/supply_crate_v1"),
+            placement: OnTopOf(
+                support_entity: "grain_sack_stack_west",
+                offset_x_um: 0,
+                offset_z_um: 0,
+            ),
+            overrides: {
+                "contents": Symbol("salt_rations"),
+                "mass_kg": Int(28),
+            },
+        ),
+        (
+            id: "jin_granary_captain",
+            prefab: ("cas://qinghe_1122/jin_heavy_sentry_v1"),
+            placement: KeepClearWalkway(
+                base: Facing(
+                    base: OnFloor(
+                        x_um: -2000000,
+                        z_um: -15000000,
+                        floor_elevation_um: 0,
+                    ),
+                    target: Cardinal(SouthPosZ),
+                ),
+                min_clearance_um: 1000000,
+            ),
+            overrides: {
+                "lantern_lit": Bool(true),
+            },
+        ),
+        (
+            id: "jin_east_warden",
+            prefab: ("cas://qinghe_1122/jin_heavy_sentry_v1"),
+            placement: KeepClearWalkway(
+                base: Facing(
+                    base: OnFloor(
+                        x_um: 6500000,
+                        z_um: -7000000,
+                        floor_elevation_um: 0,
+                    ),
+                    target: Cardinal(WestNegX),
+                ),
+                min_clearance_um: 1000000,
+            ),
+            overrides: {
+                "lantern_lit": Bool(true),
+            },
+        ),
+        (
+            id: "jin_west_warden",
+            prefab: ("cas://qinghe_1122/jin_heavy_sentry_v1"),
+            placement: KeepClearWalkway(
+                base: Facing(
+                    base: OnFloor(
+                        x_um: -6000000,
+                        z_um: -13000000,
+                        floor_elevation_um: 0,
+                    ),
+                    target: Cardinal(EastPosX),
+                ),
+                min_clearance_um: 1000000,
+            ),
+            overrides: {
+                "lantern_lit": Bool(true),
+            },
+        ),
+        (
+            id: "vanguard_scout",
+            prefab: ("cas://qinghe_1122/operative_scout_v1"),
+            placement: Facing(
+                base: OnFloor(
+                    x_um: 0,
+                    z_um: 0,
+                    floor_elevation_um: 0,
+                ),
+                target: LookAtEntity("jin_granary_captain"),
+            ),
+            overrides: {},
+        ),
+    ],
+)

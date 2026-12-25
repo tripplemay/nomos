@@ -1,0 +1,94 @@
+(
+    layer_name: "01_architecture",
+    entities: [
+        (
+            id: "granary_main_hall",
+            prefab: ("cas://qinghe_1122/song_granary_hall_v1"),
+            placement: Facing(
+                base: BevGrid(
+                    cell_x: 0,
+                    cell_z: -10,
+                    grid_step_um: 2000000,
+                    elevation_um: 0,
+                ),
+                target: Cardinal(SouthPosZ),
+            ),
+            overrides: {},
+        ),
+        (
+            id: "granary_pitched_roof",
+            prefab: ("cas://qinghe_1122/song_granary_roof_v1"),
+            placement: SnapToSocket(
+                target_entity: "granary_main_hall",
+                target_socket: "roof_ridge_socket",
+                self_socket: "roof_base",
+            ),
+            overrides: {},
+        ),
+        (
+            id: "compound_wall_west",
+            prefab: ("cas://qinghe_1122/rammed_earth_wall_v1"),
+            placement: Facing(
+                base: OnFloor(
+                    x_um: -9000000,
+                    z_um: -10000000,
+                    floor_elevation_um: 0,
+                ),
+                target: Cardinal(EastPosX),
+            ),
+            overrides: {},
+        ),
+        (
+            id: "compound_wall_east",
+            prefab: ("cas://qinghe_1122/rammed_earth_wall_v1"),
+            placement: Facing(
+                base: OnFloor(
+                    x_um: 9000000,
+                    z_um: -10000000,
+                    floor_elevation_um: 0,
+                ),
+                target: Cardinal(WestNegX),
+            ),
+            overrides: {},
+        ),
+        (
+            id: "inner_gate_pillar_west",
+            prefab: ("cas://qinghe_1122/courtyard_gate_pillar_v1"),
+            placement: Facing(
+                base: OnFloor(
+                    x_um: -4000000,
+                    z_um: -10000000,
+                    floor_elevation_um: 0,
+                ),
+                target: Cardinal(SouthPosZ),
+            ),
+            overrides: {},
+        ),
+        (
+            id: "inner_gate_pillar_east",
+            prefab: ("cas://qinghe_1122/courtyard_gate_pillar_v1"),
+            placement: Facing(
+                base: OnFloor(
+                    x_um: 4000000,
+                    z_um: -10000000,
+                    floor_elevation_um: 0,
+                ),
+                target: Cardinal(SouthPosZ),
+            ),
+            overrides: {},
+        ),
+        (
+            id: "grain_baffle_center",
+            prefab: ("cas://qinghe_1122/rammed_earth_wall_v1"),
+            placement: Facing(
+                base: OnFloor(
+                    x_um: 0,
+                    z_um: -5000000,
+                    floor_elevation_um: 0,
+                ),
+                target: Cardinal(NorthNegZ),
+            ),
+            overrides: {},
+        ),
+    ],
+)

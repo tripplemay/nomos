@@ -55,8 +55,14 @@ use crate::living_world::{
     LIVING_WORLD_CAPTURE_DIR_REL, SAVE_SCHEMA_V3, TIME_TRAVEL_REWIND_TICKS,
 };
 use crate::qinghe_mode::QingheMode;
+use cartridge_tactical_stealth::campaign::{
+    build_mission_scripted_infiltration_inputs, MissionId,
+};
+use cartridge_tactical_stealth::mission::M01_INITIAL_MODERN_ROUNDS;
 use nomos_core::{Tick, WorldPos};
 use nomos_nav::{NavCorridorQuery, CURTAIN_BUFFER_BUDGET_US, DEFAULT_AGENT_RADIUS_UM};
+
+const CAMPAIGN_CAPTURE_DIR_REL: &str = "target/nomos_preview/campaign";
 
 #[cfg(target_os = "macos")]
 const WINDOW_TITLE: &str =
@@ -68,6 +74,7 @@ const WINDOW_TITLE: &str =
 const WINDOW_TITLE: &str =
     "Nomos Engine v2.0 — Native Playable Window (《清河寨：1122》 / FPS)";
 
+#[cfg(test)]
 const DEFAULT_SCENE_REL: &str = "cartridges/tactical_stealth/scenes/m01_qinghe_relay";
 const DEFAULT_SHADER_REL: &str = "shaders/pbr_basic.slang";
 #[cfg(target_os = "macos")]
@@ -101,11 +108,14 @@ pub enum CartridgeKind {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PlayerConfig {
     pub cartridge: CartridgeKind,
+    pub mission: MissionId,
+    pub scene_dir_override: Option<PathBuf>,
     pub width: u32,
     pub height: u32,
     pub smoke_window: bool,
     pub smoke_rt: bool,
     pub smoke_living_world: bool,
+    pub smoke_campaign: bool,
     pub headless_rt: bool,
     pub rt_enabled: bool,
     pub rt_pipeline: VulkanRtPipelineMode,
@@ -116,11 +126,14 @@ impl Default for PlayerConfig {
     fn default() -> Self {
         Self {
             cartridge: CartridgeKind::Qinghe,
+            mission: MissionId::M01QingheRelay,
+            scene_dir_override: None,
             width: 1280,
             height: 720,
             smoke_window: false,
             smoke_rt: false,
             smoke_living_world: false,
+            smoke_campaign: false,
             headless_rt: false,
             rt_enabled: false,
             rt_pipeline: VulkanRtPipelineMode::AutoFrontier,
@@ -214,6 +227,24 @@ pub fn parse_cli_args(args: &[String]) -> Result<Option<PlayerConfig>, String> {
                 cfg.smoke_living_world = true;
                 i += 1;
             }
+            "--smoke-campaign" => {
+                cfg.smoke_campaign = true;
+                i += 1;
+            }
+            "--mission" => {
+                let val = args
+                    .get(i + 1)
+                    .ok_or_else(|| "missing value after --mission (1|2|3|m01|m02|m03)".to_owned())?;
+                cfg.mission = MissionId::parse_str(val)?;
+                i += 2;
+            }
+            "--scene" => {
+                let val = args
+                    .get(i + 1)
+                    .ok_or_else(|| "missing path after --scene".to_owned())?;
+                cfg.scene_dir_override = Some(PathBuf::from(val));
+                i += 2;
+            }
             "--headless-rt" => {
                 cfg.headless_rt = true;
                 cfg.smoke_rt = true;
@@ -235,7 +266,9 @@ pub fn parse_cli_args(args: &[String]) -> Result<Option<PlayerConfig>, String> {
             }
         }
     }
-    if cfg.smoke_living_world && !explicit_capture_dir {
+    if cfg.smoke_campaign && !explicit_capture_dir {
+        cfg.capture_dir = PathBuf::from(CAMPAIGN_CAPTURE_DIR_REL);
+    } else if cfg.smoke_living_world && !explicit_capture_dir {
         cfg.capture_dir = PathBuf::from(LIVING_WORLD_CAPTURE_DIR_REL);
     }
     Ok(Some(cfg))
@@ -249,6 +282,8 @@ fn print_help() {
     println!();
     println!("OPTIONS:");
     println!("  --cartridge <qinghe|fps>  Select initial cartridge (default: qinghe)");
+    println!("  --mission <1|2|3|m01..3>  Select 《清河寨：1122》 campaign mission (default: 1)");
+    println!("  --scene <dir>             Override scene directory for active mission");
     println!("  --size <WxH>              Window & smoke capture resolution (default: 1280x720)");
     println!("  --rt                      Launch directly in Hardware Ray Tracing mode (Metal 4 / Vulkan 1.4)");
     println!("  --rt-pipeline <mode>      Select Vulkan RT pipeline (auto|rayquery|clas|mesh-hybrid|mesh-clas|ser)");
@@ -259,6 +294,7 @@ fn print_help() {
     println!("                            (auto-falls back to offscreen GPU capture in headless SSH/Session-0)");
     println!("  --smoke-living-world      Headless Living-World verification: F6/F7 Save/Load v1->v3,");
     println!("                            F8 Time-Travel Rewind, F9 CaMeL AI Director T+30, 4 PNGs");
+    println!("  --smoke-campaign          Headless M01->M02->M03 campaign progression + ammo conservation, 4 PNGs");
     println!("  --headless-rt             Force offscreen Session-0 headless GPU capture for --smoke-rt");
     println!("  --capture-dir <dir>       Output directory for --smoke-window / --smoke-rt PNGs");
     println!("                            (default: target/nomos_preview/window_smoke)");
@@ -693,7 +729,10 @@ impl PlayerApp {
     fn new(config: PlayerConfig) -> Result<Self, String> {
         let shader_path = resolve_workspace_path(DEFAULT_SHADER_REL);
         let rt_shader_path = resolve_workspace_path(DEFAULT_RT_SHADER_REL);
-        let scene_dir = resolve_workspace_path(DEFAULT_SCENE_REL);
+        let scene_dir = config
+            .scene_dir_override
+            .clone()
+            .unwrap_or_else(|| resolve_workspace_path(config.mission.scene_rel_dir()));
         let anchor_path = resolve_workspace_path(DIRECTOR_ANCHOR_REL);
         let som_dir = resolve_workspace_path(SOM_CAPTURE_DIR_REL);
         let screenshot_dir = resolve_workspace_path(SCREENSHOT_DIR_REL);
@@ -707,7 +746,11 @@ impl PlayerApp {
         let rt_shader = SlangCompiler::compile_vulkan_hw_rt_with_fallback(&rt_shader_path)
             .map_err(|e| format!("failed to compile Vulkan HW RT shader: {e}"))?;
 
-        let watcher = if config.smoke_window || config.smoke_rt || config.smoke_living_world {
+        let watcher = if config.smoke_window
+            || config.smoke_rt
+            || config.smoke_living_world
+            || config.smoke_campaign
+        {
             None
         } else {
             LiveAssetWatcher::start(&scene_dir, &shader_path, &rt_shader_path)
@@ -799,12 +842,21 @@ impl PlayerApp {
             false
         };
 
-        let qinghe = QingheMode::new(scene_dir.clone());
+        let qinghe = QingheMode::new_for_mission(
+            config.mission,
+            scene_dir.clone(),
+            M01_INITIAL_MODERN_ROUNDS,
+        );
         let fps_mode = FpsShowcaseMode::new();
         let active_cartridge = config.cartridge;
-        let smoke = (config.smoke_window && !config.smoke_rt && !config.smoke_living_world)
+        let smoke = (config.smoke_window
+            && !config.smoke_rt
+            && !config.smoke_living_world
+            && !config.smoke_campaign)
             .then(SmokeWindowDriver::new);
-        let smoke_rt = (config.smoke_rt && !config.smoke_living_world).then(SmokeRtDriver::new);
+        let smoke_rt =
+            (config.smoke_rt && !config.smoke_living_world && !config.smoke_campaign)
+                .then(SmokeRtDriver::new);
         let rt_pipeline_mode = config.rt_pipeline;
 
         Ok(Self {
@@ -2565,6 +2617,152 @@ impl PlayerApp {
         println!("[smoke-living-world] ALL 4 PHASES VERIFIED PASS!");
         Ok(())
     }
+
+    /// Headless cross-platform verification suite for Milestone C (`--smoke-campaign`):
+    /// runs real scripted `M01 -> M02 -> M03` campaign infiltration replays enforcing cross-mission
+    /// L2 ammo conservation (`30 -> 29 -> 28 -> 27`) and captures 4 PNGs (including M03 roof cutaway).
+    fn run_headless_smoke_campaign(&mut self) -> Result<(), String> {
+        let capture_dir = self.resolve_capture_dir();
+        fs::create_dir_all(&capture_dir)
+            .map_err(|e| format!("create capture dir '{}': {e}", capture_dir.display()))?;
+        let (cap_w, cap_h) = (self.config.width, self.config.height);
+
+        let gpu_available = match WindowSurfaceBackend::new_offscreen(cap_w, cap_h) {
+            Ok(offscreen) => {
+                println!(
+                    "[smoke-campaign] Offscreen GPU ready :: {} ({}) | {}x{}",
+                    offscreen.adapter_name(),
+                    offscreen.backend_name(),
+                    cap_w,
+                    cap_h
+                );
+                self.backend = Some(offscreen);
+                true
+            }
+            Err(err) => {
+                println!(
+                    "[smoke-campaign] GPU adapter unavailable ({err}); using HUD compositor fallback."
+                );
+                false
+            }
+        };
+
+        self.active_cartridge = CartridgeKind::Qinghe;
+        self.rt_mode_active = false;
+        self.qinghe.switch_mission(
+            MissionId::M01QingheRelay,
+            resolve_workspace_path(MissionId::M01QingheRelay.scene_rel_dir()),
+            M01_INITIAL_MODERN_ROUNDS,
+        );
+        self.qinghe.living_world.campaign =
+            cartridge_tactical_stealth::campaign::CampaignState::new(M01_INITIAL_MODERN_ROUNDS);
+
+        let mut frames = Vec::with_capacity(4);
+        let specs = [
+            (MissionId::M01QingheRelay, "01_m01_qinghe_relay.png", 29),
+            (MissionId::M02WatchtowerAmbush, "02_m02_watchtower_ambush.png", 28),
+            (MissionId::M03GranaryExtraction, "03_m03_granary_extraction.png", 27),
+        ];
+
+        for (idx, (mission, file_name, expected_ammo)) in specs.into_iter().enumerate() {
+            self.qinghe.switch_camera_rig(CameraRigMode::Tactical);
+            let inputs = build_mission_scripted_infiltration_inputs(mission, true);
+            for frame in &inputs {
+                self.qinghe
+                    .session
+                    .step_frame(*frame)
+                    .map_err(|e| format!("{} step_frame failed: {e}", mission.code()))?;
+            }
+            self.qinghe.sync_live_lockfile();
+
+            let outcome = self.qinghe.session.outcome();
+            if !outcome.objective_complete || outcome.remaining_ammo != expected_ammo {
+                return Err(format!(
+                    "{} mismatch: obj={} ammo={} (expected {})",
+                    mission.code(),
+                    outcome.objective_complete,
+                    outcome.remaining_ammo,
+                    expected_ammo
+                ));
+            }
+            self.clock.set_toast(
+                format!(
+                    "CAMPAIGN {}/3: {} AMMO:{}/30",
+                    idx + 1,
+                    mission.code().to_uppercase(),
+                    outcome.remaining_ammo
+                ),
+                5.0,
+            );
+            let frame = self.capture_living_world_frame(&capture_dir, file_name, cap_w, cap_h)?;
+            println!(
+                "[smoke-campaign] {}/3 PASS :: {} | tick={} ammo={}/30 alert={:?} | non_bg_px={}",
+                idx + 1,
+                mission.code(),
+                outcome.final_tick.0,
+                outcome.remaining_ammo,
+                outcome.alert_state,
+                frame.non_background_pixels
+            );
+            frames.push(frame);
+
+            // Capture M03 roof-cutaway proof right before completing campaign!
+            if mission == MissionId::M03GranaryExtraction {
+                self.qinghe.toggle_roof_cutaway();
+                self.clock
+                    .set_toast("CAMPAIGN M03: ROOF CUTAWAY ON (NO LEAK)", 5.0);
+                let cut_frame = self.capture_living_world_frame(
+                    &capture_dir,
+                    "04_m03_granary_cutaway.png",
+                    cap_w,
+                    cap_h,
+                )?;
+                println!(
+                    "[smoke-campaign] M03 cutaway PASS :: 04_m03_granary_cutaway.png | non_bg_px={}",
+                    cut_frame.non_background_pixels
+                );
+                frames.push(cut_frame);
+            }
+
+            let next = self
+                .qinghe
+                .advance_campaign_if_complete(|m| resolve_workspace_path(m.scene_rel_dir()))?;
+            if idx < 2 && next.is_none() {
+                return Err(format!("expected next mission after {}", mission.code()));
+            }
+        }
+
+        let camp = &self.qinghe.living_world.campaign;
+        if !camp.is_campaign_complete()
+            || camp.carried_ammo_rounds != 27
+            || camp.total_ammo_expended != 3
+        {
+            return Err(format!(
+                "campaign state invalid: complete={} carried={} spent={}",
+                camp.is_campaign_complete(),
+                camp.carried_ammo_rounds,
+                camp.total_ammo_expended
+            ));
+        }
+
+        let mad_12 = frames[0].mean_abs_rgb_diff(&frames[1]);
+        let mad_23 = frames[1].mean_abs_rgb_diff(&frames[2]);
+        let mad_34 = frames[2].mean_abs_rgb_diff(&frames[3]);
+        println!(
+            "[smoke-campaign] visual diffs :: MAD(M1,M2)={:.2}/255 MAD(M2,M3)={:.2}/255 MAD(M3,cutaway)={:.2}/255",
+            mad_12 * 255.0,
+            mad_23 * 255.0,
+            mad_34 * 255.0
+        );
+        if gpu_available && frames.iter().any(|f| f.non_background_pixels <= 10_000) {
+            return Err("campaign capture rendered <= 10,000 non-bg pixels".to_owned());
+        }
+        if mad_12 * 255.0 <= 2.0 || mad_23 * 255.0 <= 2.0 || mad_34 * 255.0 <= 1.0 {
+            return Err("campaign screenshots lacked expected visual delta".to_owned());
+        }
+        println!("[smoke-campaign] ALL 3 MISSIONS + CUTAWAY VERIFIED PASS (AMMO 30->29->28->27)!");
+        Ok(())
+    }
 }
 
 impl ApplicationHandler for PlayerApp {
@@ -2873,10 +3071,51 @@ impl ApplicationHandler for PlayerApp {
                     KeyCode::KeyI if self.active_cartridge == CartridgeKind::Qinghe => {
                         self.capture_som_4in1();
                     }
+                    KeyCode::BracketLeft if self.active_cartridge == CartridgeKind::Qinghe => {
+                        let prev = self.qinghe.active_mission.prev();
+                        let ammo = self.qinghe.session.scout_ammo().current_rounds;
+                        self.qinghe
+                            .switch_mission(prev, resolve_workspace_path(prev.scene_rel_dir()), ammo);
+                        self.reset_rt_history();
+                        let msg = format!("MISSION: {} ({} AMMO)", prev.hud_badge(), ammo);
+                        println!("[campaign] {msg}");
+                        self.clock.set_toast(msg, 3.0);
+                    }
+                    KeyCode::BracketRight if self.active_cartridge == CartridgeKind::Qinghe => {
+                        let next = self.qinghe.active_mission.next();
+                        let ammo = self.qinghe.session.scout_ammo().current_rounds;
+                        self.qinghe
+                            .switch_mission(next, resolve_workspace_path(next.scene_rel_dir()), ammo);
+                        self.reset_rt_history();
+                        let msg = format!("MISSION: {} ({} AMMO)", next.hud_badge(), ammo);
+                        println!("[campaign] {msg}");
+                        self.clock.set_toast(msg, 3.0);
+                    }
+                    KeyCode::KeyN if self.active_cartridge == CartridgeKind::Qinghe => {
+                        match self
+                            .qinghe
+                            .advance_campaign_if_complete(|m| resolve_workspace_path(m.scene_rel_dir()))
+                        {
+                            Ok(Some(next)) => {
+                                self.reset_rt_history();
+                                let ammo = self.qinghe.living_world.campaign.carried_ammo_rounds;
+                                let msg = format!("ADVANCE -> {} (AMMO:{ammo}/30)", next.hud_badge());
+                                println!("[campaign] {msg}");
+                                self.clock.set_toast(msg, 3.5);
+                            }
+                            Ok(None) => {
+                                self.clock.set_toast("CAMPAIGN COMPLETE!", 4.0);
+                            }
+                            Err(_) => {
+                                self.clock.set_toast("REACH OBJECTIVE FIRST", 2.5);
+                            }
+                        }
+                    }
                     KeyCode::KeyH if self.active_cartridge == CartridgeKind::Qinghe => {
                         self.qinghe.reset();
                         self.reset_rt_history();
-                        self.clock.set_toast("MISSION 01 RESET (30/30 AMMO)", 2.5);
+                        let msg = format!("{} RESET (30/30 AMMO)", self.qinghe.active_mission.hud_badge());
+                        self.clock.set_toast(msg, 2.5);
                     }
                     _ => {}
                 }
@@ -2962,6 +3201,16 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+
+    if app.config.smoke_campaign {
+        return match app.run_headless_smoke_campaign() {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => {
+                eprintln!("[smoke-campaign] FAIL: {err}");
+                ExitCode::FAILURE
+            }
+        };
+    }
 
     if app.config.smoke_living_world {
         return match app.run_headless_smoke_living_world() {
@@ -3364,6 +3613,17 @@ mod tests {
             lw_cfg.capture_dir,
             PathBuf::from(LIVING_WORLD_CAPTURE_DIR_REL)
         );
+
+        let camp_cfg = parse_cli_args(&[
+            "--mission".to_owned(),
+            "2".to_owned(),
+            "--smoke-campaign".to_owned(),
+        ])
+        .unwrap()
+        .unwrap();
+        assert_eq!(camp_cfg.mission, MissionId::M02WatchtowerAmbush);
+        assert!(camp_cfg.smoke_campaign);
+        assert_eq!(camp_cfg.capture_dir, PathBuf::from(CAMPAIGN_CAPTURE_DIR_REL));
         assert_eq!(
             hud::vulkan_rt_pipeline_hud_badge(
                 nomos_rhi::GpuVendorKind::Nvidia,

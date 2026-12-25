@@ -13,6 +13,9 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use cartridge_tactical_stealth::campaign::{
+    mission_nav_goal_pos, CampaignState, MissionId,
+};
 use cartridge_tactical_stealth::mission::{
     Mission01Session, ScoutStealthState, SentryRuntimeState, M01_INITIAL_MODERN_ROUNDS,
 };
@@ -62,14 +65,56 @@ pub const AI_DIRECTOR_ROOM_ID: u64 = 1122;
 /// Isolated audit room ID so adversarial CaMeL self-probes never consume live room tokens.
 pub const AI_DIRECTOR_AUDIT_ROOM_ID: u64 = 9999;
 
-/// Safe pre-authored courtyard barricade candidates (verified unobstructed from scout spawn,
-/// clear of `jin_gate_sentry` `z=-15m` and `jin_courtyard_patrol` `z=-9m` patrol lanes, and
-/// preserving the `(0,0,0) -> (0,0,-17m)` main infiltration corridor).
-const BARRICADE_CANDIDATES_UM: [([i64; 3], [i64; 3]); 3] = [
+/// Safe pre-authored courtyard barricade candidates per campaign mission (verified unobstructed
+/// from scout spawn, clear of static architecture & sentry patrol lanes, preserving main corridor).
+const M01_BARRICADE_CANDIDATES_UM: [([i64; 3], [i64; 3]); 3] = [
     ([2_400_000, 0, -6_800_000], [5_000_000, 1_550_000, -5_400_000]),
     ([-4_800_000, 0, -6_800_000], [-2_200_000, 1_550_000, -5_400_000]),
     ([3_400_000, 0, -13_200_000], [5_800_000, 1_550_000, -11_800_000]),
 ];
+
+const M02_BARRICADE_CANDIDATES_UM: [([i64; 3], [i64; 3]); 3] = [
+    ([3_600_000, 0, -9_500_000], [5_800_000, 1_550_000, -8_200_000]),
+    ([-4_500_000, 0, -11_000_000], [-2_200_000, 1_550_000, -9_600_000]),
+    ([2_800_000, 0, -4_000_000], [5_200_000, 1_550_000, -2_800_000]),
+];
+
+const M03_BARRICADE_CANDIDATES_UM: [([i64; 3], [i64; 3]); 3] = [
+    ([1_200_000, 0, -9_200_000], [2_400_000, 1_550_000, -8_000_000]),
+    ([-2_400_000, 0, -9_200_000], [-1_200_000, 1_550_000, -8_000_000]),
+    ([2_200_000, 0, -3_200_000], [4_200_000, 1_550_000, -2_000_000]),
+];
+
+const fn barricade_candidates_for_mission(mission: MissionId) -> [([i64; 3], [i64; 3]); 3] {
+    match mission {
+        MissionId::M01QingheRelay => M01_BARRICADE_CANDIDATES_UM,
+        MissionId::M02WatchtowerAmbush => M02_BARRICADE_CANDIDATES_UM,
+        MissionId::M03GranaryExtraction => M03_BARRICADE_CANDIDATES_UM,
+    }
+}
+
+fn mission_los_envelope(mission: MissionId) -> Vec<LosSightlineSegment> {
+    match mission {
+        MissionId::M01QingheRelay => vec![LosSightlineSegment {
+            label: "courtyard_west_flank_corridor".to_owned(),
+            from: WorldPos::from_micrometers(-500_000, 1_500_000, -2_000_000),
+            to: WorldPos::from_micrometers(-500_000, 1_500_000, -16_000_000),
+            must_remain_clear: true,
+        }],
+        MissionId::M02WatchtowerAmbush => vec![LosSightlineSegment {
+            label: "watchtower_central_channel".to_owned(),
+            from: WorldPos::from_micrometers(0, 1_500_000, -8_000_000),
+            to: WorldPos::from_micrometers(0, 1_500_000, -11_500_000),
+            must_remain_clear: true,
+        }],
+        MissionId::M03GranaryExtraction => vec![LosSightlineSegment {
+            label: "granary_inner_gate_axis".to_owned(),
+            from: WorldPos::from_micrometers(0, 1_500_000, -6_500_000),
+            to: WorldPos::from_micrometers(0, 1_500_000, -14_000_000),
+            must_remain_clear: true,
+        }],
+    }
+}
 
 /// Activated dynamic AI barricade integrated into live rendering, collision, LOS, and navmesh.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -251,6 +296,8 @@ fn default_ai_director() -> RuntimeAiDirector {
 
 /// Live Living-World controller attached to `QingheMode`.
 pub struct QingheLivingWorld {
+    pub mission: MissionId,
+    pub campaign: CampaignState,
     pub save_registry: SaveMigrationRegistry,
     pub save_path: PathBuf,
     pub recorder: TimeTravelRecorder<QuantizedInputFrame>,
@@ -270,6 +317,7 @@ pub struct QingheLivingWorld {
 impl QingheLivingWorld {
     /// Initializes Living-World subsystems anchored to `base_lockfile` and `initial_sim`.
     pub fn new(
+        mission: MissionId,
         base_lockfile: &ResolvedSceneLockfile,
         initial_sim: &SimWorld,
         save_path: PathBuf,
@@ -279,7 +327,11 @@ impl QingheLivingWorld {
         let recorder =
             TimeTravelRecorder::with_initial_state(default_time_travel_config(), initial_sim)
                 .expect("init TimeTravelRecorder");
+        let mut campaign = CampaignState::new(M01_INITIAL_MODERN_ROUNDS);
+        campaign.current_mission = mission;
         Self {
+            mission,
+            campaign,
             save_registry: build_qinghe_save_migration_registry(),
             save_path,
             recorder,
@@ -295,6 +347,18 @@ impl QingheLivingWorld {
             activated_patch_count: 0,
             fallback_count: 0,
         }
+    }
+
+    /// Switches Living-World mission context while preserving `campaign` progression state.
+    pub fn switch_mission(
+        &mut self,
+        mission: MissionId,
+        base_lockfile: &ResolvedSceneLockfile,
+        initial_sim: &SimWorld,
+    ) {
+        self.mission = mission;
+        self.campaign.current_mission = mission;
+        self.reset(base_lockfile, initial_sim);
     }
 
     /// Rebuilds navigation base cache after a scene `.ron` hot-reload while preserving active barricades.
@@ -356,11 +420,17 @@ impl QingheLivingWorld {
         let mut payload = SaveGamePayload::new();
         payload.insert(
             "mission_id",
-            SaveFieldValue::String("m01_qinghe_relay".to_owned()),
+            SaveFieldValue::String(self.mission.code().to_owned()),
         );
         payload.insert(
             "difficulty_tier",
             SaveFieldValue::String("tactical_stealth".to_owned()),
+        );
+        let campaign_ron = ron::to_string(&self.campaign)
+            .map_err(|e| format!("serialize campaign state: {e}"))?;
+        payload.insert(
+            "campaign_state_ron",
+            SaveFieldValue::String(campaign_ron),
         );
         payload.insert("scout_pos", SaveFieldValue::WorldPos(scout_tf.position));
         payload.insert(
@@ -482,7 +552,11 @@ impl QingheLivingWorld {
         let ammo_expended = read_u32_field(payload, "ammo_expended")
             .unwrap_or_else(|| ammo_cap.saturating_sub(ammo_current));
 
-        let mut restored = Mission01Session::with_initial_ammo(ammo_cap);
+        let saved_mission = match payload.get("mission_id") {
+            Some(SaveFieldValue::String(code)) => MissionId::parse_str(code).unwrap_or(self.mission),
+            _ => self.mission,
+        };
+        let mut restored = Mission01Session::for_mission(saved_mission, base_lockfile, ammo_cap);
         restored.sim.set_tick_for_restore(saved_tick);
         restored
             .sim
@@ -584,6 +658,13 @@ impl QingheLivingWorld {
         *session = restored;
         session.restore_sim_world(view_sim);
 
+        if let Some(SaveFieldValue::String(camp_ron)) = payload.get("campaign_state_ron") {
+            if let Ok(camp) = ron::from_str::<CampaignState>(camp_ron) {
+                self.campaign = camp;
+            }
+        }
+        self.mission = saved_mission;
+        self.campaign.current_mission = saved_mission;
         self.active_barricades = barricades;
         self.staged_patches.clear();
         self.base_nav_cache = build_nav_cache(base_lockfile);
@@ -766,9 +847,10 @@ impl QingheLivingWorld {
         session: &Mission01Session,
     ) -> Result<(StagedDirectorPatch, String), String> {
         let telemetry = self.build_privileged_telemetry(session);
-        let idx = (self.proposal_cycle as usize) % BARRICADE_CANDIDATES_UM.len();
+        let candidates = barricade_candidates_for_mission(self.mission);
+        let idx = (self.proposal_cycle as usize) % candidates.len();
         self.proposal_cycle = self.proposal_cycle.wrapping_add(1);
-        let (min_um, max_um) = BARRICADE_CANDIDATES_UM[idx];
+        let (min_um, max_um) = candidates[idx];
         let obstacle = NavObstacleAabb::new(min_um, max_um)
             .map_err(|e| format!("invalid candidate barricade bounds: {e}"))?;
 
@@ -779,18 +861,12 @@ impl QingheLivingWorld {
             proposed_ammo_delta: 0,
             grant_invincibility: false,
             proposed_alert_delta_permille: 0,
-            // Note: goal is (0, 0, -17m), just south of relay_gatehouse collider [-22m..-18m].
             critical_corridors: vec![NavCorridorQuery {
                 start: WorldPos::ZERO,
-                goal: WorldPos::from_meters_i64(0, 0, -17).expect("valid corridor goal"),
+                goal: mission_nav_goal_pos(self.mission),
                 agent_radius_um: DEFAULT_AGENT_RADIUS_UM,
             }],
-            los_envelope: vec![LosSightlineSegment {
-                label: "courtyard_west_flank_corridor".to_owned(),
-                from: WorldPos::from_micrometers(-500_000, 1_500_000, -2_000_000),
-                to: WorldPos::from_micrometers(-500_000, 1_500_000, -16_000_000),
-                must_remain_clear: true,
-            }],
+            los_envelope: mission_los_envelope(self.mission),
             curtain_budget_us: CURTAIN_BUFFER_BUDGET_US,
         };
 

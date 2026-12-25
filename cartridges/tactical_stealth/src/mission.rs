@@ -21,9 +21,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::verifier_4d::{verify_m01_qinghe_stealth, DEFAULT_TICKS_PER_BUCKET};
 use crate::vision::{
-    build_m01_qinghe_sentries, compute_floor_cutaway_masks, extract_scene_occluders,
-    is_line_of_sight_occluded, is_point_in_sentry_vision, load_m01_resolved_scene,
-    yaw_micro_rad_from_xz_delta, JinSentrySpec, OccluderAabb,
+    compute_floor_cutaway_masks, extract_scene_occluders, is_line_of_sight_occluded,
+    is_point_in_sentry_vision, load_m01_resolved_scene, yaw_micro_rad_from_xz_delta,
+    JinSentrySpec, OccluderAabb,
 };
 use crate::{
     fire_modern_weapon_system, AmmoConservationError, ModernAmmoStock, SentryVisionInterlock,
@@ -583,22 +583,25 @@ impl Mission01Session {
     /// Initializes Mission 01 with a custom conserved expedition ammo loadout.
     pub fn with_initial_ammo(initial_rounds: u32) -> Self {
         let lockfile = load_m01_resolved_scene();
-        let occluders = extract_scene_occluders(&lockfile);
-        let sentries = build_m01_qinghe_sentries(&lockfile);
+        Self::for_mission(crate::campaign::MissionId::M01QingheRelay, &lockfile, initial_rounds)
+    }
+
+    /// Initializes a tactical stealth session for any campaign [`crate::campaign::MissionId`]
+    /// from its resolved scene lockfile and carried-over modern ammunition count.
+    pub fn for_mission(
+        mission: crate::campaign::MissionId,
+        lockfile: &nomos_world_ir::ResolvedSceneLockfile,
+        initial_rounds: u32,
+    ) -> Self {
+        let occluders = extract_scene_occluders(lockfile);
+        let sentries = crate::campaign::build_mission_sentries(mission, lockfile);
 
         let mut sim = SimWorld::new();
 
-        // Spawn static architectural props into SimWorld so PresentationWorld mirrors scene geometry.
+        // Spawn static architectural & prop entities into SimWorld so PresentationWorld mirrors scene geometry.
         for rec in &lockfile.entities {
-            if matches!(
-                rec.id.as_str(),
-                "relay_gatehouse"
-                    | "watchtower_east"
-                    | "perimeter_wall_west"
-                    | "supply_crate_01"
-                    | "ammo_chest_01"
-                    | "watchtower_lantern"
-            ) {
+            let is_actor = rec.id == "vanguard_scout" || sentries.iter().any(|s| s.id == rec.id);
+            if !is_actor {
                 let e = sim.spawn();
                 sim.insert_component(
                     e,
@@ -612,14 +615,9 @@ impl Mission01Session {
             }
         }
 
-        // Spawn vanguard_scout at (0, 0, 0).
-        let scout_rec = lockfile
-            .entities
-            .iter()
-            .find(|r| r.id == "vanguard_scout");
-        let scout_pos = scout_rec
-            .map(|r| r.world_pos)
-            .unwrap_or(WorldPos::ZERO);
+        // Spawn vanguard_scout at its lockfile origin.
+        let scout_rec = lockfile.entities.iter().find(|r| r.id == "vanguard_scout");
+        let scout_pos = scout_rec.map(|r| r.world_pos).unwrap_or(WorldPos::ZERO);
         let scout_yaw = scout_rec.map(|r| r.yaw_micro_rad).unwrap_or(0);
 
         let scout_entity = sim.spawn();
@@ -699,7 +697,7 @@ impl Mission01Session {
             sentry_entities,
             sentries,
             occluders,
-            objective_pos: WorldPos::from_meters_i64(0, 0, -18).expect("valid objective pos"),
+            objective_pos: crate::campaign::mission_objective_pos(mission),
             active_cutaway_floor: 0,
             prev_cutaway_pressed: false,
             floor_visibility_masks,

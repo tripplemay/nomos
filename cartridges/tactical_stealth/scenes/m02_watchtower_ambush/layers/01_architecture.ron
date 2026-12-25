@@ -1,0 +1,97 @@
+(
+    layer_name: "01_architecture",
+    entities: [
+        (
+            id: "signal_brazier_gate",
+            prefab: ("cas://qinghe_1122/song_relay_gatehouse_v1"),
+            placement: Facing(
+                base: BevGrid(
+                    cell_x: 0,
+                    cell_z: -10,
+                    grid_step_um: 2000000,
+                    elevation_um: 0,
+                ),
+                target: Cardinal(SouthPosZ),
+            ),
+            overrides: {},
+        ),
+        (
+            id: "watchtower_west",
+            prefab: ("cas://qinghe_1122/song_double_watchtower_v1"),
+            placement: Facing(
+                base: BevGrid(
+                    cell_x: -4,
+                    cell_z: -5,
+                    grid_step_um: 2000000,
+                    elevation_um: 0,
+                ),
+                target: Cardinal(EastPosX),
+            ),
+            overrides: {
+                "torch_lit": Bool(true),
+            },
+        ),
+        (
+            id: "watchtower_east",
+            prefab: ("cas://qinghe_1122/song_double_watchtower_v1"),
+            placement: Facing(
+                base: BevGrid(
+                    cell_x: 4,
+                    cell_z: -7,
+                    grid_step_um: 2000000,
+                    elevation_um: 0,
+                ),
+                target: Cardinal(WestNegX),
+            ),
+            overrides: {
+                "torch_lit": Bool(true),
+            },
+        ),
+        (
+            id: "watchtower_west_eaves",
+            prefab: ("cas://qinghe_1122/song_eaves_canopy_v1"),
+            placement: SnapToSocket(
+                target_entity: "watchtower_west",
+                target_socket: "eaves_beam_socket",
+                self_socket: "eaves_mount",
+            ),
+            overrides: {},
+        ),
+        (
+            id: "watchtower_east_eaves",
+            prefab: ("cas://qinghe_1122/song_eaves_canopy_v1"),
+            placement: SnapToSocket(
+                target_entity: "watchtower_east",
+                target_socket: "eaves_beam_socket",
+                self_socket: "eaves_mount",
+            ),
+            overrides: {},
+        ),
+        (
+            id: "ambush_baffle_wall_south",
+            prefab: ("cas://qinghe_1122/rammed_earth_wall_v1"),
+            placement: Facing(
+                base: OnFloor(
+                    x_um: -2000000,
+                    z_um: -6000000,
+                    floor_elevation_um: 0,
+                ),
+                target: Cardinal(NorthNegZ),
+            ),
+            overrides: {},
+        ),
+        (
+            id: "ambush_baffle_wall_north",
+            prefab: ("cas://qinghe_1122/rammed_earth_wall_v1"),
+            placement: Facing(
+                base: OnFloor(
+                    x_um: 2000000,
+                    z_um: -13000000,
+                    floor_elevation_um: 0,
+                ),
+                target: Cardinal(NorthNegZ),
+            ),
+            overrides: {},
+        ),
+    ],
+)

@@ -1,0 +1,275 @@
+(
+    format_version: 1,
+    scene_id: "qinghe_1122_m02_watchtower_ambush",
+    anchor_cell: ((0, 0, 0)),
+    source_blake3: "1e1bd46a07e23743f6765e3d86d0d36a5b60ab682f16c1a0d60f0ed793832fba",
+    resolved_blake3: "7c6d8bcd5657e7f64456b1c89e3b2ab0010acd49b0071501042e5f0c4b58fca4",
+    entities: [
+        (
+            id: "signal_brazier_gate",
+            prefab: ("cas://qinghe_1122/song_relay_gatehouse_v1"),
+            world_pos: ((0, 0, -20000000)),
+            cell_id: ((0, 0, -1)),
+            yaw_micro_rad: 3141593,
+            bounds_um: (
+                min_um: (-4000000, 0, -2000000),
+                max_um: (4000000, 5500000, 2000000),
+            ),
+            merged_fields: {
+                "architecture_style": Symbol("northern_song_timber"),
+                "cutaway_layer": Int(1),
+            },
+            collider: Some(Box(
+                half_extents_um: (4000000, 2750000, 2000000),
+            )),
+        ),
+        (
+            id: "watchtower_west",
+            prefab: ("cas://qinghe_1122/song_double_watchtower_v1"),
+            world_pos: ((-8000000, 0, -10000000)),
+            cell_id: ((-1, 0, -1)),
+            yaw_micro_rad: -1570796,
+            bounds_um: (
+                min_um: (-1500000, 0, -1500000),
+                max_um: (1500000, 6500000, 1500000),
+            ),
+            merged_fields: {
+                "cutaway_layer": Int(1),
+                "timber_species": Symbol("camphor"),
+                "torch_lit": Bool(true),
+            },
+            collider: Some(Box(
+                half_extents_um: (1500000, 3250000, 1500000),
+            )),
+        ),
+        (
+            id: "watchtower_east",
+            prefab: ("cas://qinghe_1122/song_double_watchtower_v1"),
+            world_pos: ((8000000, 0, -14000000)),
+            cell_id: ((0, 0, -1)),
+            yaw_micro_rad: 1570796,
+            bounds_um: (
+                min_um: (-1500000, 0, -1500000),
+                max_um: (1500000, 6500000, 1500000),
+            ),
+            merged_fields: {
+                "cutaway_layer": Int(1),
+                "timber_species": Symbol("camphor"),
+                "torch_lit": Bool(true),
+            },
+            collider: Some(Box(
+                half_extents_um: (1500000, 3250000, 1500000),
+            )),
+        ),
+        (
+            id: "watchtower_west_eaves",
+            prefab: ("cas://qinghe_1122/song_eaves_canopy_v1"),
+            world_pos: ((-8000000, 6100000, -10000000)),
+            cell_id: ((-1, 0, -1)),
+            yaw_micro_rad: -1570796,
+            bounds_um: (
+                min_um: (-2100000, 0, -2100000),
+                max_um: (2100000, 400000, 2100000),
+            ),
+            merged_fields: {
+                "architecture_style": Symbol("northern_song_eaves"),
+                "cutaway_layer": Int(1),
+            },
+            collider: None,
+        ),
+        (
+            id: "watchtower_east_eaves",
+            prefab: ("cas://qinghe_1122/song_eaves_canopy_v1"),
+            world_pos: ((8000000, 6100000, -14000000)),
+            cell_id: ((0, 0, -1)),
+            yaw_micro_rad: 1570796,
+            bounds_um: (
+                min_um: (-2100000, 0, -2100000),
+                max_um: (2100000, 400000, 2100000),
+            ),
+            merged_fields: {
+                "architecture_style": Symbol("northern_song_eaves"),
+                "cutaway_layer": Int(1),
+            },
+            collider: None,
+        ),
+        (
+            id: "ambush_baffle_wall_south",
+            prefab: ("cas://qinghe_1122/rammed_earth_wall_v1"),
+            world_pos: ((-2000000, 0, -6000000)),
+            cell_id: ((-1, 0, -1)),
+            yaw_micro_rad: 0,
+            bounds_um: (
+                min_um: (-4000000, 0, -500000),
+                max_um: (4000000, 3000000, 500000),
+            ),
+            merged_fields: {
+                "material": Symbol("rammed_earth_lime"),
+            },
+            collider: Some(Box(
+                half_extents_um: (4000000, 1500000, 500000),
+            )),
+        ),
+        (
+            id: "ambush_baffle_wall_north",
+            prefab: ("cas://qinghe_1122/rammed_earth_wall_v1"),
+            world_pos: ((2000000, 0, -13000000)),
+            cell_id: ((0, 0, -1)),
+            yaw_micro_rad: 0,
+            bounds_um: (
+                min_um: (-4000000, 0, -500000),
+                max_um: (4000000, 3000000, 500000),
+            ),
+            merged_fields: {
+                "material": Symbol("rammed_earth_lime"),
+            },
+            collider: Some(Box(
+                half_extents_um: (4000000, 1500000, 500000),
+            )),
+        ),
+        (
+            id: "lantern_west",
+            prefab: ("cas://qinghe_1122/oil_lantern_v1"),
+            world_pos: ((-6500000, 3450000, -8800000)),
+            cell_id: ((-1, 0, -1)),
+            yaw_micro_rad: -1570796,
+            bounds_um: (
+                min_um: (-150000, -250000, -150000),
+                max_um: (150000, 250000, 150000),
+            ),
+            merged_fields: {
+                "fuel_permille": FixedPermille(850),
+                "lit": Bool(true),
+            },
+            collider: None,
+        ),
+        (
+            id: "lantern_east",
+            prefab: ("cas://qinghe_1122/oil_lantern_v1"),
+            world_pos: ((6500000, 3450000, -15200000)),
+            cell_id: ((0, 0, -1)),
+            yaw_micro_rad: 1570796,
+            bounds_um: (
+                min_um: (-150000, -250000, -150000),
+                max_um: (150000, 250000, 150000),
+            ),
+            merged_fields: {
+                "fuel_permille": FixedPermille(850),
+                "lit": Bool(true),
+            },
+            collider: None,
+        ),
+        (
+            id: "archer_west",
+            prefab: ("cas://qinghe_1122/jin_heavy_sentry_v1"),
+            world_pos: ((-8000000, 6500000, -10000000)),
+            cell_id: ((-1, 0, -1)),
+            yaw_micro_rad: -1570796,
+            bounds_um: (
+                min_um: (-350000, 0, -350000),
+                max_um: (350000, 1800000, 350000),
+            ),
+            merged_fields: {
+                "faction": Symbol("jin_garrison"),
+                "lantern_lit": Bool(true),
+            },
+            collider: Some(Capsule(
+                half_cylinder_height_um: 550000,
+                radius_um: 350000,
+            )),
+        ),
+        (
+            id: "archer_east",
+            prefab: ("cas://qinghe_1122/jin_heavy_sentry_v1"),
+            world_pos: ((8000000, 6500000, -14000000)),
+            cell_id: ((0, 0, -1)),
+            yaw_micro_rad: 1570796,
+            bounds_um: (
+                min_um: (-350000, 0, -350000),
+                max_um: (350000, 1800000, 350000),
+            ),
+            merged_fields: {
+                "faction": Symbol("jin_garrison"),
+                "lantern_lit": Bool(true),
+            },
+            collider: Some(Capsule(
+                half_cylinder_height_um: 550000,
+                radius_um: 350000,
+            )),
+        ),
+        (
+            id: "supply_crate_south",
+            prefab: ("cas://qinghe_1122/supply_crate_v1"),
+            world_pos: ((-2000000, 500000, -4950000)),
+            cell_id: ((-1, 0, -1)),
+            yaw_micro_rad: 0,
+            bounds_um: (
+                min_um: (-500000, -500000, -500000),
+                max_um: (500000, 500000, 500000),
+            ),
+            merged_fields: {
+                "contents": Symbol("grain_rations"),
+                "mass_kg": Int(35),
+            },
+            collider: Some(Box(
+                half_extents_um: (500000, 500000, 500000),
+            )),
+        ),
+        (
+            id: "ammo_crate_south",
+            prefab: ("cas://qinghe_1122/supply_crate_v1"),
+            world_pos: ((-2000000, 1500000, -4950000)),
+            cell_id: ((-1, 0, -1)),
+            yaw_micro_rad: 0,
+            bounds_um: (
+                min_um: (-500000, -500000, -500000),
+                max_um: (500000, 500000, 500000),
+            ),
+            merged_fields: {
+                "contents": Symbol("crossbow_bolts"),
+                "mass_kg": Int(18),
+            },
+            collider: Some(Box(
+                half_extents_um: (500000, 500000, 500000),
+            )),
+        ),
+        (
+            id: "jin_bridge_patrol",
+            prefab: ("cas://qinghe_1122/jin_heavy_sentry_v1"),
+            world_pos: ((-4000000, 0, -15000000)),
+            cell_id: ((-1, 0, -1)),
+            yaw_micro_rad: 3141593,
+            bounds_um: (
+                min_um: (-350000, 0, -350000),
+                max_um: (350000, 1800000, 350000),
+            ),
+            merged_fields: {
+                "faction": Symbol("jin_garrison"),
+                "lantern_lit": Bool(true),
+            },
+            collider: Some(Capsule(
+                half_cylinder_height_um: 550000,
+                radius_um: 350000,
+            )),
+        ),
+        (
+            id: "vanguard_scout",
+            prefab: ("cas://qinghe_1122/operative_scout_v1"),
+            world_pos: ((0, 0, 0)),
+            cell_id: ((0, 0, 0)),
+            yaw_micro_rad: 260602,
+            bounds_um: (
+                min_um: (-350000, 0, -350000),
+                max_um: (350000, 1800000, 350000),
+            ),
+            merged_fields: {
+                "faction": Symbol("qinghe_vanguard"),
+                "modern_rifle_rounds": Int(30),
+            },
+            collider: Some(Capsule(
+                half_cylinder_height_um: 550000,
+                radius_um: 350000,
+            )),
+        ),
+    ],
+)

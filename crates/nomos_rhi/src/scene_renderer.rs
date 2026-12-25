@@ -338,6 +338,12 @@ fn classify_entity_material(rec: &ResolvedEntityRecord) -> ([f32; 4], [f32; 4]) 
         } else {
             ([0.16, 0.14, 0.12, 1.0], [0.6, 0.55, 0.0, 5.0])
         }
+    } else if uri.contains("granary_roof") || uri.contains("eaves") || uri.contains("tile_roof") {
+        ([0.28, 0.30, 0.34, 1.0], [0.05, 0.72, 0.85, 8.0])
+    } else if uri.contains("granary") {
+        ([0.56, 0.38, 0.22, 1.0], [0.0, 0.78, 0.82, 1.0])
+    } else if uri.contains("pillar") {
+        ([0.64, 0.60, 0.54, 1.0], [0.0, 0.88, 0.70, 3.0])
     } else if uri.contains("gatehouse") {
         ([0.46, 0.33, 0.23, 1.0], [0.0, 0.80, 0.85, 1.0])
     } else if uri.contains("watchtower") {

@@ -16,6 +16,7 @@
 //! 7. Playable Mission 01 `QuantizedInputFrame` replay simulation loop ([`mission`]).
 
 pub mod assets;
+pub mod campaign;
 pub mod mission;
 pub mod monte_carlo;
 pub mod verifier_4d;
