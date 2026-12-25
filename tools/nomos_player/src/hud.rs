@@ -1,14 +1,31 @@
 //! Crisp semi-transparent 2D GPU-composited HUD rendered via `nomos_mcp::RgbaCanvas`.
 //!
-//! Draws on a `640x360` logical canvas with an entirely transparent center so the 3D Metal
-//! viewport remains unobstructed.
+//! Draws on a `640x360` logical canvas with an entirely transparent center so the 3D Metal /
+//! Vulkan viewport remains unobstructed.
 
 use cartridge_tactical_stealth::mission::AlertState;
 use nomos_core::CellId;
 use nomos_mcp::{PixelRect, Rgba8, RgbaCanvas};
+use nomos_rhi::GpuVendorKind;
 
 pub const HUD_WIDTH: u32 = 640;
 pub const HUD_HEIGHT: u32 = 360;
+
+/// Top-right HUD badge displayed when Apple Metal 4 Hardware Ray Tracing + MetalFX is active.
+pub const METAL_RT_HUD_BADGE: &str = "RT:METAL-HW+FX";
+
+/// Returns the top-right HUD badge for Vulkan 1.4 Hardware Ray Tracing matching `caps.vendor`.
+#[cfg_attr(
+    not(any(target_os = "windows", target_os = "linux")),
+    allow(dead_code)
+)]
+pub const fn vulkan_rt_hud_badge(vendor: GpuVendorKind) -> &'static str {
+    match vendor {
+        GpuVendorKind::Nvidia => "RT:VK1.4-NV",
+        GpuVendorKind::Amd => "RT:VK1.4-AMD",
+        GpuVendorKind::Intel | GpuVendorKind::Apple | GpuVendorKind::Other(_) => "RT:VULKAN-RT",
+    }
+}
 
 #[derive(Clone, Debug)]
 pub struct QingheHudInfo {
@@ -53,6 +70,7 @@ pub struct HudState {
     pub fps: u32,
     pub camera_rig_label: &'static str,
     pub rt_mode_active: bool,
+    pub rt_badge_label: Option<&'static str>,
     pub qinghe: Option<QingheHudInfo>,
     pub fps_rifle: Option<FpsRifleHudInfo>,
     pub fps_warhorse: Option<FpsWarhorseHudInfo>,
@@ -175,7 +193,7 @@ pub fn render_hud_canvas(state: &HudState) -> RgbaCanvas {
     // Live renderer mode badge pinned cleanly to the top-right edge
     let (rt_label, rt_bg, rt_border, rt_fg) = if state.rt_mode_active {
         (
-            "RT:METAL-HW+FX",
+            state.rt_badge_label.unwrap_or(METAL_RT_HUD_BADGE),
             Rgba8::rgba(10, 62, 68, 240),
             cyan_col,
             emerald_col,

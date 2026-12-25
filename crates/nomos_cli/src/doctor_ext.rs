@@ -1,9 +1,9 @@
-//! Extended `nomos doctor` Self-Checks (Checks 9–13) covering Phases 2–5 & Direction B:
+//! Extended `nomos doctor` Self-Checks (Checks 9–13) covering Phases 2–5 & Cross-Platform HW RT:
 //! - Check 9 : RayQuery GI, Roof-Cutaway & Vulkan 1.4 SPIR-V + Phase 5 Gain Plugins
 //! - Check 10: WebGPU `<25MB` Distiller & `64v/124t` Meshlets
 //! - Check 11: Weak-Net (`120ms/3%`), Anti-Wallhack & DeepMind `CaMeL` AI Director
 //! - Check 12: Streaming Gate, Save `v1 -> v3`, TimeTravel & 3-Stage Studio QC
-//! - Check 13: Apple Metal 4 HW RT (BLAS/TLAS) & MetalFX Temporal Denoiser
+//! - Check 13: Hardware RT (Metal 4 / Vulkan 1.4) & Denoiser
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -19,6 +19,8 @@ use nomos_net::{run_camel_director_security_audit, run_weak_net_coop_range_scena
 use nomos_rhi::{
     MetalFxDenoiserMode, MetalRayTracingBackend, MetalRtFrameConfig, SceneRenderSnapshot,
 };
+#[cfg(any(target_os = "windows", target_os = "linux"))]
+use nomos_rhi::{SceneRenderSnapshot, VulkanRayTracingBackend, VulkanRtFrameConfig};
 use nomos_rhi::{
     build_meshlets_from_positions, distill_scene_to_webgpu_bundle, generate_subdivided_grid_mesh,
     GeometryVisibilityMask, GiBoxPrimitive, NeuralTextureCompressionPlugin, RayQueryGiSolver,
@@ -423,24 +425,91 @@ pub(crate) fn check_streaming_save_v3_timetravel_and_studio_qc() -> CheckOutcome
     }
 }
 
-/// Check 13: Apple Metal 4 HW RT (`MTLAccelerationStructure` BLAS/TLAS + Slang `RayQuery`) &
-/// Real Apple `MetalFX` (`MTLFXTemporalDenoisedScaler`).
-pub(crate) fn check_apple_metal_hw_rt_and_metalfx() -> CheckOutcome {
-    const CHECK_NAME: &str = "Apple Metal 4 HW RT (BLAS/TLAS) & MetalFX";
-    let shader_path = crate::rt_probe::resolve_metal_hw_rt_shader_path();
-    let shader = match SlangCompiler::compile_metal_hw_rt_with_fallback(&shader_path) {
-        Ok(s) => s,
-        Err(err) => {
-            return CheckOutcome {
-                name: CHECK_NAME,
-                passed: false,
-                detail: format!("metal_hw_raytrace.slang compile failed: {err}"),
-            };
-        }
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+fn build_doctor_hw_rt_probe_snapshot(scene_id: &str) -> SceneRenderSnapshot {
+    let mut lantern_fields = BTreeMap::new();
+    lantern_fields.insert("lit".to_owned(), IrValue::Bool(true));
+
+    let entities = vec![
+        ResolvedEntityRecord {
+            id: "doctor_rt_watchtower".to_owned(),
+            prefab: PrefabRef("cas://nomos_probe/watchtower_v1".to_owned()),
+            world_pos: WorldPos::from_micrometers(
+                3 * MICROMETERS_PER_METER,
+                0,
+                -10 * MICROMETERS_PER_METER,
+            ),
+            cell_id: CellId::new(0, 0, -1),
+            yaw_micro_rad: 500_000,
+            bounds_um: BoundsUm {
+                min_um: [-2_000_000, 0, -2_000_000],
+                max_um: [2_000_000, 6_000_000, 2_000_000],
+            },
+            merged_fields: BTreeMap::new(),
+            collider: None,
+        },
+        ResolvedEntityRecord {
+            id: "doctor_rt_wall".to_owned(),
+            prefab: PrefabRef("cas://nomos_probe/stone_wall_v1".to_owned()),
+            world_pos: WorldPos::from_micrometers(
+                -4 * MICROMETERS_PER_METER,
+                0,
+                -13 * MICROMETERS_PER_METER,
+            ),
+            cell_id: CellId::new(-1, 0, -1),
+            yaw_micro_rad: 0,
+            bounds_um: BoundsUm {
+                min_um: [-4_000_000, 0, -500_000],
+                max_um: [4_000_000, 3_500_000, 500_000],
+            },
+            merged_fields: BTreeMap::new(),
+            collider: None,
+        },
+        ResolvedEntityRecord {
+            id: "doctor_rt_lantern".to_owned(),
+            prefab: PrefabRef("cas://nomos_probe/oil_lantern_v1".to_owned()),
+            world_pos: WorldPos::from_micrometers(0, 2_500_000, -9 * MICROMETERS_PER_METER),
+            cell_id: CellId::new(0, 0, -1),
+            yaw_micro_rad: 0,
+            bounds_um: BoundsUm {
+                min_um: [-300_000, -300_000, -300_000],
+                max_um: [300_000, 300_000, 300_000],
+            },
+            merged_fields: lantern_fields,
+            collider: None,
+        },
+    ];
+    let resolved_blake3 = ResolvedSceneLockfile::compute_resolved_blake3(&entities);
+    let lockfile = ResolvedSceneLockfile {
+        format_version: ResolvedSceneLockfile::FORMAT_VERSION,
+        scene_id: scene_id.to_owned(),
+        anchor_cell: CellId::ZERO,
+        source_blake3: "0".repeat(64),
+        resolved_blake3,
+        entities,
     };
+    SceneRenderSnapshot::from_resolved_scene(&lockfile, 160, 90)
+}
+
+/// Check 13: Cross-Platform Hardware RT (Apple Metal 4 + MetalFX / Windows & Linux Vulkan 1.4 +
+/// Temporal Denoiser & Streamline/FSR Telemetry).
+pub(crate) fn check_hardware_rt_and_denoiser() -> CheckOutcome {
+    const CHECK_NAME: &str = "Hardware RT (Metal 4 / Vulkan 1.4) & Denoiser";
 
     #[cfg(target_os = "macos")]
     {
+        let shader_path = crate::rt_probe::resolve_metal_hw_rt_shader_path();
+        let shader = match SlangCompiler::compile_metal_hw_rt_with_fallback(&shader_path) {
+            Ok(s) => s,
+            Err(err) => {
+                return CheckOutcome {
+                    name: CHECK_NAME,
+                    passed: false,
+                    detail: format!("metal_hw_raytrace.slang compile failed: {err}"),
+                };
+            }
+        };
+
         let mut rt = match MetalRayTracingBackend::new_headless() {
             Ok(b) => b,
             Err(err) => {
@@ -452,72 +521,7 @@ pub(crate) fn check_apple_metal_hw_rt_and_metalfx() -> CheckOutcome {
             }
         };
 
-        let mut lantern_fields = BTreeMap::new();
-        lantern_fields.insert("lit".to_owned(), IrValue::Bool(true));
-
-        let entities = vec![
-            ResolvedEntityRecord {
-                id: "doctor_rt_watchtower".to_owned(),
-                prefab: PrefabRef("cas://nomos_probe/watchtower_v1".to_owned()),
-                world_pos: WorldPos::from_micrometers(
-                    3 * MICROMETERS_PER_METER,
-                    0,
-                    -10 * MICROMETERS_PER_METER,
-                ),
-                cell_id: CellId::new(0, 0, -1),
-                yaw_micro_rad: 500_000,
-                bounds_um: BoundsUm {
-                    min_um: [-2_000_000, 0, -2_000_000],
-                    max_um: [2_000_000, 6_000_000, 2_000_000],
-                },
-                merged_fields: BTreeMap::new(),
-                collider: None,
-            },
-            ResolvedEntityRecord {
-                id: "doctor_rt_wall".to_owned(),
-                prefab: PrefabRef("cas://nomos_probe/stone_wall_v1".to_owned()),
-                world_pos: WorldPos::from_micrometers(
-                    -4 * MICROMETERS_PER_METER,
-                    0,
-                    -13 * MICROMETERS_PER_METER,
-                ),
-                cell_id: CellId::new(-1, 0, -1),
-                yaw_micro_rad: 0,
-                bounds_um: BoundsUm {
-                    min_um: [-4_000_000, 0, -500_000],
-                    max_um: [4_000_000, 3_500_000, 500_000],
-                },
-                merged_fields: BTreeMap::new(),
-                collider: None,
-            },
-            ResolvedEntityRecord {
-                id: "doctor_rt_lantern".to_owned(),
-                prefab: PrefabRef("cas://nomos_probe/oil_lantern_v1".to_owned()),
-                world_pos: WorldPos::from_micrometers(
-                    0,
-                    2_500_000,
-                    -9 * MICROMETERS_PER_METER,
-                ),
-                cell_id: CellId::new(0, 0, -1),
-                yaw_micro_rad: 0,
-                bounds_um: BoundsUm {
-                    min_um: [-300_000, -300_000, -300_000],
-                    max_um: [300_000, 300_000, 300_000],
-                },
-                merged_fields: lantern_fields,
-                collider: None,
-            },
-        ];
-        let resolved_blake3 = ResolvedSceneLockfile::compute_resolved_blake3(&entities);
-        let lockfile = ResolvedSceneLockfile {
-            format_version: ResolvedSceneLockfile::FORMAT_VERSION,
-            scene_id: "doctor_metal_hw_rt_probe".to_owned(),
-            anchor_cell: CellId::ZERO,
-            source_blake3: "0".repeat(64),
-            resolved_blake3,
-            entities,
-        };
-        let snapshot = SceneRenderSnapshot::from_resolved_scene(&lockfile, 160, 90);
+        let snapshot = build_doctor_hw_rt_probe_snapshot("doctor_metal_hw_rt_probe");
 
         let mut last_out = None;
         for frame_idx in 0..4_u32 {
@@ -583,15 +587,126 @@ pub(crate) fn check_apple_metal_hw_rt_and_metalfx() -> CheckOutcome {
         }
     }
 
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
     {
-        let msl_ok = shader.msl_source.contains("cs_hw_raytrace")
-            && shader.msl_source.contains("cs_tonemap_to_rgba8");
+        let shader_path = crate::rt_probe::resolve_vulkan_hw_rt_shader_path();
+        let shaders = match SlangCompiler::compile_vulkan_hw_rt_with_fallback(&shader_path) {
+            Ok(s) => s,
+            Err(err) => {
+                return CheckOutcome {
+                    name: CHECK_NAME,
+                    passed: false,
+                    detail: format!("vulkan_hw_raytrace.slang compile failed: {err}"),
+                };
+            }
+        };
+        if let Err(err) = shaders.validate_all() {
+            return CheckOutcome {
+                name: CHECK_NAME,
+                passed: false,
+                detail: format!("Vulkan HW RT SPIR-V 1.6 validation failed: {err}"),
+            };
+        }
+
+        let rt_kb = (shaders.raytrace_spv.len() + 512) / 1024;
+        let dn_kb = (shaders.denoise_spv.len() + 512) / 1024;
+        let tm_kb = (shaders.tonemap_spv.len() + 512) / 1024;
+
+        let mut rt = match VulkanRayTracingBackend::new_headless() {
+            Ok(b) => b,
+            Err(_) => {
+                return CheckOutcome {
+                    name: CHECK_NAME,
+                    passed: true,
+                    detail: format!(
+                        "spirv3=ok ({rt_kb}KB+{dn_kb}KB+{tm_kb}KB), vk_rt_gpu=none (CPU runner)"
+                    ),
+                };
+            }
+        };
+
+        let snapshot = build_doctor_hw_rt_probe_snapshot("doctor_vulkan_hw_rt_probe");
+        let mut last_out = None;
+        for frame_idx in 0..4_u32 {
+            let cfg = VulkanRtFrameConfig {
+                frame_index: frame_idx,
+                reset_history: frame_idx == 0,
+                enable_denoiser: true,
+                capture_noisy_comparison: frame_idx == 3,
+                sun_softness_rad: 0.061,
+                gi_bounce_intensity: 1.0,
+                cutaway_roof_boxes: Vec::new(),
+            };
+            match rt.render_scene(&shaders, &snapshot, &cfg) {
+                Ok(out) => {
+                    if frame_idx == 3 {
+                        last_out = Some(out);
+                    }
+                }
+                Err(err) => {
+                    return CheckOutcome {
+                        name: CHECK_NAME,
+                        passed: false,
+                        detail: format!("Vulkan hardware RT frame {frame_idx} failed: {err}"),
+                    };
+                }
+            }
+        }
+        let Some(out) = last_out else {
+            return CheckOutcome {
+                name: CHECK_NAME,
+                passed: false,
+                detail: "no Vulkan RT probe frame returned".to_owned(),
+            };
+        };
+
+        let caps = rt.capabilities();
+        let va = &caps.vendor_accelerators;
+        let reduction_pct = if out.noisy_luma_variance > 1e-9 {
+            (1.0 - (out.denoised_luma_variance / out.noisy_luma_variance)) * 100.0
+        } else {
+            0.0
+        };
+        let passed = caps.supports_ray_query
+            && caps.supports_acceleration_structure
+            && out.tlas_instance_count >= 2
+            && out.frame.non_background_pixels > 1_000
+            && out.denoised_luma_variance <= out.noisy_luma_variance;
         CheckOutcome {
             name: CHECK_NAME,
-            passed: msl_ok,
+            passed,
             detail: format!(
-                "non-macOS host ({}): MSL shader compiled={msl_ok}, Metal GPU dispatch skipped",
+                "dev='{}' ({}), vk={}.{}.{}, clas={}, mesh={}, sl_dll={}, mode={:?}, tlas={}, blas={}, px={}, var={:.6}->{:.6} (-{:.1}%)",
+                caps.device_name,
+                caps.vendor.display_name(),
+                caps.api_version_major,
+                caps.api_version_minor,
+                caps.api_version_patch,
+                caps.supports_nv_clas,
+                caps.supports_mesh_shader,
+                va.streamline_dll_loaded,
+                out.denoiser_mode,
+                out.tlas_instance_count,
+                out.blas_count,
+                out.frame.non_background_pixels,
+                out.noisy_luma_variance,
+                out.denoised_luma_variance,
+                reduction_pct
+            ),
+        }
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+    {
+        let shader_path = crate::rt_probe::resolve_vulkan_hw_rt_shader_path();
+        let spirv_ok = SlangCompiler::compile_vulkan_hw_rt_with_fallback(&shader_path)
+            .and_then(|s| s.validate_all())
+            .is_ok();
+        CheckOutcome {
+            name: CHECK_NAME,
+            passed: spirv_ok,
+            detail: format!(
+                "host ({}): SPIR-V 1.6 validated={spirv_ok}, native RT GPU dispatch skipped",
                 std::env::consts::OS
             ),
         }

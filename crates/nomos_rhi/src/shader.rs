@@ -35,6 +35,17 @@ const EMBEDDED_RAYQUERY_GI_SPV: &[u8] = include_bytes!("embedded/rayquery_gi.spv
 /// Exact verified `slangc v2026.24.2` Apple Metal 4 Hardware RayQuery + ACES Tonemap MSL fallback.
 const EMBEDDED_METAL_HW_RT_METAL: &str = include_str!("embedded/metal_hw_raytrace.metal");
 
+/// Exact verified `slangc v2026.24.2` Vulkan 1.4 SPIR-V 1.6 Hardware RayQuery (`cs_hw_raytrace`) fallback.
+const EMBEDDED_VULKAN_HW_RT_SPV: &[u8] = include_bytes!("embedded/vulkan_hw_raytrace_rt.spv");
+
+/// Exact verified `slangc v2026.24.2` Vulkan 1.4 SPIR-V 1.6 Temporal Denoiser (`cs_vk_temporal_denoise`) fallback.
+const EMBEDDED_VULKAN_HW_RT_DENOISE_SPV: &[u8] =
+    include_bytes!("embedded/vulkan_hw_raytrace_denoise.spv");
+
+/// Exact verified `slangc v2026.24.2` Vulkan 1.4 SPIR-V 1.6 ACES Tonemapper (`cs_tonemap_to_rgba8`) fallback.
+const EMBEDDED_VULKAN_HW_RT_TONEMAP_SPV: &[u8] =
+    include_bytes!("embedded/vulkan_hw_raytrace_tonemap.spv");
+
 /// Origin of a compiled shader bundle.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ShaderCompilerOrigin {
@@ -86,6 +97,27 @@ pub struct CompiledMetalHwRtShader {
     pub msl_source: String,
     pub compiler_origin: ShaderCompilerOrigin,
     pub compile_duration_ms: u64,
+}
+
+/// Compiled Vulkan 1.4 Hardware RayQuery + Temporal Compute Denoiser + ACES Tonemap SPIR-V 1.6 bundle.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CompiledVulkanHwRtShaders {
+    pub source_blake3: String,
+    pub raytrace_spv: Vec<u8>,
+    pub denoise_spv: Vec<u8>,
+    pub tonemap_spv: Vec<u8>,
+    pub compiler_origin: ShaderCompilerOrigin,
+    pub compile_duration_ms: u64,
+}
+
+impl CompiledVulkanHwRtShaders {
+    /// Validates all three SPIR-V 1.6 binaries (`magic == 0x07230203`) and returns their word counts.
+    pub fn validate_all(&self) -> Result<(usize, usize, usize), ShaderCompileError> {
+        let rt_words = validate_spirv_binary(&self.raytrace_spv)?;
+        let denoise_words = validate_spirv_binary(&self.denoise_spv)?;
+        let tonemap_words = validate_spirv_binary(&self.tonemap_spv)?;
+        Ok((rt_words, denoise_words, tonemap_words))
+    }
 }
 
 /// Errors produced by [`SlangCompiler`].
@@ -588,5 +620,146 @@ impl SlangCompiler {
             },
             compile_duration_ms: started.elapsed().as_millis() as u64,
         })
+    }
+
+    fn compile_spirv_1_6_rayquery_entry(
+        slangc: &Path,
+        slang_path: &Path,
+        entry_point: &str,
+        out_path: &Path,
+    ) -> Result<Vec<u8>, ShaderCompileError> {
+        let output = Command::new(slangc)
+            .arg(slang_path)
+            .arg("-target")
+            .arg("spirv")
+            .arg("-profile")
+            .arg("spirv_1_6")
+            .arg("-capability")
+            .arg("spvRayQueryKHR")
+            .arg("-matrix-layout-column-major")
+            .arg("-entry")
+            .arg(entry_point)
+            .arg("-o")
+            .arg(out_path)
+            .output()
+            .map_err(|e| ShaderCompileError::Io {
+                path: slangc.display().to_string(),
+                detail: e.to_string(),
+            })?;
+        if !output.status.success() {
+            return Err(ShaderCompileError::CompileFailed {
+                target: format!("spirv_1_6:{entry_point}"),
+                stderr: String::from_utf8_lossy(&output.stderr).trim().to_owned(),
+            });
+        }
+        let bytes = fs::read(out_path).map_err(|e| ShaderCompileError::Io {
+            path: out_path.display().to_string(),
+            detail: e.to_string(),
+        })?;
+        validate_spirv_binary(&bytes)?;
+        Ok(bytes)
+    }
+
+    /// Compiles `shaders/vulkan_hw_raytrace.slang` (`cs_hw_raytrace`, `cs_vk_temporal_denoise`,
+    /// `cs_tonemap_to_rgba8`) into verified Vulkan 1.4 SPIR-V 1.6 binaries using live `slangc`,
+    /// falling back cleanly to the verified embedded `.spv` binaries when `slangc` or source is absent.
+    #[allow(clippy::disallowed_types, clippy::disallowed_methods)]
+    pub fn compile_vulkan_hw_rt_with_fallback(
+        slang_path: &Path,
+    ) -> Result<CompiledVulkanHwRtShaders, ShaderCompileError> {
+        let Some((slangc, version)) = Self::cached_cli_and_version().filter(|_| slang_path.is_file())
+        else {
+            validate_spirv_binary(EMBEDDED_VULKAN_HW_RT_SPV)?;
+            validate_spirv_binary(EMBEDDED_VULKAN_HW_RT_DENOISE_SPV)?;
+            validate_spirv_binary(EMBEDDED_VULKAN_HW_RT_TONEMAP_SPV)?;
+            let source_bytes =
+                fs::read(slang_path).unwrap_or_else(|_| EMBEDDED_VULKAN_HW_RT_SPV.to_vec());
+            return Ok(CompiledVulkanHwRtShaders {
+                source_blake3: blake3::hash(&source_bytes).to_hex().to_string(),
+                raytrace_spv: EMBEDDED_VULKAN_HW_RT_SPV.to_vec(),
+                denoise_spv: EMBEDDED_VULKAN_HW_RT_DENOISE_SPV.to_vec(),
+                tonemap_spv: EMBEDDED_VULKAN_HW_RT_TONEMAP_SPV.to_vec(),
+                compiler_origin: ShaderCompilerOrigin::EmbeddedFallback,
+                compile_duration_ms: 0,
+            });
+        };
+
+        let source_bytes = fs::read(slang_path).map_err(|e| ShaderCompileError::Io {
+            path: slang_path.display().to_string(),
+            detail: e.to_string(),
+        })?;
+        let source_blake3 = blake3::hash(&source_bytes).to_hex().to_string();
+
+        let started = std::time::Instant::now();
+        let pid = std::process::id();
+        let seq = COMPILE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let temp_dir = env::temp_dir().join(format!(
+            "nomos_slang_vk_hwrt_{pid}_{seq}_{}",
+            &source_blake3[..12]
+        ));
+        fs::create_dir_all(&temp_dir).map_err(|e| ShaderCompileError::Io {
+            path: temp_dir.display().to_string(),
+            detail: e.to_string(),
+        })?;
+
+        let rt_path = temp_dir.join("vulkan_hw_raytrace_rt.spv");
+        let dn_path = temp_dir.join("vulkan_hw_raytrace_denoise.spv");
+        let tm_path = temp_dir.join("vulkan_hw_raytrace_tonemap.spv");
+
+        let (rt_res, dn_res, tm_res) = std::thread::scope(|s| {
+            let rt_h = s.spawn(|| {
+                Self::compile_spirv_1_6_rayquery_entry(
+                    &slangc,
+                    slang_path,
+                    "cs_hw_raytrace",
+                    &rt_path,
+                )
+            });
+            let dn_h = s.spawn(|| {
+                Self::compile_spirv_1_6_rayquery_entry(
+                    &slangc,
+                    slang_path,
+                    "cs_vk_temporal_denoise",
+                    &dn_path,
+                )
+            });
+            let tm_res = Self::compile_spirv_1_6_rayquery_entry(
+                &slangc,
+                slang_path,
+                "cs_tonemap_to_rgba8",
+                &tm_path,
+            );
+            let rt_res = rt_h.join().unwrap_or_else(|_| {
+                Err(ShaderCompileError::CompileFailed {
+                    target: "spirv_1_6:cs_hw_raytrace".to_owned(),
+                    stderr: "slangc cs_hw_raytrace thread panicked".to_owned(),
+                })
+            });
+            let dn_res = dn_h.join().unwrap_or_else(|_| {
+                Err(ShaderCompileError::CompileFailed {
+                    target: "spirv_1_6:cs_vk_temporal_denoise".to_owned(),
+                    stderr: "slangc cs_vk_temporal_denoise thread panicked".to_owned(),
+                })
+            });
+            (rt_res, dn_res, tm_res)
+        });
+
+        let _ = fs::remove_dir_all(&temp_dir);
+        let raytrace_spv = rt_res?;
+        let denoise_spv = dn_res?;
+        let tonemap_spv = tm_res?;
+        let compiled = CompiledVulkanHwRtShaders {
+            source_blake3,
+            raytrace_spv,
+            denoise_spv,
+            tonemap_spv,
+            compiler_origin: ShaderCompilerOrigin::SlangCli {
+                path: slangc.display().to_string(),
+                version,
+            },
+            compile_duration_ms: started.elapsed().as_millis() as u64,
+        };
+        compiled.validate_all()?;
+        Ok(compiled)
     }
 }

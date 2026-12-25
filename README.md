@@ -47,7 +47,7 @@
 | 14 | **`nomos_nav`** | `crates/nomos_nav` | 运行支柱 | 必过 | 确定性体素导航网格、`DynamicTileCache`（`<2ms` 动态障碍）、人群避障及 `<15ms` 页式 CoW 走廊连通性验毒沙箱。 |
 | 15 | **`nomos_save`** | `crates/nomos_save` | 运行支柱 | 必过 | `StreamingChunkManager` 防坠落 `PhysicsReadinessGate`、`SaveMigrationRegistry`（BLAKE3 校验 + `v1 -> v3` 链式迁移）与 `TimeTravelRecorder` 比特级时间旅行调试器。 |
 | 16 | **`nomos_mcp`** | `crates/nomos_mcp` | AI 视觉接地 | Host | 4 合 1 `3D-SoM`（`inspect_scene`）、`UI-SoM`（`inspect_ui`）、空格暂停射线框选锚点桥与 3 阶段无头审片室 `StudioQcGate`（`studio_qc_turntable.png`）。 |
-| 17 | **`nomos_cli`** | `crates/nomos_cli` | 统一 CLI | Host | 二进制 `nomos`：整合 `doctor`（13 项自检）、`info`、`resolve`、`parity`、`dev`、`inspect`、`play`（原生 Metal 交互沙盒，支持 `--rt` / `T` 实时光追切换）、`rt-probe`（Metal 4 硬件光追 + MetalFX 诊断）、`cook`、`serve`（本地 WebGPU 静态服务器）、`qc`、`net-range`。 |
+| 17 | **`nomos_cli`** | `crates/nomos_cli` | 统一 CLI | Host | 二进制 `nomos`：整合 `doctor`（13 项自检）、`info`、`resolve`、`parity`、`dev`、`inspect`、`play`（原生 Metal/Vulkan 交互沙盒，支持 `--rt` / `T` 实时光追切换）、`rt-probe`（Metal 4 / Vulkan 1.4 硬件光追与降噪诊断）、`cook`、`serve`（本地 WebGPU 静态服务器）、`qc`、`net-range`。 |
 | C1 | **`cartridge_tactical_stealth`** | `cartridges/tactical_stealth` | 标杆卡带 #1 | 必过 | 《清河寨：1122》：宋代清河驿夜袭关系空间场景、视野互锁图、屋顶剖面双掩码、L2 弹药守恒律与 64x 蒙特卡洛关卡定级。 |
 | C2 | **`cartridge_fps_showcase`** | `cartridges/fps_showcase` | 标杆卡带 #2 | 必过 | 跨视角通用性切片：5,000km LWC 10cm 贴脸枪械检视（`asset_spec.ron`）、52 表情 `.timeline.ron` 对话过场、四足战马奔跑（`MotionMatching` + KCC + 弹簧臂 + 表现域 `SpringBoneChain`）与 `.ui.ron` HUD。 |
 
@@ -59,14 +59,14 @@
 
 | 命令 | 用法与默认参数 | 核心功能与输出产物 |
 | :--- | :--- | :--- |
-| **`nomos doctor`** | `cargo run -p nomos_cli -- doctor` | 执行全部 **13/13** 引擎微内核确定性、物理回滚、双轨渲染、WASM SoA、3D-SoM、RayQuery GI/Vulkan 1.4/2DGS/NTC、WebGPU `<25MB` 蒸馏、弱网/CaMeL AI、流式门禁/存档 v1->v3/时间旅行/Studio QC 与 **Apple Metal 4 硬件光追 (BLAS/TLAS) & MetalFX** 全栈自检。 |
+| **`nomos doctor`** | `cargo run -p nomos_cli -- doctor` | 执行全部 **13/13** 引擎微内核确定性、物理回滚、双轨渲染、WASM SoA、3D-SoM、RayQuery GI/Vulkan 1.4/2DGS/NTC、WebGPU `<25MB` 蒸馏、弱网/CaMeL AI、流式门禁/存档 v1->v3/时间旅行/Studio QC 与 **跨平台硬件光追 (`Hardware RT (Metal 4 / Vulkan 1.4) & Denoiser`)** 全栈自检。 |
 | **`nomos info`** | `cargo run -p nomos_cli -- info` | 输出 Nomos v2.0 架构版本、微米坐标定律、双域防火墙、三端图形契约、Phase 5 增益插件与 17 微内核拓扑清单。 |
 | **`nomos resolve`** | `cargo run -p nomos_cli -- resolve <scene_dir>` | 对目录式 `.ron` 场景执行关系空间约束确定性求解，写出并哈希校验 `scene.resolved.ron`。 |
 | **`nomos parity`** | `cargo run -p nomos_cli -- parity [--wasm <p>] [--seed <n>]` | 运行 1,000-Tick Native ARM64 vs `wasm32`（Wasmtime Cranelift）双端物理+ECS BLAKE3 状态树逐比特对拍。 |
 | **`nomos dev`** | `cargo run -p nomos_cli -- dev [--once \| --smoke-hot-reload]` | 启动 `<500ms` 实时 `.slang` / `.ron` 热重载 Metal + WebGPU 双轨渲染预览循环及自动化热更冒烟校验。 |
 | **`nomos inspect`** | `cargo run -p nomos_cli -- inspect [--scene <dir>] [--out <dir>] [--size <WxH>]` | 生成 4 合 1 `3D-SoM` 诊断拼图（默认 `target/nomos_preview/som/som_4in1_panel.png`）与 `spatial_hypergraph.json`。 |
-| **`nomos play`** | `cargo run -p nomos_cli -- play [--scene <dir>] [--size <WxH>] [--rt] [--smoke-window] [--capture-dir <dir>]` | 启动原生 macOS Metal 通用零品类交互沙盒窗口：支持任意已求解 `.ron` 场景、`oxijolt` `CharacterVirtual` KCC、4 类通用相机（含越肩 Jolt 弹簧臂防穿墙）、`--rt`/`T` 实时切换 Apple Metal 4 硬件光追 + MetalFX、屋顶剖面无漏光（硬件 TLAS BVH）、空格暂停 3D-SoM 射线锚点与 `<500ms` `.ron`/`.slang` 在线热重载。 |
-| **`nomos rt-probe`** | `cargo run -p nomos_cli -- rt-probe [--scene <dir>] [--out <dir>] [--size <WxH>] [--frames <N>]` | 在 Apple Silicon GPU 上运行原生 Metal 4 硬件光追（`MTLAccelerationStructure` BLAS/TLAS + Slang `RayQuery`）与真实 `MTLFXTemporalDenoisedScaler` 时域降噪探针，输出 `rt_noisy_1spp.png`、`rt_metalfx_denoised.png`、`rt_cutaway_zero_leak.png` 及硬件方差/漏光实测遥测。 |
+| **`nomos play`** | `cargo run -p nomos_cli -- play [--scene <dir>] [--size <WxH>] [--rt] [--smoke-window] [--capture-dir <dir>]` | 启动原生 Metal / Vulkan 通用零品类交互沙盒窗口：支持任意已求解 `.ron` 场景、`oxijolt` `CharacterVirtual` KCC、4 类通用相机（含越肩 Jolt 弹簧臂防穿墙）、`--rt`/`T` 实时切换硬件光追（macOS `RT:METAL-HW+FX` / Windows & Linux `RT:VK1.4-HW`）、屋顶剖面无漏光（硬件 TLAS BVH）、空格暂停 3D-SoM 射线锚点与 `<500ms` `.ron`/`.slang` 在线热重载。 |
+| **`nomos rt-probe`** | `cargo run -p nomos_cli -- rt-probe [--scene <dir>] [--out <dir>] [--size <WxH>] [--frames <N>] [--allow-no-gpu]` | 在 macOS Apple Silicon (Metal 4 + `MTLFXTemporalDenoisedScaler`) 或 Windows/Linux GPU (真实 `ash` Vulkan 1.4 `VK_KHR_ray_query` + `VK_KHR_acceleration_structure` + Streamline/FSR 遥测) 上运行硬件光追与屋顶剖面零漏光探针，输出 `rt_noisy_1spp.png`、`rt_metalfx_denoised.png` / `rt_denoised.png` 与 `rt_cutaway_zero_leak.png`。 |
 | **`nomos cook`** | `cargo run -p nomos_cli -- cook [--scene <dir>] [--out <dir>] [--wasm <path>]` | 运行同源 WebGPU `<25 MiB` 蒸馏管线（默认输出 `target/nomos_web_dist/`：`index.html`、`nomos_webgpu.js`、`pbr_basic.wgsl`、`scene.json`、`scene.resolved.ron`、`probes.sh.bin`、`meshlets.bin`、`atlas.ktx2`、`manifest.json` 及按优先级自动挂载的 `wasm_web_guest.wasm` / `wasm_parity_guest.wasm`），打印逐文件字节占比与 `bundle_blake3`。 |
 | **`nomos serve`** | `cargo run -p nomos_cli -- serve [--dir <dir>] [--host <addr>] [--port <port>] [--open]` | 启动纯 Rust 零 `unsafe` 本地静态 WebGPU 服务器（默认 `http://127.0.0.1:8080/` 服务 `target/nomos_web_dist`），自动输出 `application/wasm` MIME 与 `COOP`/`COEP` 响应头，支持 Chrome/Safari 并行拉取及 `--open` 一键打开浏览器。 |
 | **`nomos qc`** | `cargo run -p nomos_cli -- qc [--out <dir>]` | 运行 3 阶段无头审片室 `StudioQcGate` 自测，输出 Stage 1 水密/微米/Socket、Stage 2 8 相机极端姿态拉伸、Stage 3 3 光照掠射角 PBR 与 `target/nomos_preview/studio_qc/studio_qc_turntable.png`。 |
@@ -113,7 +113,7 @@ cargo run -p nomos_cli -- play --smoke-window [--capture-dir target/nomos_previe
 | **`E`** | `nomos_player` / 自由飞行 | 《清河寨》：`<= 2.2m` 静默近战制服（消耗 `0` 弹药）；自由飞行模式：上升（`Q` 下降） |
 | **`F`（与 `G` / `Tab` / `H`）** | `nomos_player` | 《清河寨》：`F` 发射消音步枪（严格守恒 L2 弹药并绘制弹道曳光）、`H` 重置任务；FPS 切片：`F`/`G` 拉动枪械拉机柄（`0..78mm`）、`Tab` 切换枪械检视与四足战马奔跑 |
 | **`R`** | 通用 | 实时切换**屋顶剖面无漏光模式（`ROOF_CUTAWAY_NO_LEAK`）**，隐藏屋顶层并将高建筑剖切至 `2.6m` 琥珀色剖面边沿；在硬件光追模式下自动注入硬件 TLAS `0b10` 屋顶遮挡体确保室内零漏光 |
-| **`T`** | 通用（macOS） | 实时切换 **Raster PBR** 与 **Apple Metal 4 硬件光追 + `MTLFXTemporalDenoisedScaler`（`RT:METAL-HW+FX`）**，切换时自动重置时域历史缓冲 |
+| **`T`** | 通用（macOS / Win / Linux） | 实时切换 **Raster PBR** 与硬件光追（macOS：`RT:METAL-HW+FX`；Windows/Linux：`RT:VK1.4-HW` / `RT:VK1.4-NV` / `RT:VK1.4-AMD`），切换时自动重置时域历史缓冲 |
 | **`1` / `2` / `3` / `4`** | 通用 | 即时切换全部 4 类通用相机：`1` 战术俯仰、`2` 越肩第三人称（含 Jolt 弹簧臂防穿墙）、`3` 第一人称（`5cm` 近裁剪面）、`4` 自由飞行 |
 | **右键拖拽 / 方向键 / 滚轮（`=`/`-`）** | 通用 | 旋转相机偏航与俯仰角、平滑缩放战术/越肩臂长距离 |
 | **`Space` + 左键点击** | 通用 | **暂停仿真并进入 Director `3D-SoM` 射线框选模式**：左键点击任意 3D 实体即金色高亮 + 悬浮棱标，并写入 `target/nomos_preview/director_anchor.json` |
@@ -158,7 +158,51 @@ cargo run -p nomos_cli -- play --rt
 
 ### 3. `13/13` `nomos doctor` 全栈自检升级
 
-- `cargo run -p nomos_cli -- doctor` 现已升级为 **13/13** 项确定性与硬件自检；新增 **Check 13 (`Apple Metal 4 HW RT (BLAS/TLAS) & MetalFX`)** 在 macOS 上自动编译 `shaders/metal_hw_raytrace.slang`、初始化 `MetalRayTracingBackend`、渲染 4 帧 `160x90` 探针场景并硬校验 `supportsRaytracing`、`supportsMetalFXTemporalDenoiser`、`tlas_instance_count >= 2`、`non_background_pixels > 1_000` 与 `denoised_luma_variance <= noisy_luma_variance`。
+- `cargo run -p nomos_cli -- doctor` 现已升级为 **13/13** 项确定性与硬件自检；**Check 13 (`Hardware RT (Metal 4 / Vulkan 1.4) & Denoiser`)** 在 macOS 上编译 `shaders/metal_hw_raytrace.slang`、初始化 `MetalRayTracingBackend`、渲染 4 帧 `160x90` 探针场景并硬校验 `supportsRaytracing`、`supportsMetalFXTemporalDenoiser`、`tlas_instance_count >= 2`、`non_background_pixels > 1_000` 与 `denoised_luma_variance <= noisy_luma_variance`；在 Windows/Linux 上则校验全部 3 份 SPIR-V 1.6 二进制并在检测到硬件光追 GPU 时执行真实 4 帧 Vulkan 1.4 RT + 时域降噪验证（无 GPU 的 CI CPU Runner 自动输出 `spirv3=ok (28KB+10KB+2KB), vk_rt_gpu=none (CPU runner)` 并平稳通过 13/13）。
+
+---
+
+## Windows Vulkan 1.4 + NVIDIA/AMD Hardware Ray Tracing & GCP GPU Verification
+
+在 Windows 与 Linux 旗舰显卡（NVIDIA RTX Ada/Blackwell、AMD RDNA 3/4）上，Nomos 通过 `shaders/vulkan_hw_raytrace.slang`（编译为 3 份经 `0x07230203` 校验的 **SPIR-V 1.6** 模块：`cs_hw_raytrace`、`cs_vk_temporal_denoise`、`cs_tonemap_to_rgba8`）与真实 **`ash` Vulkan 1.4** 后端（`crates/nomos_rhi/src/vulkan_rt.rs`）落地了完整的 **Compute + Inline `VK_KHR_ray_query`** 硬件光追管线：
+
+- **真实硬件加速结构与零漏光屋顶剖面**：动态构建 `VK_KHR_acceleration_structure` BLAS/TLAS 并通过 `VK_KHR_synchronization2` 全局屏障调度 9-Buffer G-Buffer 光追、时域累积降噪与 ACES 色调映射；支持与 macOS 完全同源的硬件 TLAS `ROOF_CUTAWAY_NO_LEAK`（`0b10`）零漏光屋顶剖面验证。
+- **前沿扩展探针与厂商加速器动态加载（`crates/nomos_rhi/src/vendor_upscaler.rs`）**：实时检测 PCI 厂商（`NVIDIA` / `AMD` / `Intel`）、Vulkan API 版本（`1.4.x`）及前沿硬件扩展 **`VK_NV_cluster_acceleration_structure (CLAS)`**、**`VK_EXT_mesh_shader`**、**`VK_KHR_cooperative_matrix`**、**`VK_EXT_descriptor_indexing`** 与 **`VK_KHR_synchronization2`**；通过 `NOMOS_STREAMLINE_DIR` / `NOMOS_VENDOR_SDK_DIR` / `./sdk/streamline` 动态发现并加载 **NVIDIA Streamline (`sl.interposer.dll` + 7 项核心 C-ABI 符号 + `sl.dlss_d.dll` DLSS 4 RR / `sl.dlss.dll` SR / `sl.dlss_g.dll` MFG)**、**NVIDIA `NRD`** 及 **AMD FidelityFX `FSR 4`**，并始终保留确定性内置 Vulkan 时域降噪（`BuiltinVulkanTemporalCompute`）作为零崩溃兜底路径。
+
+### 1. Windows / Linux 本地硬件光追 CLI 与实窗体验
+
+```bash
+# 1. 13/13 自检（Check 13 自动校验 3 份 SPIR-V 1.6；若检测到 RTX/RDNA 显卡则直接运行真实 4 帧硬件 RT）
+cargo run -p nomos_cli -- doctor
+
+# 2. Vulkan 1.4 硬件光追 + 前沿扩展/Streamline 遥测与封闭房间零漏光探针
+#    输出 rt_noisy_1spp.png、rt_denoised.png 与 rt_cutaway_zero_leak.png（无 GPU Runner 可加 --allow-no-gpu）
+cargo run -p nomos_cli -- rt-probe --out target/nomos_preview/vulkan_rt
+
+# 3. 通用零品类沙盒 / 可玩卡带实窗（按 T 或 --rt 实时切换 Vulkan 1.4 HW RT；顶栏显示 RT:VK1.4-HW / RT:VK1.4-NV）
+cargo run -p nomos_cli -- play --rt
+cargo run -p nomos_player -- --rt
+cargo run -p nomos_player -- --smoke-rt   # 输出 05_qinghe_vulkan_hw_rt.png 与 06_qinghe_vulkan_hw_rt_cutaway.png
+```
+
+### 2. GitHub Actions 双端 CI（`.github/workflows/ci.yml`）
+
+仓库内置 `windows-latest` (`x86_64-pc-windows-msvc`) 与 `macos-15` (`aarch64-apple-darwin`) 双平台 CI 工作流，自动执行全工作区 `cargo test`、`cargo clippy --all-targets -- -D warnings`、15 Crate `wasm32-unknown-unknown` 交叉编译门禁、**`Windows x86_64 == WASM32 == macOS ARM64` 1,000-Tick 黄金哈希（`46a045403b2a0132...`）跨架构对拍**、`nomos doctor`（13/13）及 `nomos cook`。
+
+### 3. 一键 GCP Windows NVIDIA RTX GPU 自动化真机验收（自动销毁零泄露）
+
+无本地 Windows 独显时，可直接运行 `tools/gcp_windows_gpu/provision_and_verify.sh` 在 GCP 上拉起临时 Windows Server 2022 + NVIDIA RTX 实例（默认 **`g2-standard-4` NVIDIA L4 24GB**，亦支持 **`g4-standard-6` NVIDIA RTX PRO 6000 Blackwell**），由 `tools/gcp_windows_gpu/win_verify.ps1` 自动安装 NVIDIA GRID/vWS 驱动、LunarG Vulkan SDK、Visual Studio Build Tools / Rustup 与官方 NVIDIA Streamline SDK，执行全套测试、对拍、`doctor`、`rt-probe` 与 `--smoke-rt`，回传全部 PNG 与 `windows_nvidia_report.json`，并在 `EXIT`/`INT`/`TERM` 时无条件销毁虚拟机与临时防火墙规则：
+
+```bash
+# 干跑预览 gcloud 命令（零计费资源）
+./tools/gcp_windows_gpu/provision_and_verify.sh --dry-run
+
+# 全自动在 NVIDIA L4 (24GB) 上真机实测并回传至 target/nomos_preview/gcp_windows_nvidia/（结束后自动销毁 VM）
+./tools/gcp_windows_gpu/provision_and_verify.sh
+
+# 可选：在 NVIDIA RTX PRO 6000 Blackwell (g4-standard-6) 上验证 VK_NV_cluster_acceleration_structure (CLAS)
+./tools/gcp_windows_gpu/provision_and_verify.sh --machine g4-standard-6
+```
 
 ---
 

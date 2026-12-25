@@ -33,3 +33,7 @@ wgpu.workspace = true
 objc2.workspace = true
 objc2-foundation.workspace = true
 objc2-metal.workspace = true
+
+[target.'cfg(any(target_os = "windows", target_os = "linux"))'.dependencies]
+ash.workspace = true
+libloading.workspace = true

@@ -1584,9 +1584,11 @@ dependencies = [
 name = "nomos_rhi"
 version = "0.1.0"
 dependencies = [
+ "ash",
  "blake3",
  "bytemuck",
  "glam",
+ "libloading",
  "nomos_core",
  "nomos_world_ir",
  "objc2 0.6.5",

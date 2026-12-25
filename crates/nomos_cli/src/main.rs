@@ -115,16 +115,16 @@ fn print_help() {
     println!("  nomos <SUBCOMMAND> [OPTIONS]");
     println!();
     println!("SUBCOMMANDS:");
-    println!("  doctor                       Run all 13 spatial, firewall, RHI, Metal 4 HW RT/MetalFX, WebGPU, Net, CaMeL, Save & QC checks");
+    println!("  doctor                       Run all 13 spatial, firewall, RHI, Hardware RT (Metal 4 / Vulkan 1.4), WebGPU, Net, CaMeL, Save & QC checks");
     println!("  info                         Print architecture version, coordinate laws & 17-crate topology");
     println!("  resolve <scene_dir>          Resolve directory-based .ron scene into scene.resolved.ron");
-    println!("  parity [--wasm <p>] [--seed <n>]  Verify 1,000-tick Native ARM64 vs WASM32 BLAKE3 parity");
+    println!("  parity [--wasm <p>] [--seed <n>]  Verify 1,000-tick Native vs WASM32 BLAKE3 parity");
     println!("  inspect [--scene <dir>] [--out <dir>] [--size <WxH>]");
     println!("                               Render 4-in-1 3D-SoM diagnostic panels & spatial_hypergraph.json");
     println!("  play [--scene <dir>] [--size <WxH>] [--rt] [--smoke-window] [--capture-dir <dir>]");
-    println!("                               Launch native macOS Metal interactive sandbox (KCC + 4 cams + Cutaway + HW RT + 3D-SoM)");
-    println!("  rt-probe [--scene <dir>] [--out <dir>] [--size <WxH>] [--frames <N>]");
-    println!("                               Run Apple Metal 4 HW RT (BLAS/TLAS) + MetalFX denoiser & zero-leak cutaway probe");
+    println!("                               Launch native Metal/Vulkan interactive sandbox (KCC + 4 cams + Cutaway + HW RT + 3D-SoM)");
+    println!("  rt-probe [--scene <dir>] [--out <dir>] [--size <WxH>] [--frames <N>] [--allow-no-gpu]");
+    println!("                               Run Hardware RT (Metal 4 + MetalFX / Vulkan 1.4 + Streamline/FSR) & zero-leak cutaway probe");
     println!("  dev [--once|--smoke-hot-reload]  Live <500ms Slang/RON hot-reload Metal & WebGPU loop");
     println!("  cook [--scene <dir>] [--out <dir>] [--wasm <path>]");
     println!("                               Distill scene into <25 MiB instant-play WebGPU bundle");
@@ -550,7 +550,7 @@ fn run_doctor() -> ExitCode {
         doctor_ext::check_webgpu_distiller_and_meshlets(),
         doctor_ext::check_weak_net_anti_wallhack_and_camel(),
         doctor_ext::check_streaming_save_v3_timetravel_and_studio_qc(),
-        doctor_ext::check_apple_metal_hw_rt_and_metalfx(),
+        doctor_ext::check_hardware_rt_and_denoiser(),
     ];
 
     let mut passed_count = 0usize;
@@ -1268,9 +1268,13 @@ mod tests {
             doctor_ext::check_webgpu_distiller_and_meshlets(),
             doctor_ext::check_weak_net_anti_wallhack_and_camel(),
             doctor_ext::check_streaming_save_v3_timetravel_and_studio_qc(),
-            doctor_ext::check_apple_metal_hw_rt_and_metalfx(),
+            doctor_ext::check_hardware_rt_and_denoiser(),
         ];
         assert_eq!(checks.len(), 13);
+        assert_eq!(
+            checks[12].name,
+            "Hardware RT (Metal 4 / Vulkan 1.4) & Denoiser"
+        );
         for item in &checks {
             assert!(
                 item.passed,

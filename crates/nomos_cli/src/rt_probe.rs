@@ -1,5 +1,9 @@
-//! `nomos rt-probe` — Apple Metal 4 Hardware Ray Tracing (`MTLAccelerationStructure` BLAS/TLAS +
-//! Slang `RayQuery`) & Real Apple `MetalFX` (`MTLFXTemporalDenoisedScaler`) Diagnostic CLI.
+//! `nomos rt-probe` — Cross-Platform Hardware Ray Tracing Diagnostic CLI:
+//! - **macOS (Apple Silicon)**: Apple Metal 4 (`MTLAccelerationStructure` BLAS/TLAS + Slang
+//!   `RayQuery`) & real Apple `MetalFX` (`MTLFXTemporalDenoisedScaler`).
+//! - **Windows & Linux**: Real `ash` Vulkan 1.4 Hardware Ray Tracing (`VK_KHR_acceleration_structure`
+//!   BLAS/TLAS + `VK_KHR_ray_query` + `VK_KHR_synchronization2`) + frontier extension & NVIDIA
+//!   Streamline (`DLSS 4 RR/SR/MFG`) / `NRD` / AMD `FSR 4` dynamic loader telemetry.
 //!
 //! Zero reverse dependency on `cartridges/*` or `tools/*`: default `--scene` is a runtime
 //! filesystem path string only.
@@ -11,18 +15,33 @@ use crate::parse_size_arg;
 
 pub(crate) const DEFAULT_RT_PROBE_SCENE_DIR: &str =
     "cartridges/tactical_stealth/scenes/m01_qinghe_relay";
+#[cfg(target_os = "macos")]
 pub(crate) const DEFAULT_RT_PROBE_OUT_DIR: &str = "target/nomos_preview/metal_rt";
+#[cfg(not(target_os = "macos"))]
+pub(crate) const DEFAULT_RT_PROBE_OUT_DIR: &str = "target/nomos_preview/vulkan_rt";
 pub(crate) const DEFAULT_RT_PROBE_WIDTH: u32 = 640;
 pub(crate) const DEFAULT_RT_PROBE_HEIGHT: u32 = 360;
 pub(crate) const DEFAULT_RT_PROBE_FRAMES: u32 = 8;
 
 /// Resolves `shaders/metal_hw_raytrace.slang` from workspace root or crate-relative fallback.
+#[cfg(target_os = "macos")]
 pub(crate) fn resolve_metal_hw_rt_shader_path() -> PathBuf {
     let cwd_path = Path::new("shaders/metal_hw_raytrace.slang");
     if cwd_path.exists() {
         cwd_path.to_path_buf()
     } else {
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../../shaders/metal_hw_raytrace.slang")
+    }
+}
+
+/// Resolves `shaders/vulkan_hw_raytrace.slang` from workspace root or crate-relative fallback.
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn resolve_vulkan_hw_rt_shader_path() -> PathBuf {
+    let cwd_path = Path::new("shaders/vulkan_hw_raytrace.slang");
+    if cwd_path.exists() {
+        cwd_path.to_path_buf()
+    } else {
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../shaders/vulkan_hw_raytrace.slang")
     }
 }
 
@@ -34,6 +53,7 @@ pub(crate) struct RtProbeOptions {
     pub width: u32,
     pub height: u32,
     pub frames: u32,
+    pub allow_no_gpu: bool,
 }
 
 impl Default for RtProbeOptions {
@@ -44,6 +64,7 @@ impl Default for RtProbeOptions {
             width: DEFAULT_RT_PROBE_WIDTH,
             height: DEFAULT_RT_PROBE_HEIGHT,
             frames: DEFAULT_RT_PROBE_FRAMES,
+            allow_no_gpu: false,
         }
     }
 }
@@ -89,9 +110,13 @@ pub(crate) fn parse_rt_probe_args(args: &[String]) -> Result<RtProbeOptions, Str
                 opts.frames = n;
                 idx += 2;
             }
+            "--allow-no-gpu" => {
+                opts.allow_no_gpu = true;
+                idx += 1;
+            }
             other => {
                 return Err(format!(
-                    "Unknown option '{other}' for `nomos rt-probe`.\nUsage: nomos rt-probe [--scene <dir>] [--out <dir>] [--size <WxH>] [--frames <N>]"
+                    "Unknown option '{other}' for `nomos rt-probe`.\nUsage: nomos rt-probe [--scene <dir>] [--out <dir>] [--size <WxH>] [--frames <N>] [--allow-no-gpu]"
                 ));
             }
         }
@@ -114,10 +139,15 @@ pub fn run_rt_probe(args: &[String]) -> ExitCode {
         run_rt_probe_macos(&opts)
     }
 
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
+    {
+        run_rt_probe_vulkan(&opts)
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
     {
         println!("================================================================");
-        println!(" Nomos RT-Probe — Apple Metal 4 HW RT & MetalFX Diagnostic CLI");
+        println!(" Nomos RT-Probe — Hardware Ray Tracing Diagnostic CLI");
         println!("================================================================");
         println!(
             "  Host Platform : {}-{}",
@@ -126,35 +156,22 @@ pub fn run_rt_probe(args: &[String]) -> ExitCode {
         );
         println!("  Scene Path    : {}", opts.scene_dir.display());
         println!("  Output Dir    : {}", opts.out_dir.display());
-        println!(
-            "  Note          : Native Apple Metal 4 hardware RT (MTLAccelerationStructure) & MetalFX"
-        );
-        println!(
-            "                  denoiser probing requires macOS Apple Silicon. Skipping GPU dispatch."
-        );
+        println!("  Note          : Native hardware RT probing requires macOS (Metal 4) or Windows/Linux (Vulkan 1.4).");
         ExitCode::SUCCESS
     }
 }
 
-#[cfg(target_os = "macos")]
-mod macos_probe {
-    use std::fs;
-    use std::path::Path;
-    use std::process::ExitCode;
-
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+mod shared_probe {
     use glam::{Mat4, Vec3};
     use nomos_core::WorldPos;
     use nomos_mcp::{Rgba8, RgbaCanvas};
     use nomos_rhi::{
-        GeometryVisibilityMask, MetalRayTracingBackend, MetalRtCutawayRoof, MetalRtFrameConfig,
-        RenderedFrame, RhiBackendTrack, SceneCameraView, SceneRenderSnapshot,
-        ShaderCompilerOrigin, SlangCompiler,
+        GeometryVisibilityMask, MetalRtCutawayRoof, RenderedFrame, RhiBackendTrack,
+        SceneCameraView, SceneRenderSnapshot,
     };
-    use nomos_world_ir::resolve_scene_directory;
 
-    use super::{resolve_metal_hw_rt_shader_path, RtProbeOptions};
-
-    fn mean_patch_luma_and_rgb(
+    pub(super) fn mean_patch_luma_and_rgb(
         frame: &RenderedFrame,
         x0: u32,
         y0: u32,
@@ -190,7 +207,7 @@ mod macos_probe {
 
     /// Builds an enclosed 8x4x8m room with sunlit exterior courtyard, overhead sun, and a roof
     /// slab descriptor for hardware TLAS `ROOF_CUTAWAY_NO_LEAK` (`0b10`) zero light-leak proof.
-    fn build_enclosed_room_cutaway_probe(
+    pub(super) fn build_enclosed_room_cutaway_probe(
         width: u32,
         height: u32,
     ) -> (SceneRenderSnapshot, MetalRtCutawayRoof) {
@@ -272,11 +289,7 @@ mod macos_probe {
         // through the invisible 0b10 roof while the interior floor remains free of sun leak.
         snap.append_world_box(
             cam.origin,
-            WorldPos::from_micrometers(
-                -2_600_000,
-                0,
-                -2_600_000,
-            ),
+            WorldPos::from_micrometers(-2_600_000, 0, -2_600_000),
             0,
             Vec3::new(0.65, 0.65, 0.65),
             Vec3::new(0.0, 0.35, 0.0),
@@ -297,13 +310,15 @@ mod macos_probe {
         (snap, roof)
     }
 
-    /// Composes a side-by-side diagnostic PNG comparing the real Apple M4 hardware BVH
+    /// Composes a side-by-side diagnostic PNG comparing the real hardware BVH
     /// `ROOF_CUTAWAY_NO_LEAK` (`0b10`) render on the left with the open-roof render on the right.
-    fn compose_cutaway_comparison_frame(
+    pub(super) fn compose_cutaway_comparison_frame(
         cutaway: &RenderedFrame,
         open: &RenderedFrame,
         cutaway_luma: f32,
         open_luma: f32,
+        track: RhiBackendTrack,
+        proof_title: &str,
     ) -> RenderedFrame {
         let panel_w = cutaway.width;
         let panel_h = cutaway.height;
@@ -346,18 +361,37 @@ mod macos_probe {
         let ratio_pct = (cutaway_luma / open_luma.max(1e-6)) * 100.0;
         let blocked_pct = (100.0 - ratio_pct).clamp(0.0, 100.0);
         let footer = format!(
-            "APPLE METAL TLAS BVH ROOF CUTAWAY PROOF | INTERIOR RATIO={ratio_pct:.2}% ({blocked_pct:.1}% SUN BLOCKED)"
+            "{proof_title} | INTERIOR RATIO={ratio_pct:.2}% ({blocked_pct:.1}% SUN BLOCKED)"
         );
         canvas.draw_text(8, bot_y + 6, &footer, 1, text_hi);
 
         RenderedFrame::from_rgba8(
-            RhiBackendTrack::MacOsMetal,
+            track,
             comp_w,
             comp_h,
             canvas.pixels,
             cutaway.render_graph_blake3,
         )
     }
+}
+
+#[cfg(target_os = "macos")]
+mod macos_probe {
+    use std::fs;
+    use std::path::Path;
+    use std::process::ExitCode;
+
+    use nomos_rhi::{
+        GeometryVisibilityMask, MetalRayTracingBackend, MetalRtCutawayRoof, MetalRtFrameConfig,
+        RenderedFrame, RhiBackendTrack, SceneRenderSnapshot, ShaderCompilerOrigin, SlangCompiler,
+    };
+    use nomos_world_ir::resolve_scene_directory;
+
+    use super::shared_probe::{
+        build_enclosed_room_cutaway_probe, compose_cutaway_comparison_frame,
+        mean_patch_luma_and_rgb,
+    };
+    use super::{resolve_metal_hw_rt_shader_path, RtProbeOptions};
 
     pub(super) fn run_rt_probe_macos(opts: &RtProbeOptions) -> ExitCode {
         let lockfile = match resolve_scene_directory(&opts.scene_dir) {
@@ -386,6 +420,14 @@ mod macos_probe {
         let mut rt = match MetalRayTracingBackend::new_headless() {
             Ok(b) => b,
             Err(err) => {
+                if opts.allow_no_gpu {
+                    println!("================================================================");
+                    println!(" Nomos RT-Probe — Apple Metal 4 HW RT (--allow-no-gpu fallback)");
+                    println!("================================================================");
+                    println!("  Metal RT GPU : unavailable ({err})");
+                    println!("  VERDICT      : --allow-no-gpu set; skipping GPU dispatch.");
+                    return ExitCode::SUCCESS;
+                }
                 eprintln!("[nomos rt-probe] Failed initializing MetalRayTracingBackend: {err}");
                 return ExitCode::FAILURE;
             }
@@ -490,8 +532,14 @@ mod macos_probe {
         let cutaway_ratio_pct = (cutaway_luma / open_luma.max(1e-6)) * 100.0;
         let cutaway_blocked_pct = (100.0 - cutaway_ratio_pct).clamp(0.0, 100.0);
 
-        let cutaway_comp =
-            compose_cutaway_comparison_frame(&cutaway_frame, &open_frame, cutaway_luma, open_luma);
+        let cutaway_comp = compose_cutaway_comparison_frame(
+            &cutaway_frame,
+            &open_frame,
+            cutaway_luma,
+            open_luma,
+            RhiBackendTrack::MacOsMetal,
+            "APPLE METAL TLAS BVH ROOF CUTAWAY PROOF",
+        );
 
         // 3) Save all 3 diagnostic PNG artifacts.
         let noisy_path = opts.out_dir.join("rt_noisy_1spp.png");
@@ -611,8 +659,391 @@ mod macos_probe {
     }
 }
 
+#[cfg(any(target_os = "windows", target_os = "linux"))]
+mod vulkan_probe {
+    use std::fs;
+    use std::path::Path;
+    use std::process::ExitCode;
+
+    use nomos_rhi::{
+        GeometryVisibilityMask, MetalRtCutawayRoof, RenderedFrame, RhiBackendTrack,
+        SceneRenderSnapshot, ShaderCompilerOrigin, SlangCompiler, VulkanRayTracingBackend,
+        VulkanRtFrameConfig,
+    };
+    use nomos_world_ir::resolve_scene_directory;
+
+    use super::shared_probe::{
+        build_enclosed_room_cutaway_probe, compose_cutaway_comparison_frame,
+        mean_patch_luma_and_rgb,
+    };
+    use super::{resolve_vulkan_hw_rt_shader_path, RtProbeOptions};
+
+    pub(super) fn run_rt_probe_vulkan(opts: &RtProbeOptions) -> ExitCode {
+        let lockfile = match resolve_scene_directory(&opts.scene_dir) {
+            Ok(lock) => lock,
+            Err(err) => {
+                eprintln!(
+                    "[nomos rt-probe] Failed to resolve scene '{}': {err}",
+                    opts.scene_dir.display()
+                );
+                return ExitCode::FAILURE;
+            }
+        };
+
+        let shader_path = resolve_vulkan_hw_rt_shader_path();
+        let shader = match SlangCompiler::compile_vulkan_hw_rt_with_fallback(&shader_path) {
+            Ok(s) => s,
+            Err(err) => {
+                eprintln!(
+                    "[nomos rt-probe] Failed compiling '{}': {err}",
+                    shader_path.display()
+                );
+                return ExitCode::FAILURE;
+            }
+        };
+        let (rt_words, dn_words, tm_words) = match shader.validate_all() {
+            Ok(counts) => counts,
+            Err(err) => {
+                eprintln!("[nomos rt-probe] SPIR-V 1.6 validation failed: {err}");
+                return ExitCode::FAILURE;
+            }
+        };
+
+        let compiler_label = match &shader.compiler_origin {
+            ShaderCompilerOrigin::SlangCli { version, .. } => format!("slangc ({version})"),
+            ShaderCompilerOrigin::EmbeddedFallback => "embedded-spirv-1.6".to_owned(),
+        };
+
+        let mut rt = match VulkanRayTracingBackend::new_headless() {
+            Ok(b) => b,
+            Err(err) => {
+                if opts.allow_no_gpu {
+                    println!("================================================================");
+                    println!(" Nomos RT-Probe — Vulkan 1.4 Hardware RT (--allow-no-gpu)");
+                    println!("================================================================");
+                    println!(
+                        "  Host Platform     : {}-{}",
+                        std::env::consts::ARCH,
+                        std::env::consts::OS
+                    );
+                    println!("  Scene ID          : {}", lockfile.scene_id);
+                    println!("  Shader Compiler   : {compiler_label}");
+                    println!(
+                        "  SPIR-V 1.6 Binaries : rt={}B ({rt_words}w), denoise={}B ({dn_words}w), tonemap={}B ({tm_words}w)",
+                        shader.raytrace_spv.len(),
+                        shader.denoise_spv.len(),
+                        shader.tonemap_spv.len()
+                    );
+                    println!("  Vulkan HW RT GPU  : none ({err})");
+                    println!("----------------------------------------------------------------");
+                    println!(
+                        "  VERDICT: --allow-no-gpu SET; ALL 3 SPIR-V 1.6 MODULES VERIFIED, GPU DISPATCH SKIPPED."
+                    );
+                    return ExitCode::SUCCESS;
+                }
+                eprintln!("[nomos rt-probe] Failed initializing VulkanRayTracingBackend: {err}");
+                eprintln!(
+                    "[nomos rt-probe] Pass --allow-no-gpu on headless CPU runners without a Vulkan 1.3/1.4 RT GPU."
+                );
+                return ExitCode::FAILURE;
+            }
+        };
+
+        let caps = rt.capabilities().clone();
+        let sl_query = rt.streamline_feature_query();
+        if !(caps.supports_ray_query && caps.supports_acceleration_structure) {
+            eprintln!(
+                "[nomos rt-probe] Vulkan device '{}' lacks VK_KHR_ray_query / VK_KHR_acceleration_structure.",
+                caps.device_name
+            );
+            return ExitCode::FAILURE;
+        }
+
+        let snapshot = SceneRenderSnapshot::from_resolved_scene(&lockfile, opts.width, opts.height);
+
+        // 1) Multi-frame temporally accumulated Vulkan 1.4 hardware RT + denoiser on resolved scene.
+        rt.reset_temporal_history();
+        let mut final_scene_out = None;
+        for frame_idx in 0..opts.frames {
+            let cfg = VulkanRtFrameConfig {
+                frame_index: frame_idx,
+                reset_history: frame_idx == 0,
+                enable_denoiser: true,
+                capture_noisy_comparison: frame_idx + 1 == opts.frames,
+                sun_softness_rad: 0.061,
+                gi_bounce_intensity: 1.0,
+                cutaway_roof_boxes: Vec::new(),
+            };
+            match rt.render_scene(&shader, &snapshot, &cfg) {
+                Ok(out) => {
+                    if frame_idx + 1 == opts.frames {
+                        final_scene_out = Some(out);
+                    }
+                }
+                Err(err) => {
+                    eprintln!(
+                        "[nomos rt-probe] Vulkan hardware RT frame {frame_idx} render failed: {err}"
+                    );
+                    return ExitCode::FAILURE;
+                }
+            }
+        }
+        let Some(scene_out) = final_scene_out else {
+            eprintln!("[nomos rt-probe] No scene frame produced.");
+            return ExitCode::FAILURE;
+        };
+        let Some(noisy_frame) = scene_out.noisy_frame.as_ref() else {
+            eprintln!("[nomos rt-probe] Missing noisy 1-spp comparison frame.");
+            return ExitCode::FAILURE;
+        };
+
+        // 2) Hardware TLAS enclosed-room ROOF_CUTAWAY_NO_LEAK (0b10) vs Open-Roof verification.
+        let panel_w = (opts.width / 2).max(160);
+        let panel_h = opts.height.max(180);
+        let (room_snap, cutaway_roof) = build_enclosed_room_cutaway_probe(panel_w, panel_h);
+        let room_frames = opts.frames.clamp(4, 8);
+
+        let mut render_room_variant =
+            |roofs: Vec<MetalRtCutawayRoof>| -> Result<RenderedFrame, String> {
+                rt.reset_temporal_history();
+                let mut last = None;
+                for i in 0..room_frames {
+                    let cfg = VulkanRtFrameConfig {
+                        frame_index: i,
+                        reset_history: i == 0,
+                        enable_denoiser: true,
+                        capture_noisy_comparison: false,
+                        sun_softness_rad: 0.03,
+                        gi_bounce_intensity: 0.8,
+                        cutaway_roof_boxes: roofs.clone(),
+                    };
+                    let out = rt
+                        .render_scene(&shader, &room_snap, &cfg)
+                        .map_err(|e| format!("room Vulkan RT frame {i}: {e}"))?;
+                    last = Some(out.frame);
+                }
+                last.ok_or_else(|| "room Vulkan RT produced no frame".to_owned())
+            };
+
+        let cutaway_frame = match render_room_variant(vec![cutaway_roof]) {
+            Ok(f) => f,
+            Err(err) => {
+                eprintln!("[nomos rt-probe] Cutaway room render failed: {err}");
+                return ExitCode::FAILURE;
+            }
+        };
+        let open_frame = match render_room_variant(Vec::new()) {
+            Ok(f) => f,
+            Err(err) => {
+                eprintln!("[nomos rt-probe] Open room render failed: {err}");
+                return ExitCode::FAILURE;
+            }
+        };
+
+        let x0 = (panel_w * 42) / 100;
+        let x1 = (panel_w * 58) / 100;
+        let y0 = (panel_h * 44) / 100;
+        let y1 = (panel_h * 60) / 100;
+        let (cutaway_luma, cutaway_rgb) = mean_patch_luma_and_rgb(&cutaway_frame, x0, y0, x1, y1);
+        let (open_luma, open_rgb) = mean_patch_luma_and_rgb(&open_frame, x0, y0, x1, y1);
+        let cutaway_ratio_pct = (cutaway_luma / open_luma.max(1e-6)) * 100.0;
+        let cutaway_blocked_pct = (100.0 - cutaway_ratio_pct).clamp(0.0, 100.0);
+
+        let cutaway_comp = compose_cutaway_comparison_frame(
+            &cutaway_frame,
+            &open_frame,
+            cutaway_luma,
+            open_luma,
+            RhiBackendTrack::WindowsVulkan14,
+            "VULKAN 1.4 TLAS BVH ROOF CUTAWAY PROOF",
+        );
+
+        // 3) Save all 3 diagnostic PNG artifacts.
+        let noisy_path = opts.out_dir.join("rt_noisy_1spp.png");
+        let denoised_path = opts.out_dir.join("rt_denoised.png");
+        let cutaway_path = opts.out_dir.join("rt_cutaway_zero_leak.png");
+
+        for (label, frame, path) in [
+            ("rt_noisy_1spp.png", noisy_frame, &noisy_path),
+            ("rt_denoised.png", &scene_out.frame, &denoised_path),
+            ("rt_cutaway_zero_leak.png", &cutaway_comp, &cutaway_path),
+        ] {
+            if let Err(err) = frame.write_png(path) {
+                eprintln!(
+                    "[nomos rt-probe] Failed writing {label} to '{}': {err}",
+                    path.display()
+                );
+                return ExitCode::FAILURE;
+            }
+        }
+
+        let file_bytes = |p: &Path| fs::metadata(p).map_or(0, |m| m.len());
+        let variance_reduction_pct = if scene_out.noisy_luma_variance > 1e-9 {
+            (1.0 - (scene_out.denoised_luma_variance / scene_out.noisy_luma_variance)) * 100.0
+        } else {
+            0.0
+        };
+        let va = &caps.vendor_accelerators;
+
+        let zero_leak_ok = cutaway_rgb[2] <= cutaway_rgb[0] + 0.05
+            && open_luma > 0.30
+            && cutaway_luma < open_luma * 0.20;
+        let denoiser_ok = scene_out.denoised_luma_variance <= scene_out.noisy_luma_variance
+            && scene_out.frame.non_background_pixels > 1_000;
+
+        println!("================================================================");
+        println!(" Nomos RT-Probe — Vulkan 1.4 Hardware RT & Accelerator Telemetry");
+        println!("================================================================");
+        println!("  Vulkan Device                     : {}", caps.device_name);
+        println!(
+            "  PCI Vendor                        : {} (0x{:04X})",
+            caps.vendor.display_name(),
+            caps.pci_vendor_id
+        );
+        println!("  Driver Name                       : {}", caps.driver_name);
+        println!(
+            "  Vulkan API Version                : {}.{}.{} (Vulkan 1.4={})",
+            caps.api_version_major,
+            caps.api_version_minor,
+            caps.api_version_patch,
+            caps.supports_vulkan_1_4
+        );
+        println!(
+            "  VK_KHR_ray_query                  : {}",
+            caps.supports_ray_query
+        );
+        println!(
+            "  VK_KHR_acceleration_structure     : {}",
+            caps.supports_acceleration_structure
+        );
+        println!(
+            "  VK_NV_cluster_acceleration_structure (CLAS) : {}",
+            caps.supports_nv_clas
+        );
+        println!(
+            "  VK_EXT_mesh_shader                : {}",
+            caps.supports_mesh_shader
+        );
+        println!(
+            "  VK_KHR_cooperative_matrix         : {}",
+            caps.supports_cooperative_matrix
+        );
+        println!(
+            "  VK_EXT_descriptor_indexing        : {}",
+            caps.supports_descriptor_indexing
+        );
+        println!(
+            "  VK_KHR_synchronization2           : {}",
+            caps.supports_synchronization2
+        );
+        println!("----------------------------------------------------------------");
+        println!(
+            "  Streamline SDK Path               : {}",
+            va.streamline_sdk_path.as_deref().unwrap_or("<not found>")
+        );
+        println!(
+            "  Streamline DLL Loaded / slInit    : {} / {}",
+            va.streamline_dll_loaded, va.sl_init_symbol_found
+        );
+        println!(
+            "  NVIDIA DLSS Plugins (RR / SR / FG): {} / {} / {}",
+            va.dlss_rr_plugin_present, va.dlss_sr_plugin_present, va.dlss_fg_plugin_present
+        );
+        println!(
+            "  NVIDIA NRD / AMD FSR 4 Present    : {} / {}",
+            va.nrd_library_present, va.fsr4_library_present
+        );
+        println!(
+            "  Active VulkanRtDenoiserMode       : {:?} (probe={:?})",
+            scene_out.denoiser_mode, va.active_denoiser
+        );
+        println!(
+            "  Streamline Feature Query          : loaded={}, core7={}, rr={}, sr={}, fg={}, fallback={}",
+            sl_query.interposer_loaded,
+            sl_query.all_core_exports_resolved,
+            sl_query.dlss_rr_ready,
+            sl_query.dlss_sr_ready,
+            sl_query.dlss_fg_ready,
+            sl_query.fallback_recommended
+        );
+        println!(
+            "  Streamline Diagnostic             : {}",
+            sl_query.diagnostic
+        );
+        println!("----------------------------------------------------------------");
+        println!(
+            "  Shader Compiler / SPIR-V 1.6      : {compiler_label} (rt={}B, denoise={}B, tonemap={}B)",
+            shader.raytrace_spv.len(),
+            shader.denoise_spv.len(),
+            shader.tonemap_spv.len()
+        );
+        println!("  Scene ID                          : {}", lockfile.scene_id);
+        println!(
+            "  Resolution / Temporal Frames      : {}x{} ({} frames)",
+            opts.width, opts.height, opts.frames
+        );
+        println!(
+            "  Hardware Accel Structures         : TLAS instances={}, BLAS count={}",
+            scene_out.tlas_instance_count, scene_out.blas_count
+        );
+        println!(
+            "  3x3 Luma Variance (Denoised)      : {:.6} -> {:.6} ({:+.1}% noise reduction)",
+            scene_out.noisy_luma_variance,
+            scene_out.denoised_luma_variance,
+            variance_reduction_pct
+        );
+        println!(
+            "  Cutaway BVH Zero Light-Leak       : cutaway_luma={:.4} (rgb=[{:.2},{:.2},{:.2}]) vs open_luma={:.4} (rgb=[{:.2},{:.2},{:.2}])",
+            cutaway_luma,
+            cutaway_rgb[0],
+            cutaway_rgb[1],
+            cutaway_rgb[2],
+            open_luma,
+            open_rgb[0],
+            open_rgb[1],
+            open_rgb[2]
+        );
+        println!(
+            "  Cutaway Interior Ratio            : {:.2}% ({:.1}% overhead sun blocked, mask={:#04b})",
+            cutaway_ratio_pct,
+            cutaway_blocked_pct,
+            GeometryVisibilityMask::ROOF_CUTAWAY_NO_LEAK.0
+        );
+        println!("----------------------------------------------------------------");
+        println!(
+            "  1. Noisy 1-spp RT    : {} ({} B)",
+            noisy_path.display(),
+            file_bytes(&noisy_path)
+        );
+        println!(
+            "  2. Denoised RT       : {} ({} B)",
+            denoised_path.display(),
+            file_bytes(&denoised_path)
+        );
+        println!(
+            "  3. Cutaway Zero-Leak : {} ({} B)",
+            cutaway_path.display(),
+            file_bytes(&cutaway_path)
+        );
+        println!("----------------------------------------------------------------");
+        if zero_leak_ok && denoiser_ok {
+            println!(
+                "  VERDICT: VULKAN 1.4 HW RT + TEMPORAL DENOISER + ZERO-LEAK CUTAWAY VERIFIED."
+            );
+            ExitCode::SUCCESS
+        } else {
+            eprintln!(
+                "  VERDICT: RT-PROBE ASSERTION FAILED (denoiser_ok={denoiser_ok}, zero_leak_ok={zero_leak_ok})."
+            );
+            ExitCode::FAILURE
+        }
+    }
+}
+
 #[cfg(target_os = "macos")]
 use macos_probe::run_rt_probe_macos;
+#[cfg(any(target_os = "windows", target_os = "linux"))]
+use vulkan_probe::run_rt_probe_vulkan;
 
 #[cfg(test)]
 mod tests {
@@ -625,6 +1056,7 @@ mod tests {
         assert_eq!(def.out_dir, Path::new(DEFAULT_RT_PROBE_OUT_DIR));
         assert_eq!((def.width, def.height), (640, 360));
         assert_eq!(def.frames, 8);
+        assert!(!def.allow_no_gpu);
 
         let custom = parse_rt_probe_args(&[
             "--scene".to_owned(),
@@ -635,12 +1067,14 @@ mod tests {
             "800x450".to_owned(),
             "--frames".to_owned(),
             "12".to_owned(),
+            "--allow-no-gpu".to_owned(),
         ])
         .expect("custom rt-probe args");
         assert_eq!(custom.scene_dir, Path::new("scenes/demo"));
         assert_eq!(custom.out_dir, Path::new("target/rt_custom"));
         assert_eq!((custom.width, custom.height), (800, 450));
         assert_eq!(custom.frames, 12);
+        assert!(custom.allow_no_gpu);
 
         assert!(parse_rt_probe_args(&["--frames".to_owned(), "0".to_owned()]).is_err());
         assert!(parse_rt_probe_args(&["--size".to_owned(), "64x64".to_owned()]).is_err());

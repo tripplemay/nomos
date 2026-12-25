@@ -1,4 +1,4 @@
-//! Universal Engine Native macOS Metal Interactive Sandbox Window (`nomos play`).
+//! Universal Engine Native Interactive Sandbox Window (`nomos play` — macOS Metal 4 & Windows/Linux Vulkan 1.4).
 //!
 //! Genre-agnostic interactive 3D viewport for ANY resolved `.ron` scene:
 //! - Real `oxijolt` (`CharacterVirtual`) KCC grounded on scene floor + static box colliders,
@@ -35,6 +35,8 @@ use nomos_physics::{
 };
 #[cfg(target_os = "macos")]
 use nomos_rhi::{CompiledMetalHwRtShader, MetalRayTracingBackend, MetalRtFrameConfig};
+#[cfg(any(target_os = "windows", target_os = "linux"))]
+use nomos_rhi::{CompiledVulkanHwRtShaders, VulkanRayTracingBackend, VulkanRtFrameConfig};
 use nomos_rhi::{
     CompiledShaderPair, GeometryVisibilityMask, MetalRtCutawayRoof, SceneCameraView,
     SceneRenderSnapshot, SlangCompiler, WindowSurfaceBackend,
@@ -53,6 +55,8 @@ use winit::window::{Window, WindowAttributes, WindowId};
 
 #[cfg(target_os = "macos")]
 use crate::rt_probe::resolve_metal_hw_rt_shader_path;
+#[cfg(any(target_os = "windows", target_os = "linux"))]
+use crate::rt_probe::resolve_vulkan_hw_rt_shader_path;
 use crate::{parse_size_arg, resolve_default_shader_path};
 
 pub(crate) const DEFAULT_PLAY_SCENE_DIR: &str = "cartridges/tactical_stealth/scenes/m01_qinghe_relay";
@@ -756,8 +760,14 @@ pub(crate) fn render_play_hud(state: &HudState<'_>) -> RgbaCanvas {
     );
 
     let (rt_txt, rt_bg, rt_border) = if state.rt_enabled {
+        #[cfg(target_os = "macos")]
+        let rt_label = "RT:METAL-HW+FX";
+        #[cfg(any(target_os = "windows", target_os = "linux"))]
+        let rt_label = "RT:VK1.4-HW";
+        #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+        let rt_label = "RT:HW";
         (
-            "RT:METAL-HW+FX",
+            rt_label,
             Rgba8::rgba(8, 52, 66, 238),
             Rgba8::rgb(56, 224, 240),
         )
@@ -1087,7 +1097,7 @@ struct PlayApp {
     window: Option<Arc<Window>>,
     surface: Option<WindowSurfaceBackend>,
 
-    // Apple Silicon Metal 4 HW RT + MetalFX live toggle state
+    // Cross-platform Hardware RT live toggle state (macOS Metal 4 + MetalFX / Windows & Linux Vulkan 1.4)
     rt_enabled: bool,
     #[cfg(target_os = "macos")]
     rt_shader_path: PathBuf,
@@ -1095,9 +1105,15 @@ struct PlayApp {
     rt_shader: Option<CompiledMetalHwRtShader>,
     #[cfg(target_os = "macos")]
     rt_backend: Option<MetalRayTracingBackend>,
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
+    rt_shader_path: PathBuf,
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
+    rt_shader: Option<CompiledVulkanHwRtShaders>,
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
+    rt_backend: Option<VulkanRayTracingBackend>,
+    #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
     rt_frame_index: u32,
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
     rt_reset_pending: bool,
 
     // Interactive input & simulation state
@@ -1159,11 +1175,35 @@ impl PlayApp {
         } else {
             (false, None, None)
         };
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(any(target_os = "windows", target_os = "linux"))]
+        let rt_shader_path = resolve_vulkan_hw_rt_shader_path();
+        #[cfg(any(target_os = "windows", target_os = "linux"))]
+        let (rt_enabled, rt_shader, rt_backend) = if opts.rt_enabled {
+            let compiled = SlangCompiler::compile_vulkan_hw_rt_with_fallback(&rt_shader_path)
+                .map_err(|e| {
+                    format!(
+                        "compile Vulkan HW RT shader '{}': {e}",
+                        rt_shader_path.display()
+                    )
+                })?;
+            let backend = VulkanRayTracingBackend::new_headless()
+                .map_err(|e| format!("init VulkanRayTracingBackend: {e}"))?;
+            let caps = backend.capabilities();
+            if !(caps.supports_ray_query && caps.supports_acceleration_structure) {
+                return Err(format!(
+                    "Vulkan device '{}' does not support hardware ray tracing",
+                    backend.device_name()
+                ));
+            }
+            (true, Some(compiled), Some(backend))
+        } else {
+            (false, None, None)
+        };
+        #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
         let rt_enabled = {
             if opts.rt_enabled {
                 eprintln!(
-                    "[nomos play] --rt requires macOS Apple Silicon Metal 4 HW RT; falling back to Raster PBR."
+                    "[nomos play] --rt requires macOS Metal 4 or Windows/Linux Vulkan 1.4 HW RT; falling back to Raster PBR."
                 );
             }
             false
@@ -1180,15 +1220,15 @@ impl PlayApp {
             window: None,
             surface: None,
             rt_enabled,
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
             rt_shader_path,
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
             rt_shader,
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
             rt_backend,
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
             rt_frame_index: 0,
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
             rt_reset_pending: true,
             keys_held: BTreeSet::new(),
             right_mouse_down: false,
@@ -1218,7 +1258,7 @@ impl PlayApp {
     }
 
     fn mark_rt_history_reset(&mut self) {
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
         {
             self.rt_reset_pending = true;
             self.rt_frame_index = 0;
@@ -1276,9 +1316,68 @@ impl PlayApp {
             self.set_toast(msg);
         }
 
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(any(target_os = "windows", target_os = "linux"))]
         {
-            self.set_toast("HARDWARE RT REQUIRES MACOS APPLE SILICON");
+            if self.rt_enabled {
+                self.rt_enabled = false;
+                self.set_toast("RENDERER: RASTER PBR");
+                println!("[nomos play] Switched renderer -> Raster PBR");
+                return;
+            }
+            if self.rt_shader.is_none() {
+                match SlangCompiler::compile_vulkan_hw_rt_with_fallback(&self.rt_shader_path) {
+                    Ok(s) => self.rt_shader = Some(s),
+                    Err(err) => {
+                        self.set_toast(format!("VK RT SHADER ERR: {err}"));
+                        return;
+                    }
+                }
+            }
+            if self.rt_backend.is_none() {
+                match VulkanRayTracingBackend::new_headless() {
+                    Ok(b)
+                        if b.capabilities().supports_ray_query
+                            && b.capabilities().supports_acceleration_structure =>
+                    {
+                        self.rt_backend = Some(b);
+                    }
+                    Ok(b) => {
+                        self.set_toast(format!(
+                            "VULKAN DEVICE '{}' LACKS HW RT",
+                            b.device_name()
+                        ));
+                        return;
+                    }
+                    Err(err) => {
+                        self.set_toast(format!("VK RT INIT ERR: {err}"));
+                        return;
+                    }
+                }
+            }
+            self.rt_enabled = true;
+            self.mark_rt_history_reset();
+            let summary = self.rt_backend.as_ref().map_or_else(
+                || "Vulkan 1.4 HW RT".to_owned(),
+                |b| {
+                    let c = b.capabilities();
+                    format!(
+                        "{} | {} | Vulkan {}.{}.{}",
+                        c.device_name,
+                        c.vendor.display_name(),
+                        c.api_version_major,
+                        c.api_version_minor,
+                        c.api_version_patch
+                    )
+                },
+            );
+            let msg = format!("RT:VK1.4-HW ON ({summary})");
+            println!("[nomos play] {msg}");
+            self.set_toast(msg);
+        }
+
+        #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+        {
+            self.set_toast("HARDWARE RT REQUIRES MACOS METAL 4 OR WINDOWS/LINUX VULKAN 1.4");
         }
     }
 
@@ -1329,6 +1428,58 @@ impl PlayApp {
         let out = rt
             .render_scene(shader, &snap, &cfg)
             .map_err(|e| format!("MetalRayTracingBackend::render_scene: {e}"))?;
+        self.rt_frame_index = self.rt_frame_index.wrapping_add(1);
+        self.rt_reset_pending = false;
+        Ok(out.frame)
+    }
+
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
+    fn render_hw_rt_frame(
+        &mut self,
+        cam_view: SceneCameraView,
+        target_w: u32,
+        target_h: u32,
+    ) -> Result<nomos_rhi::RenderedFrame, String> {
+        let rt_h = 360_u32.min(target_h.max(96));
+        let rt_w = ((u64::from(target_w.max(128)) * u64::from(rt_h)) / u64::from(target_h.max(1)))
+            .clamp(128, 800) as u32;
+        let snap = build_play_snapshot(
+            &self.lockfile,
+            cam_view,
+            rt_w,
+            rt_h,
+            self.roof_cutaway,
+            self.selected.as_ref().map(|s| s.ir_node_id.as_str()),
+            self.camera.mode,
+            self.physics.last_kcc.position,
+            self.avatar_yaw_micro_rad,
+            self.crouched,
+        );
+        let cutaway_roof_boxes = if self.roof_cutaway {
+            build_play_cutaway_roofs(&self.lockfile, cam_view.origin)
+        } else {
+            Vec::new()
+        };
+        let shader = self
+            .rt_shader
+            .as_ref()
+            .ok_or_else(|| "Vulkan HW RT shader missing".to_owned())?;
+        let rt = self
+            .rt_backend
+            .as_mut()
+            .ok_or_else(|| "VulkanRayTracingBackend missing".to_owned())?;
+        let cfg = VulkanRtFrameConfig {
+            frame_index: self.rt_frame_index,
+            reset_history: self.rt_reset_pending,
+            enable_denoiser: true,
+            capture_noisy_comparison: false,
+            sun_softness_rad: 0.061,
+            gi_bounce_intensity: 1.0,
+            cutaway_roof_boxes,
+        };
+        let out = rt
+            .render_scene(shader, &snap, &cfg)
+            .map_err(|e| format!("VulkanRayTracingBackend::render_scene: {e}"))?;
         self.rt_frame_index = self.rt_frame_index.wrapping_add(1);
         self.rt_reset_pending = false;
         Ok(out.frame)
@@ -1491,6 +1642,16 @@ impl PlayApp {
                     Err(err) => self.set_toast(format!("HOT-RELOAD RT-SLANG ERR: {err}")),
                 }
             }
+            #[cfg(any(target_os = "windows", target_os = "linux"))]
+            if self.rt_shader.is_some() {
+                match SlangCompiler::compile_vulkan_hw_rt_with_fallback(&self.rt_shader_path) {
+                    Ok(new_rt) => {
+                        self.rt_shader = Some(new_rt);
+                        parts.push("RT-SLANG");
+                    }
+                    Err(err) => self.set_toast(format!("HOT-RELOAD RT-SLANG ERR: {err}")),
+                }
+            }
         }
         if !parts.is_empty() {
             self.mark_rt_history_reset();
@@ -1644,7 +1805,7 @@ impl PlayApp {
         let path = Path::new(SCREENSHOT_OUT_DIR)
             .join(format!("nomos_play_tick_{:06}.png", self.tick.0));
 
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
         if self.rt_enabled {
             match self.render_hw_rt_frame(cam_view, w, h) {
                 Ok(rt_frame) => {
@@ -1988,7 +2149,7 @@ impl PlayApp {
             toast: self.toast_text.as_deref(),
         });
 
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
         if self.rt_enabled {
             let rt_frame = self.render_hw_rt_frame(cam_view, w, h)?;
             let Some(surface) = &mut self.surface else {

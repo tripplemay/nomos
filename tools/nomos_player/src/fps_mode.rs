@@ -1054,7 +1054,13 @@ impl FpsShowcaseMode {
         }
     }
 
-    pub fn build_hud_state(&self, fps: u32, toast: Option<String>, rt_mode_active: bool) -> HudState {
+    pub fn build_hud_state(
+        &self,
+        fps: u32,
+        toast: Option<String>,
+        rt_mode_active: bool,
+        rt_badge_label: Option<&'static str>,
+    ) -> HudState {
         match self.sub_mode {
             FpsSubMode::CarbineInspect5000Km => {
                 let pos = self.carbine.last_frame.carbine_world_pos;
@@ -1064,6 +1070,7 @@ impl FpsShowcaseMode {
                     fps,
                     camera_rig_label: "FPS-10CM",
                     rt_mode_active,
+                    rt_badge_label,
                     qinghe: None,
                     fps_rifle: Some(FpsRifleHudInfo {
                         charging_mm: (self.carbine.last_frame.articulation.charging_travel_um as f32) * 0.001,
@@ -1093,6 +1100,7 @@ impl FpsShowcaseMode {
                     fps,
                     camera_rig_label: "OTS-MOUNT",
                     rt_mode_active,
+                    rt_badge_label,
                     qinghe: None,
                     fps_rifle: None,
                     fps_warhorse: Some(FpsWarhorseHudInfo {

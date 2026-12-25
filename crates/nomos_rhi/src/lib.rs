@@ -7,8 +7,8 @@
 //! 3. **Roof Cutaway Zero Light-Leak**: Dual visibility mask (`PRIMARY_HIDDEN | GI_SHADOW_VISIBLE`).
 //! 4. **Global Pass Barriers**: Deterministic [`graph::RenderGraphBuilder`] state machine with
 //!    L0 pure-FSM `#[cfg(kani)]` proofs.
-//! 5. **Isolated FFI Unsafe**: All `unsafe` Metal calls live strictly inside `backend_metal.rs`
-//!    and `metal_rt.rs`.
+//! 5. **Isolated FFI Unsafe**: All `unsafe` native GPU/FFI calls live strictly inside
+//!    `backend_metal.rs`, `metal_rt.rs`, `vulkan_rt.rs`, and `vendor_upscaler.rs`.
 
 #[cfg(target_os = "macos")]
 pub mod backend_metal;
@@ -26,6 +26,8 @@ pub mod scene_renderer;
 pub mod shader;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod surface;
+pub mod vendor_upscaler;
+pub mod vulkan_rt;
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -76,10 +78,22 @@ pub use scene_renderer::{
 };
 pub use shader::{
     validate_spirv_binary, CompiledComputeTriTrack, CompiledMetalHwRtShader, CompiledShaderPair,
-    ShaderCompileError, ShaderCompilerOrigin, SlangCompiler, SPIRV_MAGIC,
+    CompiledVulkanHwRtShaders, ShaderCompileError, ShaderCompilerOrigin, SlangCompiler,
+    SPIRV_MAGIC,
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use surface::{SurfacePresentInfo, WindowSurfaceBackend};
+#[cfg(any(target_os = "windows", target_os = "linux"))]
+pub use vendor_upscaler::{
+    probe_and_load_vendor_accelerators, StreamlineExports, VendorAcceleratorProbe,
+};
+pub use vendor_upscaler::{
+    probe_vendor_accelerators_report, GpuVendorKind, StreamlineFeatureQuery,
+    VendorAcceleratorReport, VulkanRtDenoiserMode,
+};
+#[cfg(any(target_os = "windows", target_os = "linux"))]
+pub use vulkan_rt::VulkanRayTracingBackend;
+pub use vulkan_rt::mat4_cols_to_vk_transform_3x4;
 
 /// Number of engine-wide immutable static samplers (`SamplerState[8]`).
 pub const STATIC_SAMPLER_COUNT: usize = 8;
@@ -237,6 +251,65 @@ pub struct MetalRtRenderedFrame {
     pub frame: RenderedFrame,
     pub noisy_frame: Option<RenderedFrame>,
     pub denoiser_mode: MetalFxDenoiserMode,
+    pub tlas_instance_count: u32,
+    pub blas_count: u32,
+    pub noisy_luma_variance: f32,
+    pub denoised_luma_variance: f32,
+}
+
+/// Queried Vulkan 1.4 hardware ray-tracing, frontier extension, and vendor accelerator capabilities.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VulkanRtCapabilities {
+    pub device_name: String,
+    pub pci_vendor_id: u32,
+    pub vendor: GpuVendorKind,
+    pub api_version_major: u32,
+    pub api_version_minor: u32,
+    pub api_version_patch: u32,
+    pub driver_name: String,
+    pub supports_vulkan_1_4: bool,
+    pub supports_ray_query: bool,
+    pub supports_acceleration_structure: bool,
+    pub supports_nv_clas: bool,
+    pub supports_mesh_shader: bool,
+    pub supports_cooperative_matrix: bool,
+    pub supports_descriptor_indexing: bool,
+    pub supports_synchronization2: bool,
+    pub vendor_accelerators: VendorAcceleratorReport,
+}
+
+/// Per-frame configuration for real Vulkan 1.4 hardware ray tracing + temporal compute denoising.
+#[derive(Clone, Debug, PartialEq)]
+pub struct VulkanRtFrameConfig {
+    pub frame_index: u32,
+    pub reset_history: bool,
+    pub enable_denoiser: bool,
+    pub capture_noisy_comparison: bool,
+    pub sun_softness_rad: f32,
+    pub gi_bounce_intensity: f32,
+    pub cutaway_roof_boxes: Vec<MetalRtCutawayRoof>,
+}
+
+impl Default for VulkanRtFrameConfig {
+    fn default() -> Self {
+        Self {
+            frame_index: 0,
+            reset_history: false,
+            enable_denoiser: true,
+            capture_noisy_comparison: false,
+            sun_softness_rad: 0.061,
+            gi_bounce_intensity: 1.0,
+            cutaway_roof_boxes: Vec::new(),
+        }
+    }
+}
+
+/// Output frame and Vulkan 1.4 hardware ray-tracing + denoiser telemetry.
+#[derive(Clone, Debug, PartialEq)]
+pub struct VulkanRtRenderedFrame {
+    pub frame: RenderedFrame,
+    pub noisy_frame: Option<RenderedFrame>,
+    pub denoiser_mode: VulkanRtDenoiserMode,
     pub tlas_instance_count: u32,
     pub blas_count: u32,
     pub noisy_luma_variance: f32,

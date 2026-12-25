@@ -533,8 +533,8 @@ impl QingheMode {
     /// `watchtower_east`, `perimeter_wall_west`) when `roof_cutaway_active == true`.
     ///
     /// Primary camera rays (`mask = 0x01`) ignore these slabs so the courtyard & gatehouse
-    /// interior remain unobstructed, while Apple M4 hardware shadow & 1-bounce GI rays
-    /// (`mask = 0x02`) still hit them at their full original height (zero indoor light leak).
+    /// interior remain unobstructed, while Apple Metal 4 & Vulkan 1.4 hardware shadow & 1-bounce
+    /// GI rays (`mask = 0x02`) still hit them at their full original height (zero indoor light leak).
     pub fn build_cutaway_roof_boxes(&self, camera_origin: WorldPos) -> Vec<MetalRtCutawayRoof> {
         if !self.roof_cutaway_active {
             return Vec::new();
@@ -600,6 +600,7 @@ impl QingheMode {
         toast: Option<String>,
         cursor_norm: Option<(f32, f32)>,
         rt_mode_active: bool,
+        rt_badge_label: Option<&'static str>,
     ) -> HudState {
         let ammo = self.session.scout_ammo();
         let state = self.session.scout_state();
@@ -643,6 +644,7 @@ impl QingheMode {
             fps,
             camera_rig_label: self.camera.mode.label(),
             rt_mode_active,
+            rt_badge_label,
             qinghe: Some(QingheHudInfo {
                 ammo_current: ammo.current_rounds,
                 ammo_cap: ammo.initial_supply_cap,

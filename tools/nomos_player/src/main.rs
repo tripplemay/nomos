@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
-//! `nomos-player` — Native macOS Metal Playable Interactive Game Window (`winit 0.30` + `wgpu 31`).
+//! `nomos-player` — Cross-Platform Native Playable Interactive Game Window (`winit 0.30` + `wgpu 31`
+//! + Apple Metal 4 HW Ray Tracing / MetalFX on macOS + Vulkan 1.4 HW Ray Tracing on Windows/Linux).
 //!
 //! Runs both:
 //! - *《清河寨：1122》* Mission 01 (`--cartridge qinghe`) with fixed `20 Hz` `Mission01Session`,
@@ -25,11 +26,17 @@ use nomos_mcp::{
 };
 #[cfg(target_os = "macos")]
 use nomos_rhi::{
-    MetalFxDenoiserMode, MetalRayTracingBackend, MetalRtFrameConfig, MetalRtRenderedFrame,
+    CompiledMetalHwRtShader, MetalFxDenoiserMode, MetalRayTracingBackend, MetalRtFrameConfig,
+    MetalRtRenderedFrame,
+};
+#[cfg(any(target_os = "windows", target_os = "linux"))]
+use nomos_rhi::{
+    CompiledVulkanHwRtShaders, GpuVendorKind, VulkanRayTracingBackend, VulkanRtFrameConfig,
+    VulkanRtRenderedFrame,
 };
 use nomos_rhi::{
-    CompiledMetalHwRtShader, CompiledShaderPair, MetalRtCutawayRoof, RenderedFrame,
-    SceneRenderSnapshot, SlangCompiler, WindowSurfaceBackend,
+    CompiledShaderPair, MetalRtCutawayRoof, RenderedFrame, RhiBackendTrack, SceneRenderSnapshot,
+    SlangCompiler, WindowSurfaceBackend,
 };
 use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher};
 use winit::application::ApplicationHandler;
@@ -44,24 +51,35 @@ use crate::fps_mode::{FpsShowcaseMode, FpsSubMode};
 use crate::hud::{render_hud_canvas, HUD_HEIGHT, HUD_WIDTH};
 use crate::qinghe_mode::QingheMode;
 
+#[cfg(target_os = "macos")]
 const WINDOW_TITLE: &str =
     "Nomos Engine v2.0 — macOS Metal Playable Window (《清河寨：1122》 / FPS)";
+#[cfg(any(target_os = "windows", target_os = "linux"))]
+const WINDOW_TITLE: &str =
+    "Nomos Engine v2.0 — Vulkan 1.4 HW RT Playable Window (《清河寨：1122》 / FPS)";
+#[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+const WINDOW_TITLE: &str =
+    "Nomos Engine v2.0 — Native Playable Window (《清河寨：1122》 / FPS)";
+
 const DEFAULT_SCENE_REL: &str = "cartridges/tactical_stealth/scenes/m01_qinghe_relay";
 const DEFAULT_SHADER_REL: &str = "shaders/pbr_basic.slang";
+#[cfg(target_os = "macos")]
 const DEFAULT_RT_SHADER_REL: &str = "shaders/metal_hw_raytrace.slang";
+#[cfg(not(target_os = "macos"))]
+const DEFAULT_RT_SHADER_REL: &str = "shaders/vulkan_hw_raytrace.slang";
 const DEFAULT_CAPTURE_DIR_REL: &str = "target/nomos_preview/window_smoke";
 const DIRECTOR_ANCHOR_REL: &str = "target/nomos_preview/director_anchor.json";
 const SOM_CAPTURE_DIR_REL: &str = "target/nomos_preview/som";
 const SCREENSHOT_DIR_REL: &str = "target/nomos_preview/screenshots";
 
-/// Internal Apple M4 Metal Hardware Ray Tracing render resolution (crisp 1:1 with `640x360` HUD
+/// Internal Hardware Ray Tracing render resolution (crisp 1:1 with `640x360` HUD
 /// and fast real-time frame pacing).
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
 const RT_RENDER_WIDTH: u32 = 640;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
 const RT_RENDER_HEIGHT: u32 = 360;
-/// Number of temporally accumulated `MTLFXTemporalDenoisedScaler` frames per `--smoke-rt` phase.
-#[cfg(target_os = "macos")]
+/// Number of temporally accumulated hardware RT + denoiser frames per `--smoke-rt` phase.
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
 const SMOKE_RT_ACCUM_FRAMES: u32 = 8;
 
 /// Fixed `20 Hz` authoritative simulation tick period (`50 ms`).
@@ -80,6 +98,7 @@ pub struct PlayerConfig {
     pub height: u32,
     pub smoke_window: bool,
     pub smoke_rt: bool,
+    pub headless_rt: bool,
     pub rt_enabled: bool,
     pub capture_dir: PathBuf,
 }
@@ -92,6 +111,7 @@ impl Default for PlayerConfig {
             height: 720,
             smoke_window: false,
             smoke_rt: false,
+            headless_rt: false,
             rt_enabled: false,
             capture_dir: PathBuf::from(DEFAULT_CAPTURE_DIR_REL),
         }
@@ -171,6 +191,12 @@ pub fn parse_cli_args(args: &[String]) -> Result<Option<PlayerConfig>, String> {
                 cfg.smoke_rt = true;
                 i += 1;
             }
+            "--headless-rt" => {
+                cfg.headless_rt = true;
+                cfg.smoke_rt = true;
+                cfg.rt_enabled = true;
+                i += 1;
+            }
             "--capture-dir" => {
                 let val = args
                     .get(i + 1)
@@ -189,7 +215,7 @@ pub fn parse_cli_args(args: &[String]) -> Result<Option<PlayerConfig>, String> {
 }
 
 fn print_help() {
-    println!("Nomos Engine v2.0 — Native macOS Metal Playable Interactive Window (nomos-player)");
+    println!("Nomos Engine v2.0 — Native Playable Interactive Window (nomos-player)");
     println!();
     println!("USAGE:");
     println!("  cargo run -p nomos_player -- [OPTIONS]");
@@ -197,11 +223,13 @@ fn print_help() {
     println!("OPTIONS:");
     println!("  --cartridge <qinghe|fps>  Select initial cartridge (default: qinghe)");
     println!("  --size <WxH>              Window & smoke capture resolution (default: 1280x720)");
-    println!("  --rt                      Launch directly in Apple Metal HW Ray Tracing + MetalFX mode");
-    println!("  --smoke-window            Open real macOS Metal window, run 4-phase verification,");
+    println!("  --rt                      Launch directly in Hardware Ray Tracing mode (Metal 4 / Vulkan 1.4)");
+    println!("  --smoke-window            Open native GPU window, run 4-phase verification,");
     println!("                            capture 4 PNGs + director_anchor.json, and exit 0");
-    println!("  --smoke-rt                Open real macOS Metal window, run 8-frame Metal HW RT + MetalFX");
-    println!("                            verification (Normal & BVH Roof-Cutaway), capture 2 PNGs, exit 0");
+    println!("  --smoke-rt                Run 8-frame Hardware RT + denoiser verification (Normal &");
+    println!("                            BVH Roof-Cutaway), capture 2 HUD-composited PNGs, exit 0");
+    println!("                            (auto-falls back to offscreen GPU capture in headless SSH/Session-0)");
+    println!("  --headless-rt             Force offscreen Session-0 headless GPU capture for --smoke-rt");
     println!("  --capture-dir <dir>       Output directory for --smoke-window / --smoke-rt PNGs");
     println!("                            (default: target/nomos_preview/window_smoke)");
     println!("  -h, --help                Show this help message");
@@ -341,11 +369,16 @@ fn classify_watch_path(path: &Path) -> Option<WatchSignal> {
             reload_pbr_shader: false,
             reload_rt_shader: false,
         }),
-        Some("slang") => Some(WatchSignal {
-            reload_scene: false,
-            reload_pbr_shader: name != "metal_hw_raytrace.slang",
-            reload_rt_shader: name != "pbr_basic.slang",
-        }),
+        Some("slang") => {
+            let is_rt_only =
+                name == "metal_hw_raytrace.slang" || name == "vulkan_hw_raytrace.slang";
+            let is_pbr_only = name == "pbr_basic.slang";
+            Some(WatchSignal {
+                reload_scene: false,
+                reload_pbr_shader: !is_rt_only,
+                reload_rt_shader: !is_pbr_only,
+            })
+        }
         _ => None,
     }
 }
@@ -485,24 +518,99 @@ impl SmokeWindowDriver {
     }
 }
 
+/// Deterministic Porter-Duff `SRC_OVER` RGBA8 HUD alpha-compositor used strictly as a
+/// last-resort fallback when headless `wgpu` (`WindowSurfaceBackend::new_offscreen`) cannot
+/// acquire an adapter while native Vulkan/Metal hardware ray tracing succeeded.
+fn composite_hud_over_rgba8_fallback(
+    base: &RenderedFrame,
+    hud: &nomos_mcp::RgbaCanvas,
+    track: RhiBackendTrack,
+) -> RenderedFrame {
+    let (w, h) = (base.width, base.height);
+    let mut out = base.rgba8.clone();
+    if w == 0 || h == 0 || hud.width == 0 || hud.height == 0 {
+        return RenderedFrame::from_rgba8(track, w, h, out, base.render_graph_blake3);
+    }
+    for y in 0..h {
+        let hy = ((u64::from(y) * u64::from(hud.height)) / u64::from(h)) as u32;
+        for x in 0..w {
+            let hx = ((u64::from(x) * u64::from(hud.width)) / u64::from(w)) as u32;
+            let hi = ((hy * hud.width + hx) * 4) as usize;
+            let sa = u32::from(hud.pixels[hi + 3]);
+            if sa == 0 {
+                continue;
+            }
+            let bi = ((y * w + x) * 4) as usize;
+            if sa == 255 {
+                out[bi] = hud.pixels[hi];
+                out[bi + 1] = hud.pixels[hi + 1];
+                out[bi + 2] = hud.pixels[hi + 2];
+                out[bi + 3] = 255;
+            } else {
+                let inv_a = 255 - sa;
+                for c in 0..3 {
+                    let sr = u32::from(hud.pixels[hi + c]);
+                    let dr = u32::from(out[bi + c]);
+                    out[bi + c] = ((sr * sa + dr * inv_a + 127) / 255) as u8;
+                }
+                let da = u32::from(out[bi + 3]);
+                out[bi + 3] = (sa + (da * inv_a + 127) / 255).min(255) as u8;
+            }
+        }
+    }
+    RenderedFrame::from_rgba8(track, w, h, out, base.render_graph_blake3)
+}
+
+/// Detects headless SSH sessions lacking an interactive desktop compositor (such as GCP Windows
+/// Server 2022 OpenSSH Session 0 or headless Linux SSH without `DISPLAY`/`WAYLAND_DISPLAY`).
+#[cfg(any(target_os = "windows", target_os = "linux"))]
+fn detect_headless_ssh_session() -> Option<&'static str> {
+    #[cfg(target_os = "windows")]
+    {
+        let ssh = std::env::var_os("SSH_CONNECTION").is_some()
+            || std::env::var_os("SSH_CLIENT").is_some()
+            || std::env::var_os("SSH_TTY").is_some();
+        let session_name = std::env::var("SESSIONNAME").unwrap_or_default();
+        let has_interactive_session = session_name.eq_ignore_ascii_case("Console")
+            || session_name.to_ascii_uppercase().starts_with("RDP-");
+        if ssh && !has_interactive_session {
+            return Some("Windows OpenSSH Session 0 (no interactive Console/RDP desktop)");
+        }
+        None
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let has_display = std::env::var_os("DISPLAY").is_some_and(|v| !v.is_empty())
+            || std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty());
+        if !has_display {
+            return Some("Linux headless environment (no DISPLAY or WAYLAND_DISPLAY)");
+        }
+        None
+    }
+}
+
 struct SmokeRtDriver {
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
     phase: u8,
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
     frames: Vec<RenderedFrame>,
     error: Option<String>,
     completed: bool,
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
+    needs_headless_fallback: bool,
 }
 
 impl SmokeRtDriver {
     fn new() -> Self {
         Self {
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
             phase: 0,
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
             frames: Vec::with_capacity(2),
             error: None,
             completed: false,
+            #[cfg(any(target_os = "windows", target_os = "linux"))]
+            needs_headless_fallback: false,
         }
     }
 }
@@ -517,13 +625,20 @@ struct PlayerApp {
     window: Option<Arc<Window>>,
     backend: Option<WindowSurfaceBackend>,
     shaders: CompiledShaderPair,
+    #[cfg(target_os = "macos")]
     rt_shader: CompiledMetalHwRtShader,
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
+    rt_shader: CompiledVulkanHwRtShaders,
     #[cfg(target_os = "macos")]
     rt_backend: Option<MetalRayTracingBackend>,
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
+    rt_backend: Option<VulkanRayTracingBackend>,
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
+    rt_init_error: Option<String>,
     rt_mode_active: bool,
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
     rt_frame_index: u32,
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
     rt_history_reset_pending: bool,
     watcher: Option<LiveAssetWatcher>,
     active_cartridge: CartridgeKind,
@@ -550,8 +665,12 @@ impl PlayerApp {
 
         let shaders = SlangCompiler::compile_pbr_dual_track_with_fallback(&shader_path)
             .map_err(|e| format!("failed to compile PBR shader: {e}"))?;
+        #[cfg(target_os = "macos")]
         let rt_shader = SlangCompiler::compile_metal_hw_rt_with_fallback(&rt_shader_path)
             .map_err(|e| format!("failed to compile Metal HW RT shader: {e}"))?;
+        #[cfg(any(target_os = "windows", target_os = "linux"))]
+        let rt_shader = SlangCompiler::compile_vulkan_hw_rt_with_fallback(&rt_shader_path)
+            .map_err(|e| format!("failed to compile Vulkan HW RT shader: {e}"))?;
 
         let watcher = if config.smoke_window || config.smoke_rt {
             None
@@ -585,12 +704,62 @@ impl PlayerApp {
             }
         };
 
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "windows", target_os = "linux"))]
+        let (rt_backend, rt_init_error) = match VulkanRayTracingBackend::new_headless() {
+            Ok(b)
+                if b.capabilities().supports_ray_query
+                    && b.capabilities().supports_acceleration_structure =>
+            {
+                let caps = b.capabilities();
+                let va = &caps.vendor_accelerators;
+                let sl_query = b.streamline_feature_query();
+                println!(
+                    "[nomos-player] Vulkan HW RT ready :: {} ({}, pci=0x{:04X}) | Vulkan {}.{}.{} (1.4={}) | RayQuery={} AS={} | CLAS={} MeshShader={} CooperativeMatrix={} | StreamlineDLL={} (slInit={} DLSS_RR={} DLSS_SR={} DLSS_FG={} NRD={} FSR4={}) | denoiser={:?}",
+                    caps.device_name,
+                    caps.vendor.display_name(),
+                    caps.pci_vendor_id,
+                    caps.api_version_major,
+                    caps.api_version_minor,
+                    caps.api_version_patch,
+                    caps.supports_vulkan_1_4,
+                    caps.supports_ray_query,
+                    caps.supports_acceleration_structure,
+                    caps.supports_nv_clas,
+                    caps.supports_mesh_shader,
+                    caps.supports_cooperative_matrix,
+                    va.streamline_dll_loaded,
+                    va.sl_init_symbol_found,
+                    va.dlss_rr_plugin_present,
+                    va.dlss_sr_plugin_present,
+                    va.dlss_fg_plugin_present,
+                    va.nrd_library_present,
+                    va.fsr4_library_present,
+                    va.active_denoiser,
+                );
+                println!("[nomos-player] Streamline probe :: {}", sl_query.diagnostic);
+                (Some(b), None)
+            }
+            Ok(b) => {
+                let msg = format!(
+                    "Vulkan device '{}' lacks VK_KHR_ray_query / VK_KHR_acceleration_structure",
+                    b.device_name()
+                );
+                eprintln!("[nomos-player] {msg}; staying in Raster PBR");
+                (None, Some(msg))
+            }
+            Err(err) => {
+                let msg = format!("Vulkan HW RT init unavailable: {err}");
+                eprintln!("[nomos-player] {msg}");
+                (None, Some(msg))
+            }
+        };
+
+        #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
         let rt_mode_active = (config.rt_enabled || config.smoke_rt) && rt_backend.is_some();
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
         let rt_mode_active = {
             if config.rt_enabled {
-                eprintln!("[nomos-player] --rt requires macOS Apple Silicon Metal; staying in Raster PBR");
+                eprintln!("[nomos-player] --rt requires macOS Metal or Windows/Linux Vulkan 1.4; staying in Raster PBR");
             }
             false
         };
@@ -611,13 +780,16 @@ impl PlayerApp {
             window: None,
             backend: None,
             shaders,
+            #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
             rt_shader,
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
             rt_backend,
+            #[cfg(any(target_os = "windows", target_os = "linux"))]
+            rt_init_error,
             rt_mode_active,
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
             rt_frame_index: 0,
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
             rt_history_reset_pending: true,
             watcher,
             active_cartridge,
@@ -634,8 +806,30 @@ impl PlayerApp {
         })
     }
 
-    fn reset_rt_history(&mut self) {
+    fn active_rt_badge_label(&self) -> Option<&'static str> {
+        if !self.rt_mode_active {
+            return None;
+        }
         #[cfg(target_os = "macos")]
+        {
+            Some(hud::METAL_RT_HUD_BADGE)
+        }
+        #[cfg(any(target_os = "windows", target_os = "linux"))]
+        {
+            let vendor = self
+                .rt_backend
+                .as_ref()
+                .map_or(GpuVendorKind::Other(0), |b| b.capabilities().vendor);
+            Some(hud::vulkan_rt_hud_badge(vendor))
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+        {
+            None
+        }
+    }
+
+    fn reset_rt_history(&mut self) {
+        #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
         {
             self.rt_frame_index = 0;
             self.rt_history_reset_pending = true;
@@ -663,10 +857,28 @@ impl PlayerApp {
                 self.clock.set_toast("METAL HW RT UNAVAILABLE", 2.5);
             }
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(any(target_os = "windows", target_os = "linux"))]
+        {
+            if let Some(rt) = self.rt_backend.as_ref() {
+                let badge = hud::vulkan_rt_hud_badge(rt.capabilities().vendor);
+                self.rt_mode_active = !self.rt_mode_active;
+                self.reset_rt_history();
+                let msg = if self.rt_mode_active {
+                    format!("{badge} ON")
+                } else {
+                    "RENDERER: RASTER PBR".to_owned()
+                };
+                println!("[nomos-player] {msg}");
+                self.clock.set_toast(msg, 2.5);
+            } else {
+                self.rt_mode_active = false;
+                self.clock.set_toast("VULKAN HW RT UNAVAILABLE", 2.5);
+            }
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
         {
             self.rt_mode_active = false;
-            self.clock.set_toast("METAL HW RT MACOS ONLY", 2.5);
+            self.clock.set_toast("HW RT UNSUPPORTED PLATFORM", 2.5);
         }
     }
 
@@ -707,6 +919,7 @@ impl PlayerApp {
             }
         }
         if reload_rt_shader {
+            #[cfg(target_os = "macos")]
             match SlangCompiler::compile_metal_hw_rt_with_fallback(&self.rt_shader_path) {
                 Ok(compiled) => {
                     let msg = format!("RT SHADER RELOADED ({}ms)", compiled.compile_duration_ms);
@@ -718,6 +931,23 @@ impl PlayerApp {
                 Err(err) => {
                     eprintln!("[hot-reload] RT shader compile error: {err}");
                     self.clock.set_toast("RT SHADER RELOAD ERR", 3.0);
+                }
+            }
+            #[cfg(any(target_os = "windows", target_os = "linux"))]
+            match SlangCompiler::compile_vulkan_hw_rt_with_fallback(&self.rt_shader_path) {
+                Ok(compiled) => {
+                    let msg = format!(
+                        "VK RT SHADER RELOADED ({}ms)",
+                        compiled.compile_duration_ms
+                    );
+                    self.rt_shader = compiled;
+                    self.reset_rt_history();
+                    println!("[hot-reload] {msg}");
+                    self.clock.set_toast(msg, 3.0);
+                }
+                Err(err) => {
+                    eprintln!("[hot-reload] Vulkan RT shader compile error: {err}");
+                    self.clock.set_toast("VK RT SHADER RELOAD ERR", 3.0);
                 }
             }
         }
@@ -819,6 +1049,7 @@ impl PlayerApp {
         let fps = self.clock.current_fps;
         let toast = self.clock.active_toast();
         let rt_active = self.rt_mode_active;
+        let rt_badge = self.active_rt_badge_label();
         match self.active_cartridge {
             CartridgeKind::Qinghe => {
                 let (snap, cam) = self.qinghe.build_snapshot(width, height);
@@ -834,12 +1065,14 @@ impl PlayerApp {
                 });
                 let hud_state = self
                     .qinghe
-                    .build_hud_state(fps, toast, cursor_norm, rt_active);
+                    .build_hud_state(fps, toast, cursor_norm, rt_active, rt_badge);
                 (snap, render_hud_canvas(&hud_state), cutaways)
             }
             CartridgeKind::Fps => {
                 let snap = self.fps_mode.build_snapshot(width, height);
-                let hud_state = self.fps_mode.build_hud_state(fps, toast, rt_active);
+                let hud_state = self
+                    .fps_mode
+                    .build_hud_state(fps, toast, rt_active, rt_badge);
                 (snap, render_hud_canvas(&hud_state), Vec::new())
             }
         }
@@ -917,8 +1150,32 @@ impl PlayerApp {
         Some(rt_res.map(|rt| (rt, hud_canvas)))
     }
 
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
+    fn render_current_rt_frame(
+        &mut self,
+    ) -> Option<Result<(VulkanRtRenderedFrame, nomos_mcp::RgbaCanvas), nomos_rhi::RhiError>> {
+        if !self.rt_mode_active {
+            return None;
+        }
+        let (snap, hud_canvas, cutaways) =
+            self.build_current_snapshot_hud_and_cutaways(RT_RENDER_WIDTH, RT_RENDER_HEIGHT);
+        let rt_backend = self.rt_backend.as_mut()?;
+        let rt_cfg = VulkanRtFrameConfig {
+            frame_index: self.rt_frame_index,
+            reset_history: self.rt_history_reset_pending,
+            enable_denoiser: true,
+            capture_noisy_comparison: false,
+            cutaway_roof_boxes: cutaways,
+            ..VulkanRtFrameConfig::default()
+        };
+        let rt_res = rt_backend.render_scene(&self.rt_shader, &snap, &rt_cfg);
+        self.rt_history_reset_pending = false;
+        self.rt_frame_index = self.rt_frame_index.wrapping_add(1);
+        Some(rt_res.map(|rt| (rt, hud_canvas)))
+    }
+
     fn save_screenshot_png(&mut self) {
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
         if let Some(rt_res) = self.render_current_rt_frame() {
             let Some(backend) = self.backend.as_mut() else {
                 return;
@@ -1259,116 +1516,110 @@ impl PlayerApp {
         }
     }
 
-    /// Drives the 2-phase real-window Apple M4 Metal Hardware Ray Tracing + `MTLFXTemporalDenoisedScaler`
-    /// verification (`--smoke-rt`) in both Normal and Hardware-BVH `ROOF_CUTAWAY_NO_LEAK` modes.
     #[cfg(target_os = "macos")]
-    fn run_smoke_rt_step(&mut self, event_loop: &ActiveEventLoop) {
-        let phase = match self.smoke_rt.as_ref() {
-            Some(s) if !s.completed && s.error.is_none() => s.phase,
-            _ => {
-                event_loop.exit();
-                return;
-            }
-        };
-
+    fn execute_metal_smoke_rt_phase(
+        &mut self,
+        phase: u8,
+        present_to_swapchain: bool,
+    ) -> Result<RenderedFrame, String> {
         let capture_dir = self.resolve_capture_dir();
 
-        let step_result: Result<RenderedFrame, String> = (|| {
-            match phase {
-                0 => {
-                    self.active_cartridge = CartridgeKind::Qinghe;
-                    self.rt_mode_active = true;
-                    self.qinghe.reset();
-                    if self.qinghe.roof_cutaway_active {
-                        self.qinghe.toggle_roof_cutaway();
-                    }
-                    self.qinghe.switch_camera_rig(CameraRigMode::Tactical);
-                    for _ in 0..18 {
-                        self.qinghe.step_sim_tick(-350, -920);
-                        self.qinghe.tick_visual_frame();
-                    }
-                    self.clock
-                        .set_toast("SMOKE-RT 1/2: METAL-HW + METALFX", 5.0);
+        match phase {
+            0 => {
+                self.active_cartridge = CartridgeKind::Qinghe;
+                self.rt_mode_active = true;
+                self.qinghe.reset();
+                if self.qinghe.roof_cutaway_active {
+                    self.qinghe.toggle_roof_cutaway();
                 }
-                1 => {
-                    // Keep exact same Mission 01 camera & pose so 05 vs 06 is a crisp A/B proof
-                    // of Hardware BVH `ROOF_CUTAWAY_NO_LEAK` shadows with zero light leak!
-                    self.active_cartridge = CartridgeKind::Qinghe;
-                    self.rt_mode_active = true;
-                    if !self.qinghe.roof_cutaway_active {
-                        self.qinghe.toggle_roof_cutaway();
-                    }
-                    self.clock
-                        .set_toast("SMOKE-RT 2/2: BVH ROOF CUTAWAY", 5.0);
+                self.qinghe.switch_camera_rig(CameraRigMode::Tactical);
+                for _ in 0..18 {
+                    self.qinghe.step_sim_tick(-350, -920);
+                    self.qinghe.tick_visual_frame();
                 }
-                _ => unreachable!(),
+                self.clock
+                    .set_toast("SMOKE-RT 1/2: METAL-HW + METALFX", 5.0);
             }
+            1 => {
+                // Keep exact same Mission 01 camera & pose so 05 vs 06 is a crisp A/B proof
+                // of Hardware BVH `ROOF_CUTAWAY_NO_LEAK` shadows with zero light leak!
+                self.active_cartridge = CartridgeKind::Qinghe;
+                self.rt_mode_active = true;
+                if !self.qinghe.roof_cutaway_active {
+                    self.qinghe.toggle_roof_cutaway();
+                }
+                self.clock
+                    .set_toast("SMOKE-RT 2/2: BVH ROOF CUTAWAY", 5.0);
+            }
+            _ => unreachable!(),
+        }
 
-            let file_name = match phase {
-                0 => "05_qinghe_metal_hw_rt_metalfx.png",
-                1 => "06_qinghe_metal_hw_rt_cutaway.png",
-                _ => unreachable!(),
+        let file_name = match phase {
+            0 => "05_qinghe_metal_hw_rt_metalfx.png",
+            1 => "06_qinghe_metal_hw_rt_cutaway.png",
+            _ => unreachable!(),
+        };
+
+        self.reset_rt_history();
+        let (snap, hud_canvas, cutaway_roofs) =
+            self.build_current_snapshot_hud_and_cutaways(RT_RENDER_WIDTH, RT_RENDER_HEIGHT);
+        if phase == 1 && cutaway_roofs.len() < 2 {
+            return Err(format!(
+                "expected >= 2 hardware BVH ROOF_CUTAWAY_NO_LEAK boxes in cutaway phase, got {}",
+                cutaway_roofs.len()
+            ));
+        }
+
+        let rt_backend = self.rt_backend.as_mut().ok_or_else(|| {
+            "Apple Metal hardware ray tracing backend unavailable on this device".to_owned()
+        })?;
+        let caps = rt_backend.capabilities().clone();
+        if !caps.supports_raytracing {
+            return Err(format!(
+                "Metal device '{}' reports supports_raytracing == false",
+                caps.device_name
+            ));
+        }
+
+        let mut converged: Option<MetalRtRenderedFrame> = None;
+        for frame_idx in 0..SMOKE_RT_ACCUM_FRAMES {
+            let cfg = MetalRtFrameConfig {
+                frame_index: frame_idx,
+                reset_history: frame_idx == 0,
+                enable_metalfx_denoiser: true,
+                capture_noisy_comparison: frame_idx + 1 == SMOKE_RT_ACCUM_FRAMES,
+                cutaway_roof_boxes: cutaway_roofs.clone(),
+                ..MetalRtFrameConfig::default()
             };
+            let out = rt_backend
+                .render_scene(&self.rt_shader, &snap, &cfg)
+                .map_err(|e| {
+                    format!(
+                        "Metal HW RT render_scene failed (phase {}, frame {}): {e}",
+                        phase + 1,
+                        frame_idx
+                    )
+                })?;
+            converged = Some(out);
+        }
+        let rt_out = converged.expect("at least 1 converged RT frame");
 
-            self.reset_rt_history();
-            let (snap, hud_canvas, cutaway_roofs) =
-                self.build_current_snapshot_hud_and_cutaways(RT_RENDER_WIDTH, RT_RENDER_HEIGHT);
-            if phase == 1 && cutaway_roofs.len() < 2 {
-                return Err(format!(
-                    "expected >= 2 hardware BVH ROOF_CUTAWAY_NO_LEAK boxes in cutaway phase, got {}",
-                    cutaway_roofs.len()
-                ));
-            }
+        if caps.supports_metalfx_temporal_denoiser
+            && rt_out.denoiser_mode != MetalFxDenoiserMode::TemporalDenoisedScaler
+        {
+            return Err(format!(
+                "expected MetalFxDenoiserMode::TemporalDenoisedScaler, got {:?}",
+                rt_out.denoiser_mode
+            ));
+        }
+        if rt_out.tlas_instance_count < 10 {
+            return Err(format!(
+                "expected tlas_instance_count >= 10, got {}",
+                rt_out.tlas_instance_count
+            ));
+        }
 
-            let rt_backend = self.rt_backend.as_mut().ok_or_else(|| {
-                "Apple Metal hardware ray tracing backend unavailable on this device".to_owned()
-            })?;
-            let caps = rt_backend.capabilities().clone();
-            if !caps.supports_raytracing {
-                return Err(format!(
-                    "Metal device '{}' reports supports_raytracing == false",
-                    caps.device_name
-                ));
-            }
-
-            let mut converged: Option<MetalRtRenderedFrame> = None;
-            for frame_idx in 0..SMOKE_RT_ACCUM_FRAMES {
-                let cfg = MetalRtFrameConfig {
-                    frame_index: frame_idx,
-                    reset_history: frame_idx == 0,
-                    enable_metalfx_denoiser: true,
-                    capture_noisy_comparison: frame_idx + 1 == SMOKE_RT_ACCUM_FRAMES,
-                    cutaway_roof_boxes: cutaway_roofs.clone(),
-                    ..MetalRtFrameConfig::default()
-                };
-                let out = rt_backend
-                    .render_scene(&self.rt_shader, &snap, &cfg)
-                    .map_err(|e| {
-                        format!(
-                            "Metal HW RT render_scene failed (phase {}, frame {}): {e}",
-                            phase + 1,
-                            frame_idx
-                        )
-                    })?;
-                converged = Some(out);
-            }
-            let rt_out = converged.expect("at least 1 converged RT frame");
-
-            if caps.supports_metalfx_temporal_denoiser
-                && rt_out.denoiser_mode != MetalFxDenoiserMode::TemporalDenoisedScaler
-            {
-                return Err(format!(
-                    "expected MetalFxDenoiserMode::TemporalDenoisedScaler, got {:?}",
-                    rt_out.denoiser_mode
-                ));
-            }
-            if rt_out.tlas_instance_count < 10 {
-                return Err(format!(
-                    "expected tlas_instance_count >= 10, got {}",
-                    rt_out.tlas_instance_count
-                ));
-            }
-
+        let (composited, present_summary) = if present_to_swapchain {
             let backend = self
                 .backend
                 .as_mut()
@@ -1404,72 +1655,141 @@ impl PlayerApp {
                     )
                 })?;
 
-            if composited.non_background_pixels <= 50_000 {
-                return Err(format!(
-                    "phase {} ({file_name}) rendered only {} non-bg pixels (must be > 50,000)",
-                    phase + 1,
-                    composited.non_background_pixels
-                ));
-            }
-
-            let out_path = capture_dir.join(file_name);
-            composited
-                .write_png(&out_path)
-                .map_err(|e| format!("write PNG {} failed: {e}", out_path.display()))?;
-
-            let var_reduction_pct = if rt_out.noisy_luma_variance > 1e-9 {
-                ((rt_out.noisy_luma_variance - rt_out.denoised_luma_variance)
-                    / rt_out.noisy_luma_variance)
-                    * 100.0
-            } else {
-                0.0
-            };
-
-            println!(
-                "[smoke-rt] phase {}/2 PASS :: {} | {}x{} | device={} | denoiser={:?} | TLAS={} BLAS={} cutaways={} | luma_var={:.6}->{:.6} (reduction={:.1}%) | non_bg_px={} (rt={}) | swapchain={}x{} hud={}",
-                phase + 1,
-                out_path.display(),
-                composited.width,
-                composited.height,
-                caps.device_name,
-                rt_out.denoiser_mode,
-                rt_out.tlas_instance_count,
-                rt_out.blas_count,
-                cutaway_roofs.len(),
-                rt_out.noisy_luma_variance,
-                rt_out.denoised_luma_variance,
-                var_reduction_pct,
-                composited.non_background_pixels,
-                rt_out.frame.non_background_pixels,
-                present_info.width,
-                present_info.height,
-                present_info.hud_composited,
+            let summary = format!(
+                "swapchain={}x{} hud={}",
+                present_info.width, present_info.height, present_info.hud_composited
             );
+            (composited, summary)
+        } else {
+            let composited = match self.backend.as_mut() {
+                Some(backend) => backend
+                    .composite_rgba8_with_hud_offscreen(
+                        &rt_out.frame.rgba8,
+                        rt_out.frame.width,
+                        rt_out.frame.height,
+                        Some((&hud_canvas.pixels, HUD_WIDTH, HUD_HEIGHT)),
+                    )
+                    .unwrap_or_else(|_| {
+                        composite_hud_over_rgba8_fallback(
+                            &rt_out.frame,
+                            &hud_canvas,
+                            RhiBackendTrack::MacOsMetal,
+                        )
+                    }),
+                None => composite_hud_over_rgba8_fallback(
+                    &rt_out.frame,
+                    &hud_canvas,
+                    RhiBackendTrack::MacOsMetal,
+                ),
+            };
+            (composited, "present=offscreen_headless hud=true".to_owned())
+        };
 
-            Ok(composited)
-        })();
+        if composited.non_background_pixels <= 50_000 {
+            return Err(format!(
+                "phase {} ({file_name}) rendered only {} non-bg pixels (must be > 50,000)",
+                phase + 1,
+                composited.non_background_pixels
+            ));
+        }
 
-        match step_result {
+        let out_path = capture_dir.join(file_name);
+        composited
+            .write_png(&out_path)
+            .map_err(|e| format!("write PNG {} failed: {e}", out_path.display()))?;
+
+        let var_reduction_pct = if rt_out.noisy_luma_variance > 1e-9 {
+            ((rt_out.noisy_luma_variance - rt_out.denoised_luma_variance)
+                / rt_out.noisy_luma_variance)
+                * 100.0
+        } else {
+            0.0
+        };
+
+        println!(
+            "[smoke-rt] phase {}/2 PASS :: {} | {}x{} | device={} | denoiser={:?} | TLAS={} BLAS={} cutaways={} | luma_var={:.6}->{:.6} (reduction={:.1}%) | non_bg_px={} (rt={}) | {}",
+            phase + 1,
+            out_path.display(),
+            composited.width,
+            composited.height,
+            caps.device_name,
+            rt_out.denoiser_mode,
+            rt_out.tlas_instance_count,
+            rt_out.blas_count,
+            cutaway_roofs.len(),
+            rt_out.noisy_luma_variance,
+            rt_out.denoised_luma_variance,
+            var_reduction_pct,
+            composited.non_background_pixels,
+            rt_out.frame.non_background_pixels,
+            present_summary,
+        );
+
+        Ok(composited)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn verify_metal_smoke_rt_pair(frames: &[RenderedFrame]) -> Result<(), String> {
+        let mad_05_06 = frames[0].mean_abs_rgb_diff(&frames[1]);
+        let threshold = 2.0_f32 / 255.0_f32;
+        println!(
+            "[smoke-rt] visual diff :: MAD(05,06)={:.4} ({:.2}/255, threshold > 2.00/255)",
+            mad_05_06,
+            mad_05_06 * 255.0
+        );
+        if mad_05_06 <= threshold {
+            return Err(format!(
+                "RT normal vs cutaway frames did not differ enough (need > 2/255): MAD={:.2}/255",
+                mad_05_06 * 255.0
+            ));
+        }
+        println!("[smoke-rt] ALL 2 HARDWARE RT + METALFX PHASES VERIFIED PASS!");
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    fn run_headless_metal_smoke_rt(&mut self) -> Result<(), String> {
+        if self.backend.is_none() {
+            if let Ok(offscreen) =
+                WindowSurfaceBackend::new_offscreen(RT_RENDER_WIDTH, RT_RENDER_HEIGHT)
+            {
+                self.backend = Some(offscreen);
+            }
+        }
+        let mut frames = Vec::with_capacity(2);
+        for phase in 0..2_u8 {
+            frames.push(self.execute_metal_smoke_rt_phase(phase, false)?);
+        }
+        Self::verify_metal_smoke_rt_pair(&frames)?;
+        if let Some(smoke_rt) = self.smoke_rt.as_mut() {
+            smoke_rt.frames = frames;
+            smoke_rt.phase = 2;
+            smoke_rt.completed = true;
+        }
+        Ok(())
+    }
+
+    /// Drives the 2-phase real-window Apple M4 Metal Hardware Ray Tracing + `MTLFXTemporalDenoisedScaler`
+    /// verification (`--smoke-rt`) in both Normal and Hardware-BVH `ROOF_CUTAWAY_NO_LEAK` modes.
+    #[cfg(target_os = "macos")]
+    fn run_smoke_rt_step(&mut self, event_loop: &ActiveEventLoop) {
+        let phase = match self.smoke_rt.as_ref() {
+            Some(s) if !s.completed && s.error.is_none() => s.phase,
+            _ => {
+                event_loop.exit();
+                return;
+            }
+        };
+
+        match self.execute_metal_smoke_rt_phase(phase, true) {
             Ok(frame) => {
                 let smoke_rt = self.smoke_rt.as_mut().expect("smoke_rt driver");
                 smoke_rt.frames.push(frame);
                 smoke_rt.phase += 1;
                 if smoke_rt.phase >= 2 {
-                    let mad_05_06 = smoke_rt.frames[0].mean_abs_rgb_diff(&smoke_rt.frames[1]);
-                    let threshold = 2.0_f32 / 255.0_f32;
-                    println!(
-                        "[smoke-rt] visual diff :: MAD(05,06)={:.4} ({:.2}/255, threshold > 2.00/255)",
-                        mad_05_06,
-                        mad_05_06 * 255.0
-                    );
-                    if mad_05_06 <= threshold {
-                        smoke_rt.error = Some(format!(
-                            "RT normal vs cutaway frames did not differ enough (need > 2/255): MAD={:.2}/255",
-                            mad_05_06 * 255.0
-                        ));
-                    } else {
-                        println!("[smoke-rt] ALL 2 HARDWARE RT + METALFX PHASES VERIFIED PASS!");
-                        smoke_rt.completed = true;
+                    match Self::verify_metal_smoke_rt_pair(&smoke_rt.frames) {
+                        Ok(()) => smoke_rt.completed = true,
+                        Err(err) => smoke_rt.error = Some(err),
                     }
                     event_loop.exit();
                 } else if let Some(w) = self.window.as_ref() {
@@ -1485,9 +1805,351 @@ impl PlayerApp {
         }
     }
 
-    #[cfg(not(target_os = "macos"))]
+    /// Executes one phase (`0` = Normal, `1` = Hardware BVH `ROOF_CUTAWAY_NO_LEAK`) of the
+    /// 8-frame Vulkan 1.4 Hardware Ray Tracing + Temporal Compute Denoiser verification suite,
+    /// supporting both live windowed presentation and Session-0 offscreen GPU compositing.
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
+    fn execute_vulkan_smoke_rt_phase(
+        &mut self,
+        phase: u8,
+        present_to_swapchain: bool,
+    ) -> Result<RenderedFrame, String> {
+        let capture_dir = self.resolve_capture_dir();
+
+        // Ensure real Vulkan 1.4 HW RT backend is initialized before building HUD badge & rendering.
+        if self.rt_backend.is_none() {
+            match VulkanRayTracingBackend::new_headless() {
+                Ok(b) => {
+                    self.rt_backend = Some(b);
+                    self.rt_init_error = None;
+                }
+                Err(err) => {
+                    let detail = self
+                        .rt_init_error
+                        .clone()
+                        .unwrap_or_else(|| err.to_string());
+                    return Err(format!(
+                        "Vulkan 1.4 hardware ray tracing backend unavailable: {detail}"
+                    ));
+                }
+            }
+        }
+
+        let badge = self
+            .rt_backend
+            .as_ref()
+            .map_or("RT:VULKAN-RT", |b| hud::vulkan_rt_hud_badge(b.capabilities().vendor));
+
+        match phase {
+            0 => {
+                self.active_cartridge = CartridgeKind::Qinghe;
+                self.rt_mode_active = true;
+                self.qinghe.reset();
+                if self.qinghe.roof_cutaway_active {
+                    self.qinghe.toggle_roof_cutaway();
+                }
+                self.qinghe.switch_camera_rig(CameraRigMode::Tactical);
+                for _ in 0..18 {
+                    self.qinghe.step_sim_tick(-350, -920);
+                    self.qinghe.tick_visual_frame();
+                }
+                self.clock
+                    .set_toast(format!("SMOKE-RT 1/2: {badge}"), 5.0);
+            }
+            1 => {
+                // Keep exact same Mission 01 camera & pose so 05 vs 06 is a crisp A/B proof
+                // of Hardware BVH `ROOF_CUTAWAY_NO_LEAK (0b10)` shadows with zero light leak!
+                self.active_cartridge = CartridgeKind::Qinghe;
+                self.rt_mode_active = true;
+                if !self.qinghe.roof_cutaway_active {
+                    self.qinghe.toggle_roof_cutaway();
+                }
+                self.clock
+                    .set_toast("SMOKE-RT 2/2: BVH ROOF CUTAWAY", 5.0);
+            }
+            _ => unreachable!(),
+        }
+
+        let file_name = match phase {
+            0 => "05_qinghe_vulkan_hw_rt.png",
+            1 => "06_qinghe_vulkan_hw_rt_cutaway.png",
+            _ => unreachable!(),
+        };
+
+        self.reset_rt_history();
+        let (snap, hud_canvas, cutaway_roofs) =
+            self.build_current_snapshot_hud_and_cutaways(RT_RENDER_WIDTH, RT_RENDER_HEIGHT);
+        if phase == 1 && cutaway_roofs.len() < 2 {
+            return Err(format!(
+                "expected >= 2 hardware BVH ROOF_CUTAWAY_NO_LEAK boxes in cutaway phase, got {}",
+                cutaway_roofs.len()
+            ));
+        }
+
+        let rt_backend = self
+            .rt_backend
+            .as_mut()
+            .expect("Vulkan HW RT backend initialized above");
+        let caps = rt_backend.capabilities().clone();
+        if !caps.supports_ray_query || !caps.supports_acceleration_structure {
+            return Err(format!(
+                "Vulkan device '{}' lacks required VK_KHR_ray_query ({}) / VK_KHR_acceleration_structure ({})",
+                caps.device_name, caps.supports_ray_query, caps.supports_acceleration_structure
+            ));
+        }
+
+        let mut converged: Option<VulkanRtRenderedFrame> = None;
+        for frame_idx in 0..SMOKE_RT_ACCUM_FRAMES {
+            let cfg = VulkanRtFrameConfig {
+                frame_index: frame_idx,
+                reset_history: frame_idx == 0,
+                enable_denoiser: true,
+                capture_noisy_comparison: frame_idx + 1 == SMOKE_RT_ACCUM_FRAMES,
+                cutaway_roof_boxes: cutaway_roofs.clone(),
+                ..VulkanRtFrameConfig::default()
+            };
+            let out = rt_backend
+                .render_scene(&self.rt_shader, &snap, &cfg)
+                .map_err(|e| {
+                    format!(
+                        "Vulkan HW RT render_scene failed (phase {}, frame {}): {e}",
+                        phase + 1,
+                        frame_idx
+                    )
+                })?;
+            converged = Some(out);
+        }
+        let rt_out = converged.expect("at least 1 converged Vulkan RT frame");
+
+        if rt_out.tlas_instance_count < 10 {
+            return Err(format!(
+                "expected tlas_instance_count >= 10, got {}",
+                rt_out.tlas_instance_count
+            ));
+        }
+        if rt_out.blas_count == 0 {
+            return Err("expected blas_count >= 1".to_owned());
+        }
+
+        let mut present_summary = "present=offscreen_headless hud=true".to_owned();
+        if present_to_swapchain {
+            if let Some(backend) = self.backend.as_mut() {
+                match backend.present_rgba8_with_hud(
+                    &rt_out.frame.rgba8,
+                    rt_out.frame.width,
+                    rt_out.frame.height,
+                    Some((&hud_canvas.pixels, HUD_WIDTH, HUD_HEIGHT)),
+                ) {
+                    Ok(info) => {
+                        present_summary = format!(
+                            "swapchain={}x{} ({}/{}) hud={}",
+                            info.width,
+                            info.height,
+                            info.backend_name,
+                            info.adapter_name,
+                            info.hud_composited
+                        );
+                    }
+                    Err(err) => {
+                        println!(
+                            "[smoke-rt] swapchain present unavailable on phase {} ({err}); falling back to WindowSurfaceBackend::new_offscreen({RT_RENDER_WIDTH}, {RT_RENDER_HEIGHT}).",
+                            phase + 1
+                        );
+                        self.backend =
+                            WindowSurfaceBackend::new_offscreen(RT_RENDER_WIDTH, RT_RENDER_HEIGHT)
+                                .ok();
+                    }
+                }
+            }
+        }
+
+        if self.backend.is_none() {
+            self.backend =
+                WindowSurfaceBackend::new_offscreen(RT_RENDER_WIDTH, RT_RENDER_HEIGHT).ok();
+        }
+
+        let composited = match self.backend.as_mut() {
+            Some(backend) => match backend.composite_rgba8_with_hud_offscreen(
+                &rt_out.frame.rgba8,
+                rt_out.frame.width,
+                rt_out.frame.height,
+                Some((&hud_canvas.pixels, HUD_WIDTH, HUD_HEIGHT)),
+            ) {
+                Ok(frame) => frame,
+                Err(err) => {
+                    println!(
+                        "[smoke-rt] GPU offscreen HUD composite unavailable ({err}); using deterministic RGBA8 HUD compositor fallback."
+                    );
+                    composite_hud_over_rgba8_fallback(
+                        &rt_out.frame,
+                        &hud_canvas,
+                        RhiBackendTrack::WindowsVulkan14,
+                    )
+                }
+            },
+            None => composite_hud_over_rgba8_fallback(
+                &rt_out.frame,
+                &hud_canvas,
+                RhiBackendTrack::WindowsVulkan14,
+            ),
+        };
+
+        if composited.non_background_pixels <= 50_000 {
+            return Err(format!(
+                "phase {} ({file_name}) rendered only {} non-bg pixels (must be > 50,000)",
+                phase + 1,
+                composited.non_background_pixels
+            ));
+        }
+
+        let out_path = capture_dir.join(file_name);
+        composited
+            .write_png(&out_path)
+            .map_err(|e| format!("write PNG {} failed: {e}", out_path.display()))?;
+
+        let va = &caps.vendor_accelerators;
+        let var_reduction_pct = if rt_out.noisy_luma_variance > 1e-9 {
+            ((rt_out.noisy_luma_variance - rt_out.denoised_luma_variance)
+                / rt_out.noisy_luma_variance)
+                * 100.0
+        } else {
+            0.0
+        };
+
+        println!(
+            "[smoke-rt] phase {}/2 PASS :: {} | {}x{} | device={} | vendor={} (pci=0x{:04X}) | Vulkan={}.{}.{} (1.4={}) | CLAS={} MeshShader={} CooperativeMatrix={} | StreamlineDLL={} (slInit={} DLSS_RR={} DLSS_SR={} DLSS_FG={} NRD={} FSR4={} path={}) | denoiser={:?} | TLAS={} BLAS={} cutaways={} | luma_var={:.6}->{:.6} (reduction={:.1}%) | non_bg_px={} (rt={}) | {}",
+            phase + 1,
+            out_path.display(),
+            composited.width,
+            composited.height,
+            caps.device_name,
+            caps.vendor.display_name(),
+            caps.pci_vendor_id,
+            caps.api_version_major,
+            caps.api_version_minor,
+            caps.api_version_patch,
+            caps.supports_vulkan_1_4,
+            caps.supports_nv_clas,
+            caps.supports_mesh_shader,
+            caps.supports_cooperative_matrix,
+            va.streamline_dll_loaded,
+            va.sl_init_symbol_found,
+            va.dlss_rr_plugin_present,
+            va.dlss_sr_plugin_present,
+            va.dlss_fg_plugin_present,
+            va.nrd_library_present,
+            va.fsr4_library_present,
+            va.streamline_sdk_path.as_deref().unwrap_or("none"),
+            rt_out.denoiser_mode,
+            rt_out.tlas_instance_count,
+            rt_out.blas_count,
+            cutaway_roofs.len(),
+            rt_out.noisy_luma_variance,
+            rt_out.denoised_luma_variance,
+            var_reduction_pct,
+            composited.non_background_pixels,
+            rt_out.frame.non_background_pixels,
+            present_summary,
+        );
+
+        Ok(composited)
+    }
+
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
+    fn verify_vulkan_smoke_rt_pair(frames: &[RenderedFrame]) -> Result<(), String> {
+        let mad_05_06 = frames[0].mean_abs_rgb_diff(&frames[1]);
+        let threshold = 2.0_f32 / 255.0_f32;
+        println!(
+            "[smoke-rt] visual diff :: MAD(05,06)={:.4} ({:.2}/255, threshold > 2.00/255)",
+            mad_05_06,
+            mad_05_06 * 255.0
+        );
+        if mad_05_06 <= threshold {
+            return Err(format!(
+                "Vulkan RT normal vs cutaway frames did not differ enough (need > 2/255): MAD={:.2}/255",
+                mad_05_06 * 255.0
+            ));
+        }
+        println!("[smoke-rt] ALL 2 VULKAN 1.4 HARDWARE RT PHASES VERIFIED PASS!");
+        Ok(())
+    }
+
+    /// Session-0 headless-safe `--smoke-rt` executor using `WindowSurfaceBackend::new_offscreen`
+    /// + `VulkanRayTracingBackend::new_headless` + `composite_rgba8_with_hud_offscreen`.
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
+    fn run_headless_vulkan_smoke_rt(&mut self) -> Result<(), String> {
+        if self.backend.is_none() {
+            match WindowSurfaceBackend::new_offscreen(RT_RENDER_WIDTH, RT_RENDER_HEIGHT) {
+                Ok(offscreen) => {
+                    println!(
+                        "[smoke-rt] Offscreen GPU compositor ready :: {} ({}) | {}x{}",
+                        offscreen.adapter_name(),
+                        offscreen.backend_name(),
+                        RT_RENDER_WIDTH,
+                        RT_RENDER_HEIGHT
+                    );
+                    self.backend = Some(offscreen);
+                }
+                Err(err) => {
+                    println!(
+                        "[smoke-rt] WindowSurfaceBackend::new_offscreen unavailable ({err}); using deterministic RGBA8 HUD compositor fallback."
+                    );
+                }
+            }
+        }
+
+        let mut frames = Vec::with_capacity(2);
+        for phase in 0..2_u8 {
+            frames.push(self.execute_vulkan_smoke_rt_phase(phase, false)?);
+        }
+        Self::verify_vulkan_smoke_rt_pair(&frames)?;
+        if let Some(smoke_rt) = self.smoke_rt.as_mut() {
+            smoke_rt.frames = frames;
+            smoke_rt.phase = 2;
+            smoke_rt.completed = true;
+            smoke_rt.needs_headless_fallback = false;
+        }
+        Ok(())
+    }
+
+    /// Drives the 2-phase real-window Vulkan 1.4 Hardware Ray Tracing verification (`--smoke-rt`).
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
     fn run_smoke_rt_step(&mut self, event_loop: &ActiveEventLoop) {
-        println!("[smoke-rt] Apple Metal hardware ray tracing requires macOS; skipping.");
+        let phase = match self.smoke_rt.as_ref() {
+            Some(s) if !s.completed && s.error.is_none() => s.phase,
+            _ => {
+                event_loop.exit();
+                return;
+            }
+        };
+
+        match self.execute_vulkan_smoke_rt_phase(phase, true) {
+            Ok(frame) => {
+                let smoke_rt = self.smoke_rt.as_mut().expect("smoke_rt driver");
+                smoke_rt.frames.push(frame);
+                smoke_rt.phase += 1;
+                if smoke_rt.phase >= 2 {
+                    match Self::verify_vulkan_smoke_rt_pair(&smoke_rt.frames) {
+                        Ok(()) => smoke_rt.completed = true,
+                        Err(err) => smoke_rt.error = Some(err),
+                    }
+                    event_loop.exit();
+                } else if let Some(w) = self.window.as_ref() {
+                    w.request_redraw();
+                }
+            }
+            Err(err) => {
+                if let Some(smoke_rt) = self.smoke_rt.as_mut() {
+                    smoke_rt.error = Some(err);
+                }
+                event_loop.exit();
+            }
+        }
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+    fn run_smoke_rt_step(&mut self, event_loop: &ActiveEventLoop) {
+        println!("[smoke-rt] Hardware ray tracing requires macOS Metal or Windows/Linux Vulkan 1.4; skipping.");
         if let Some(smoke_rt) = self.smoke_rt.as_mut() {
             smoke_rt.completed = true;
         }
@@ -1509,6 +2171,15 @@ impl ApplicationHandler for PlayerApp {
         let window = match event_loop.create_window(attrs) {
             Ok(w) => Arc::new(w),
             Err(err) => {
+                #[cfg(any(target_os = "windows", target_os = "linux"))]
+                if let Some(smoke_rt) = self.smoke_rt.as_mut() {
+                    println!(
+                        "[smoke-rt] create_window failed ({err}); switching to Session-0 offscreen Vulkan RT fallback."
+                    );
+                    smoke_rt.needs_headless_fallback = true;
+                    event_loop.exit();
+                    return;
+                }
                 self.fatal_error = Some(format!("failed to create winit window: {err}"));
                 event_loop.exit();
                 return;
@@ -1523,14 +2194,23 @@ impl ApplicationHandler for PlayerApp {
         ) {
             Ok(b) => b,
             Err(err) => {
-                self.fatal_error = Some(format!("failed to initialize Metal surface: {err}"));
+                #[cfg(any(target_os = "windows", target_os = "linux"))]
+                if let Some(smoke_rt) = self.smoke_rt.as_mut() {
+                    println!(
+                        "[smoke-rt] swapchain surface init failed ({err}); switching to Session-0 offscreen Vulkan RT fallback."
+                    );
+                    smoke_rt.needs_headless_fallback = true;
+                    event_loop.exit();
+                    return;
+                }
+                self.fatal_error = Some(format!("failed to initialize GPU window surface: {err}"));
                 event_loop.exit();
                 return;
             }
         };
 
         println!(
-            "[nomos-player] Metal window ready :: {} ({}) | physical={}x{} | scale={:.2}",
+            "[nomos-player] Window ready :: {} ({}) | physical={}x{} | scale={:.2}",
             backend.adapter_name(),
             backend.backend_name(),
             phys.width,
@@ -1744,7 +2424,7 @@ impl ApplicationHandler for PlayerApp {
                 let (dt_s, sim_steps) = self.clock.tick_frame();
                 self.apply_continuous_controls(dt_s, sim_steps);
 
-                #[cfg(target_os = "macos")]
+                #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
                 if let Some(rt_res) = self.render_current_rt_frame() {
                     match rt_res {
                         Ok((rt_out, hud_canvas)) => {
@@ -1760,7 +2440,7 @@ impl ApplicationHandler for PlayerApp {
                             }
                         }
                         Err(err) => {
-                            eprintln!("[nomos-player] Metal HW RT render error: {err}");
+                            eprintln!("[nomos-player] Hardware RT render error: {err}");
                             self.rt_mode_active = false;
                             self.clock.set_toast("RT ERR -> RASTER FALLBACK", 3.0);
                         }
@@ -1813,9 +2493,59 @@ fn main() -> ExitCode {
         }
     };
 
+    if app.config.smoke_rt {
+        #[cfg(target_os = "macos")]
+        if app.config.headless_rt {
+            println!("[smoke-rt] --headless-rt enabled; running offscreen Apple Metal HW RT capture.");
+            return match app.run_headless_metal_smoke_rt() {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(err) => {
+                    eprintln!("[smoke-rt] FAIL: {err}");
+                    ExitCode::FAILURE
+                }
+            };
+        }
+
+        #[cfg(any(target_os = "windows", target_os = "linux"))]
+        if app.config.headless_rt {
+            println!("[smoke-rt] --headless-rt enabled; running offscreen Vulkan 1.4 HW RT capture.");
+            return match app.run_headless_vulkan_smoke_rt() {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(err) => {
+                    eprintln!("[smoke-rt] FAIL: {err}");
+                    ExitCode::FAILURE
+                }
+            };
+        } else if let Some(reason) = detect_headless_ssh_session() {
+            println!(
+                "[smoke-rt] Detected {reason}; using WindowSurfaceBackend::new_offscreen({RT_RENDER_WIDTH}, {RT_RENDER_HEIGHT}) + VulkanRayTracingBackend::new_headless()."
+            );
+            return match app.run_headless_vulkan_smoke_rt() {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(err) => {
+                    eprintln!("[smoke-rt] FAIL: {err}");
+                    ExitCode::FAILURE
+                }
+            };
+        }
+    }
+
     let event_loop = match EventLoop::new() {
         Ok(el) => el,
         Err(err) => {
+            #[cfg(any(target_os = "windows", target_os = "linux"))]
+            if app.config.smoke_rt {
+                println!(
+                    "[smoke-rt] winit EventLoop::new() failed ({err}); falling back to WindowSurfaceBackend::new_offscreen({RT_RENDER_WIDTH}, {RT_RENDER_HEIGHT}) + VulkanRayTracingBackend::new_headless()."
+                );
+                return match app.run_headless_vulkan_smoke_rt() {
+                    Ok(()) => ExitCode::SUCCESS,
+                    Err(rt_err) => {
+                        eprintln!("[smoke-rt] FAIL: {rt_err}");
+                        ExitCode::FAILURE
+                    }
+                };
+            }
             eprintln!("error: failed to create winit event loop: {err}");
             return ExitCode::FAILURE;
         }
@@ -1823,8 +2553,39 @@ fn main() -> ExitCode {
     event_loop.set_control_flow(ControlFlow::Poll);
 
     if let Err(err) = event_loop.run_app(&mut app) {
+        #[cfg(any(target_os = "windows", target_os = "linux"))]
+        if app.config.smoke_rt {
+            println!(
+                "[smoke-rt] winit event loop failed ({err}); falling back to offscreen Vulkan 1.4 HW RT capture."
+            );
+            return match app.run_headless_vulkan_smoke_rt() {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(rt_err) => {
+                    eprintln!("[smoke-rt] FAIL: {rt_err}");
+                    ExitCode::FAILURE
+                }
+            };
+        }
         eprintln!("error: event loop failed: {err}");
         return ExitCode::FAILURE;
+    }
+
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
+    if app
+        .smoke_rt
+        .as_ref()
+        .is_some_and(|s| s.needs_headless_fallback && !s.completed)
+    {
+        println!(
+            "[smoke-rt] Native window/swapchain unavailable; completing via WindowSurfaceBackend::new_offscreen({RT_RENDER_WIDTH}, {RT_RENDER_HEIGHT}) + VulkanRayTracingBackend::new_headless()."
+        );
+        return match app.run_headless_vulkan_smoke_rt() {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(rt_err) => {
+                eprintln!("[smoke-rt] FAIL: {rt_err}");
+                ExitCode::FAILURE
+            }
+        };
     }
 
     if let Some(err) = app.fatal_error {
@@ -1936,6 +2697,7 @@ mod tests {
             fps: 60,
             camera_rig_label: "TACTICAL",
             rt_mode_active: false,
+            rt_badge_label: None,
             qinghe: Some(QingheHudInfo {
                 ammo_current: 29,
                 ammo_cap: 30,
@@ -2080,16 +2842,40 @@ mod tests {
         .collect();
         let smoke_rt_cfg = parse_cli_args(&smoke_rt_args).unwrap().unwrap();
         assert!(smoke_rt_cfg.smoke_rt);
+        assert!(!smoke_rt_cfg.headless_rt);
         assert!(!smoke_rt_cfg.smoke_window);
         assert_eq!(
             smoke_rt_cfg.capture_dir,
             PathBuf::from("target/custom_rt_smoke")
         );
 
+        let headless_rt_args: Vec<String> = [
+            "--smoke-rt",
+            "--headless-rt",
+            "--capture-dir",
+            "target/custom_headless_rt",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        let headless_rt_cfg = parse_cli_args(&headless_rt_args).unwrap().unwrap();
+        assert!(headless_rt_cfg.smoke_rt);
+        assert!(headless_rt_cfg.headless_rt);
+        assert!(headless_rt_cfg.rt_enabled);
+        assert_eq!(
+            headless_rt_cfg.capture_dir,
+            PathBuf::from("target/custom_headless_rt")
+        );
+
         let rt_sig = classify_watch_path(Path::new("shaders/metal_hw_raytrace.slang")).unwrap();
         assert!(rt_sig.reload_rt_shader);
         assert!(!rt_sig.reload_pbr_shader);
         assert!(!rt_sig.reload_scene);
+
+        let vk_rt_sig = classify_watch_path(Path::new("shaders/vulkan_hw_raytrace.slang")).unwrap();
+        assert!(vk_rt_sig.reload_rt_shader);
+        assert!(!vk_rt_sig.reload_pbr_shader);
+        assert!(!vk_rt_sig.reload_scene);
 
         let pbr_sig = classify_watch_path(Path::new("shaders/pbr_basic.slang")).unwrap();
         assert!(pbr_sig.reload_pbr_shader);
@@ -2135,13 +2921,107 @@ mod tests {
             "expected watchtower_east cutaway roof top at ~6.5m, got {max_world_y}"
         );
 
-        // HUD renders distinct top-right badge for RT:METAL-HW+FX vs RASTER
-        let hud_raster = render_hud_canvas(&q.build_hud_state(60, None, None, false));
-        let hud_rt = render_hud_canvas(&q.build_hud_state(60, None, None, true));
-        assert_ne!(hud_raster.pixels, hud_rt.pixels);
+        // HUD renders distinct top-right badges for RASTER, Metal HW RT, and Vulkan 1.4 vendor tracks
+        let hud_raster = render_hud_canvas(&q.build_hud_state(60, None, None, false, None));
+        let hud_metal = render_hud_canvas(&q.build_hud_state(
+            60,
+            None,
+            None,
+            true,
+            Some(hud::METAL_RT_HUD_BADGE),
+        ));
+        let hud_vk_nv = render_hud_canvas(&q.build_hud_state(
+            60,
+            None,
+            None,
+            true,
+            Some(hud::vulkan_rt_hud_badge(nomos_rhi::GpuVendorKind::Nvidia)),
+        ));
+        let hud_vk_amd = render_hud_canvas(&q.build_hud_state(
+            60,
+            None,
+            None,
+            true,
+            Some(hud::vulkan_rt_hud_badge(nomos_rhi::GpuVendorKind::Amd)),
+        ));
+        let hud_vk_generic = render_hud_canvas(&q.build_hud_state(
+            60,
+            None,
+            None,
+            true,
+            Some(hud::vulkan_rt_hud_badge(nomos_rhi::GpuVendorKind::Intel)),
+        ));
         assert_eq!(
-            hud_rt.pixels[((HUD_HEIGHT / 2 * HUD_WIDTH + HUD_WIDTH / 2) * 4 + 3) as usize],
-            0
+            hud::vulkan_rt_hud_badge(nomos_rhi::GpuVendorKind::Nvidia),
+            "RT:VK1.4-NV"
+        );
+        assert_eq!(
+            hud::vulkan_rt_hud_badge(nomos_rhi::GpuVendorKind::Amd),
+            "RT:VK1.4-AMD"
+        );
+        assert_eq!(
+            hud::vulkan_rt_hud_badge(nomos_rhi::GpuVendorKind::Intel),
+            "RT:VULKAN-RT"
+        );
+        assert_eq!(
+            hud::vulkan_rt_hud_badge(nomos_rhi::GpuVendorKind::Other(0x9999)),
+            "RT:VULKAN-RT"
+        );
+        assert_ne!(hud_raster.pixels, hud_metal.pixels);
+        assert_ne!(hud_metal.pixels, hud_vk_nv.pixels);
+        assert_ne!(hud_vk_nv.pixels, hud_vk_amd.pixels);
+        assert_ne!(hud_vk_amd.pixels, hud_vk_generic.pixels);
+        for canvas in [&hud_metal, &hud_vk_nv, &hud_vk_amd, &hud_vk_generic] {
+            assert_eq!(
+                canvas.pixels[((HUD_HEIGHT / 2 * HUD_WIDTH + HUD_WIDTH / 2) * 4 + 3) as usize],
+                0
+            );
+        }
+    }
+
+    #[test]
+    fn vulkan_hw_rt_shader_compiles_and_fallback_hud_compositor_preserves_3d_center() {
+        let vk_slang = resolve_workspace_path("shaders/vulkan_hw_raytrace.slang");
+        let compiled = SlangCompiler::compile_vulkan_hw_rt_with_fallback(&vk_slang)
+            .expect("compile/validate Vulkan HW RT SPIR-V 1.6 shaders");
+        let (rt_w, dn_w, tm_w) = compiled.validate_all().expect("valid SPIR-V headers");
+        assert!(rt_w >= 500 && dn_w >= 200 && tm_w >= 100);
+
+        let base_rgba = [96_u8, 128, 160, 255]
+            .repeat((HUD_WIDTH * HUD_HEIGHT) as usize);
+        let base_frame = RenderedFrame::from_rgba8(
+            RhiBackendTrack::WindowsVulkan14,
+            HUD_WIDTH,
+            HUD_HEIGHT,
+            base_rgba,
+            [0_u8; 32],
+        );
+        let q = QingheMode::new(resolve_workspace_path(DEFAULT_SCENE_REL));
+        let hud_canvas = render_hud_canvas(&q.build_hud_state(
+            60,
+            Some("SMOKE-RT 1/2: RT:VK1.4-NV".to_owned()),
+            None,
+            true,
+            Some(hud::vulkan_rt_hud_badge(nomos_rhi::GpuVendorKind::Nvidia)),
+        ));
+        let composited = composite_hud_over_rgba8_fallback(
+            &base_frame,
+            &hud_canvas,
+            RhiBackendTrack::WindowsVulkan14,
+        );
+        assert_eq!(composited.track, RhiBackendTrack::WindowsVulkan14);
+        assert_ne!(composited.pixel_blake3, base_frame.pixel_blake3);
+        // Center pixel must remain untouched under the transparent HUD viewport
+        let center_idx = (((HUD_HEIGHT / 2) * HUD_WIDTH + (HUD_WIDTH / 2)) * 4) as usize;
+        assert_eq!(
+            &composited.rgba8[center_idx..center_idx + 4],
+            &[96_u8, 128, 160, 255]
+        );
+        // Top HUD bar pixel must be blended darker than the base color
+        let top_idx = (10 * HUD_WIDTH as usize + 16) * 4;
+        assert_ne!(
+            &composited.rgba8[top_idx..top_idx + 3],
+            &[96_u8, 128, 160]
         );
     }
 }

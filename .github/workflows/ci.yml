@@ -1,0 +1,162 @@
+name: Nomos Multi-Platform CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+env:
+  # NOTE: Never set RUSTFLAGS here — `.cargo/config.toml` enforces
+  # `-C llvm-args=-fp-contract=off` globally for L1 bit-exact determinism.
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: "1"
+
+jobs:
+  windows-x86_64:
+    name: Windows x86_64 (Native + WASM32 Parity, Doctor & Cook)
+    runs-on: windows-latest
+    timeout-minutes: 45
+    defaults:
+      run:
+        # Use Git Bash on Windows so `--` pass-through arguments in Cargo commands
+        # (`cargo clippy ... -- -D warnings`, `cargo run -p nomos_cli -- parity`)
+        # are never stripped by PowerShell argument parsing.
+        shell: bash
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable toolchain (wasm32 + clippy)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+          components: clippy
+
+      - name: Cache Cargo registry & build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Workspace unit & determinism tests
+        run: cargo test --workspace
+
+      - name: L1 Clippy lint gate (zero warnings)
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: WASM32 cross-compilation gate (13 kernel + 2 cartridge crates)
+        run: |
+          cargo check \
+            -p nomos_core \
+            -p nomos_ecs \
+            -p nomos_world_ir \
+            -p nomos_physics \
+            -p nomos_character \
+            -p nomos_net \
+            -p nomos_input \
+            -p nomos_ui \
+            -p nomos_audio \
+            -p nomos_nav \
+            -p nomos_anim \
+            -p nomos_sequencer \
+            -p nomos_save \
+            -p cartridge_tactical_stealth \
+            -p cartridge_fps_showcase \
+            --target wasm32-unknown-unknown
+
+      - name: Build WASM32 parity guest
+        run: cargo build -p wasm_parity_guest --target wasm32-unknown-unknown
+
+      - name: Verify 1,000-tick Windows x86_64 == WASM32 == macOS ARM64 BLAKE3 parity
+        run: |
+          set -euo pipefail
+          parity_log="${RUNNER_TEMP}/windows_parity.log"
+          cargo run -p nomos_cli -- parity | tee "${parity_log}"
+          if ! grep -q "46a045403b2a0132" "${parity_log}"; then
+            echo "::error::Cross-architecture golden BLAKE3 prefix 46a045403b2a0132 not found in Windows x86_64 parity output!"
+            exit 1
+          fi
+          {
+            echo "### Windows x86_64 L1 Parity"
+            echo "- Verified 1,000-tick **Windows x86_64 Native == WASM32 == macOS ARM64** golden BLAKE3 prefix \`46a045403b2a0132...\`."
+          } >> "${GITHUB_STEP_SUMMARY}"
+
+      - name: Engine self-diagnostic CLI verification (doctor)
+        run: cargo run -p nomos_cli -- doctor
+
+      - name: Distill <25 MiB WebGPU bundle (cook)
+        run: cargo run -p nomos_cli -- cook
+
+  macos-arm64:
+    name: macOS ARM64 (Native + WASM32 Parity & Doctor)
+    runs-on: macos-15
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable toolchain (wasm32 + clippy)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+          components: clippy
+
+      - name: Cache Cargo registry & build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Workspace unit & determinism tests
+        run: cargo test --workspace
+
+      - name: L1 Clippy lint gate (zero warnings)
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: WASM32 cross-compilation gate (13 kernel + 2 cartridge crates)
+        run: |
+          cargo check \
+            -p nomos_core \
+            -p nomos_ecs \
+            -p nomos_world_ir \
+            -p nomos_physics \
+            -p nomos_character \
+            -p nomos_net \
+            -p nomos_input \
+            -p nomos_ui \
+            -p nomos_audio \
+            -p nomos_nav \
+            -p nomos_anim \
+            -p nomos_sequencer \
+            -p nomos_save \
+            -p cartridge_tactical_stealth \
+            -p cartridge_fps_showcase \
+            --target wasm32-unknown-unknown
+
+      - name: Build WASM32 parity guest
+        run: cargo build -p wasm_parity_guest --target wasm32-unknown-unknown
+
+      - name: Verify 1,000-tick macOS ARM64 == WASM32 == Windows x86_64 BLAKE3 parity
+        run: |
+          set -euo pipefail
+          parity_log="${RUNNER_TEMP}/macos_parity.log"
+          cargo run -p nomos_cli -- parity | tee "${parity_log}"
+          if ! grep -q "46a045403b2a0132" "${parity_log}"; then
+            echo "::error::Cross-architecture golden BLAKE3 prefix 46a045403b2a0132 not found in macOS ARM64 parity output!"
+            exit 1
+          fi
+          {
+            echo "### macOS ARM64 L1 Parity"
+            echo "- Verified 1,000-tick **macOS ARM64 Native == WASM32 == Windows x86_64** golden BLAKE3 prefix \`46a045403b2a0132...\`."
+          } >> "${GITHUB_STEP_SUMMARY}"
+
+      - name: Engine self-diagnostic CLI verification (doctor)
+        run: cargo run -p nomos_cli -- doctor
