@@ -1,0 +1,87 @@
+(
+    schema_version: 1,
+    timeline_id: "qinghe_1122_m01_intro_night_raid",
+    tick_rate_hz: 20,
+    total_ticks: 160,
+    tracks: [
+        (
+            track_name: "camera_director",
+            clips: [
+                (
+                    start_tick: 0,
+                    end_tick: 60,
+                    payload: CameraRigSwitch(camera_id: "cam_qinghe_establishing_high"),
+                ),
+                (
+                    start_tick: 60,
+                    end_tick: 115,
+                    payload: CameraRigSwitch(camera_id: "cam_watchtower_lantern_pan"),
+                ),
+                (
+                    start_tick: 115,
+                    end_tick: 160,
+                    payload: CameraRigSwitch(camera_id: "cam_vanguard_tactical_topdown"),
+                ),
+            ],
+        ),
+        (
+            track_name: "actor_choreography",
+            clips: [
+                (
+                    start_tick: 0,
+                    end_tick: 90,
+                    payload: AnimationState(
+                        target_entity: "watchtower_archer",
+                        clip_uri: "cas://qinghe_1122/anim/jin_archer_overwatch_idle",
+                    ),
+                ),
+                (
+                    start_tick: 80,
+                    end_tick: 160,
+                    payload: AnimationState(
+                        target_entity: "vanguard_scout",
+                        clip_uri: "cas://qinghe_1122/anim/scout_crouch_ready",
+                    ),
+                ),
+            ],
+        ),
+        (
+            track_name: "audio_cues",
+            clips: [
+                (
+                    start_tick: 0,
+                    end_tick: 160,
+                    payload: AudioEvent(cue_id: "amb_qinghe_autumn_night_wind"),
+                ),
+                (
+                    start_tick: 30,
+                    end_tick: 55,
+                    payload: AudioEvent(cue_id: "foley_jin_watch_bell_third_watch"),
+                ),
+            ],
+        ),
+        (
+            track_name: "dialogue_briefing",
+            clips: [
+                (
+                    start_tick: 20,
+                    end_tick: 85,
+                    payload: DialogueLine(
+                        speaker_id: "vanguard_scout",
+                        localization_key: "m01_intro_01_observe_interlock",
+                        subtitle_zh: "东楼弩手与驿门金兵互为掎角，切忌直冲中庭。",
+                    ),
+                ),
+                (
+                    start_tick: 90,
+                    end_tick: 150,
+                    payload: DialogueLine(
+                        speaker_id: "vanguard_scout",
+                        localization_key: "m01_intro_02_conserve_ammo",
+                        subtitle_zh: "现代步枪弹药打一发少一发——借西墙暗影潜近清河驿门。",
+                    ),
+                ),
+            ],
+        ),
+    ],
+)

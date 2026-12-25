@@ -10,6 +10,10 @@ description = "Nomos universal character controller (KCC) and multi-perspective 
 workspace = true
 
 [dependencies]
+blake3.workspace = true
+glam.workspace = true
 nomos_core.workspace = true
 nomos_physics.workspace = true
+oxijolt.workspace = true
 serde.workspace = true
+thiserror.workspace = true

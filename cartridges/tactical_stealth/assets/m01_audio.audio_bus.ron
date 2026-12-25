@@ -1,0 +1,65 @@
+(
+    schema_version: 1,
+    mix_id: "qinghe_1122_m01_night_raid_mix",
+    sample_rate_hz: 48000,
+    acoustic_occlusion_enabled: true,
+    doorway_diffraction_max_permille: 650,
+    buses: [
+        (
+            channel: "Master",
+            parent: None,
+            gain_permille: 1000,
+            lowpass_hz: 20000,
+            spatial_occlusion_weight_permille: 0,
+        ),
+        (
+            channel: "TacticalFootstepsAndFoley",
+            parent: Some("Master"),
+            gain_permille: 880,
+            lowpass_hz: 16000,
+            spatial_occlusion_weight_permille: 900,
+        ),
+        (
+            channel: "WeaponBallistics",
+            parent: Some("Master"),
+            gain_permille: 950,
+            lowpass_hz: 18500,
+            spatial_occlusion_weight_permille: 850,
+        ),
+        (
+            channel: "DialogueVoice",
+            parent: Some("Master"),
+            gain_permille: 920,
+            lowpass_hz: 12000,
+            spatial_occlusion_weight_permille: 600,
+        ),
+        (
+            channel: "AmbientEnvironment",
+            parent: Some("Master"),
+            gain_permille: 520,
+            lowpass_hz: 9500,
+            spatial_occlusion_weight_permille: 450,
+        ),
+        (
+            channel: "MusicScore",
+            parent: Some("Master"),
+            gain_permille: 420,
+            lowpass_hz: 14000,
+            spatial_occlusion_weight_permille: 0,
+        ),
+    ],
+    ducking_rules: [
+        (
+            trigger_channel: "WeaponBallistics",
+            target_channel: "AmbientEnvironment",
+            attenuation_permille: 450,
+            release_ms: 650,
+        ),
+        (
+            trigger_channel: "DialogueVoice",
+            target_channel: "MusicScore",
+            attenuation_permille: 350,
+            release_ms: 400,
+        ),
+    ],
+)

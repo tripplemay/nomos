@@ -10,4 +10,9 @@ description = "Nomos formal game UI contract: taffy Flexbox/Grid (.ui.ron), incr
 workspace = true
 
 [dependencies]
+blake3.workspace = true
+nomos_core.workspace = true
+ron.workspace = true
 serde.workspace = true
+taffy.workspace = true
+thiserror.workspace = true

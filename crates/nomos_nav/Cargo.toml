@@ -10,5 +10,9 @@ description = "Nomos deterministic navigation & <15ms runtime Curtain-Buffer poi
 workspace = true
 
 [dependencies]
+blake3.workspace = true
+glam.workspace = true
 nomos_core.workspace = true
+nomos_world_ir.workspace = true
 serde.workspace = true
+thiserror.workspace = true

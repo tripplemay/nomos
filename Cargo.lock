@@ -204,10 +204,15 @@ checksum = "776dfebd015e2d8732c684a2c71003674ccb49457b539b9e82151ba38e96dd7c"
 name = "cartridge_tactical_stealth"
 version = "0.1.0"
 dependencies = [
+ "blake3",
  "bytemuck",
+ "glam",
  "nomos_core",
  "nomos_ecs",
+ "nomos_input",
+ "nomos_rhi",
  "nomos_world_ir",
+ "ron",
  "serde",
  "thiserror",
 ]
@@ -1077,25 +1082,38 @@ dependencies = [
 name = "nomos_anim"
 version = "0.1.0"
 dependencies = [
+ "blake3",
+ "glam",
  "nomos_core",
+ "ron",
  "serde",
+ "thiserror",
 ]
 
 [[package]]
 name = "nomos_audio"
 version = "0.1.0"
 dependencies = [
+ "blake3",
+ "glam",
  "nomos_core",
+ "nomos_physics",
+ "ron",
  "serde",
+ "thiserror",
 ]
 
 [[package]]
 name = "nomos_character"
 version = "0.1.0"
 dependencies = [
+ "blake3",
+ "glam",
  "nomos_core",
  "nomos_physics",
+ "oxijolt",
  "serde",
+ "thiserror",
 ]
 
 [[package]]
@@ -1149,9 +1167,13 @@ dependencies = [
 name = "nomos_input"
 version = "0.1.0"
 dependencies = [
+ "blake3",
  "bytemuck",
  "nomos_core",
+ "nomos_ecs",
+ "ron",
  "serde",
+ "thiserror",
 ]
 
 [[package]]
@@ -1174,8 +1196,12 @@ dependencies = [
 name = "nomos_nav"
 version = "0.1.0"
 dependencies = [
+ "blake3",
+ "glam",
  "nomos_core",
+ "nomos_world_ir",
  "serde",
+ "thiserror",
 ]
 
 [[package]]
@@ -1236,15 +1262,23 @@ dependencies = [
 name = "nomos_sequencer"
 version = "0.1.0"
 dependencies = [
+ "blake3",
  "nomos_core",
+ "ron",
  "serde",
+ "thiserror",
 ]
 
 [[package]]
 name = "nomos_ui"
 version = "0.1.0"
 dependencies = [
+ "blake3",
+ "nomos_core",
+ "ron",
  "serde",
+ "taffy",
+ "thiserror",
 ]
 
 [[package]]
@@ -1920,6 +1954,18 @@ dependencies = [
  "proc-macro2",
  "quote",
  "unicode-ident",
+]
+
+[[package]]
+name = "taffy"
+version = "0.17.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "53d148f24fdaab91dc43a46c92c0f7e5723ed36d5a6b1f3c7bda93203420a574"
+dependencies = [
+ "rustc-hash 2.1.5",
+ "serde",
+ "slotmap",
+ "smallvec",
 ]
 
 [[package]]

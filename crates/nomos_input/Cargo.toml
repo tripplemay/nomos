@@ -10,6 +10,10 @@ description = "Nomos deterministic quantized input contract (.input.ron) with 12
 workspace = true
 
 [dependencies]
+blake3.workspace = true
 bytemuck.workspace = true
 nomos_core.workspace = true
+nomos_ecs.workspace = true
+ron.workspace = true
 serde.workspace = true
+thiserror.workspace = true

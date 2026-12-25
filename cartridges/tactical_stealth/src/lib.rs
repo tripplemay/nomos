@@ -10,6 +10,16 @@
 //! 2. **L2 Domain Conservation Contract**: Modern breach-loaded firearm ammunition brought into
 //!    1122 AD obeys strict monotonic non-increasing depletion (`current + expended == initial_cap`).
 //! 3. Quaternion-free `SceneIrDocument` construction & deterministic `SimWorld` -> `PresentationWorld` sync.
+//! 4. Tactical [`vision`] Vision-Interlock Graph & zero-light-leak roof cutaway masks.
+//! 5. Offline 4D Space-Time A* anti-cheese solvability verification ([`verifier_4d`]).
+//! 6. L2 64x deterministic human-error Monte Carlo difficulty grading ([`monte_carlo`]).
+//! 7. Playable Mission 01 `QuantizedInputFrame` replay simulation loop ([`mission`]).
+
+pub mod assets;
+pub mod mission;
+pub mod monte_carlo;
+pub mod verifier_4d;
+pub mod vision;
 
 use std::collections::BTreeMap;
 

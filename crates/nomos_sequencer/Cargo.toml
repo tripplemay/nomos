@@ -10,5 +10,8 @@ description = "Nomos deterministic multi-track cutscene and narrative timeline s
 workspace = true
 
 [dependencies]
+blake3.workspace = true
 nomos_core.workspace = true
+ron.workspace = true
 serde.workspace = true
+thiserror.workspace = true
