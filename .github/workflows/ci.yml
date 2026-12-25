@@ -96,7 +96,7 @@ jobs:
 
   macos-arm64:
     name: macOS ARM64 (Native + WASM32 Parity & Doctor)
-    runs-on: macos-14
+    runs-on: macos-latest
     timeout-minutes: 45
     defaults:
       run:

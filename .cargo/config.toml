@@ -6,3 +6,11 @@
 
 [target.'cfg(all())']
 rustflags = ["-C", "llvm-args=-fp-contract=off"]
+
+# Match macOS/Linux 8 MiB main-thread stack on Windows MSVC (default is 1 MiB, which overflows
+# unoptimized debug frames in oxijolt/wasmtime during `nomos.exe parity` / `doctor`).
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "link-arg=/STACK:8388608"]
+
+[target.aarch64-pc-windows-msvc]
+rustflags = ["-C", "link-arg=/STACK:8388608"]
