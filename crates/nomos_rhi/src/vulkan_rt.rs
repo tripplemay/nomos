@@ -924,15 +924,21 @@ mod native_vulkan {
         let mut clas_props = VkPhysicalDeviceClusterAccelerationStructurePropertiesNV::default();
         if has_clas_ext {
             let mut clas_feat = VkPhysicalDeviceClusterAccelerationStructureFeaturesNV::default();
-            let mut f2 = vk::PhysicalDeviceFeatures2::default();
-            f2.p_next = (&mut clas_feat as *mut VkPhysicalDeviceClusterAccelerationStructureFeaturesNV).cast();
+            let mut f2 = vk::PhysicalDeviceFeatures2 {
+                p_next: (&mut clas_feat
+                    as *mut VkPhysicalDeviceClusterAccelerationStructureFeaturesNV)
+                    .cast(),
+                ..Default::default()
+            };
             // SAFETY: Extension `VK_NV_cluster_acceleration_structure` is advertised by `pdev`.
             unsafe { instance.get_physical_device_features2(pdev, &mut f2) };
             if clas_feat.cluster_acceleration_structure != 0 {
-                let mut p2 = vk::PhysicalDeviceProperties2::default();
-                p2.p_next = (&mut clas_props
-                    as *mut VkPhysicalDeviceClusterAccelerationStructurePropertiesNV)
-                    .cast();
+                let mut p2 = vk::PhysicalDeviceProperties2 {
+                    p_next: (&mut clas_props
+                        as *mut VkPhysicalDeviceClusterAccelerationStructurePropertiesNV)
+                        .cast(),
+                    ..Default::default()
+                };
                 // SAFETY: Extension `VK_NV_cluster_acceleration_structure` is advertised by `pdev`.
                 unsafe { instance.get_physical_device_properties2(pdev, &mut p2) };
                 enable_clas = true;
