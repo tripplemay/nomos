@@ -47,7 +47,7 @@
 | 14 | **`nomos_nav`** | `crates/nomos_nav` | 运行支柱 | 必过 | 确定性体素导航网格、`DynamicTileCache`（`<2ms` 动态障碍）、人群避障及 `<15ms` 页式 CoW 走廊连通性验毒沙箱。 |
 | 15 | **`nomos_save`** | `crates/nomos_save` | 运行支柱 | 必过 | `StreamingChunkManager` 防坠落 `PhysicsReadinessGate`、`SaveMigrationRegistry`（BLAKE3 校验 + `v1 -> v3` 链式迁移）与 `TimeTravelRecorder` 比特级时间旅行调试器。 |
 | 16 | **`nomos_mcp`** | `crates/nomos_mcp` | AI 视觉接地 | Host | 4 合 1 `3D-SoM`（`inspect_scene`）、`UI-SoM`（`inspect_ui`）、空格暂停射线框选锚点桥与 3 阶段无头审片室 `StudioQcGate`（`studio_qc_turntable.png`）。 |
-| 17 | **`nomos_cli`** | `crates/nomos_cli` | 统一 CLI | Host | 二进制 `nomos`：整合 `doctor`（12 项自检）、`info`、`resolve`、`parity`、`dev`、`inspect`、`play`（原生 Metal 交互沙盒）、`cook`、`serve`（本地 WebGPU 静态服务器）、`qc`、`net-range`。 |
+| 17 | **`nomos_cli`** | `crates/nomos_cli` | 统一 CLI | Host | 二进制 `nomos`：整合 `doctor`（13 项自检）、`info`、`resolve`、`parity`、`dev`、`inspect`、`play`（原生 Metal 交互沙盒，支持 `--rt` / `T` 实时光追切换）、`rt-probe`（Metal 4 硬件光追 + MetalFX 诊断）、`cook`、`serve`（本地 WebGPU 静态服务器）、`qc`、`net-range`。 |
 | C1 | **`cartridge_tactical_stealth`** | `cartridges/tactical_stealth` | 标杆卡带 #1 | 必过 | 《清河寨：1122》：宋代清河驿夜袭关系空间场景、视野互锁图、屋顶剖面双掩码、L2 弹药守恒律与 64x 蒙特卡洛关卡定级。 |
 | C2 | **`cartridge_fps_showcase`** | `cartridges/fps_showcase` | 标杆卡带 #2 | 必过 | 跨视角通用性切片：5,000km LWC 10cm 贴脸枪械检视（`asset_spec.ron`）、52 表情 `.timeline.ron` 对话过场、四足战马奔跑（`MotionMatching` + KCC + 弹簧臂 + 表现域 `SpringBoneChain`）与 `.ui.ron` HUD。 |
 
@@ -59,13 +59,14 @@
 
 | 命令 | 用法与默认参数 | 核心功能与输出产物 |
 | :--- | :--- | :--- |
-| **`nomos doctor`** | `cargo run -p nomos_cli -- doctor` | 执行全部 **12/12** 引擎微内核确定性、物理回滚、双轨渲染、WASM SoA、3D-SoM、RayQuery GI/Vulkan 1.4/2DGS/NTC、WebGPU `<25MB` 蒸馏、弱网/CaMeL AI、流式门禁/存档 v1->v3/时间旅行/Studio QC 自检。 |
+| **`nomos doctor`** | `cargo run -p nomos_cli -- doctor` | 执行全部 **13/13** 引擎微内核确定性、物理回滚、双轨渲染、WASM SoA、3D-SoM、RayQuery GI/Vulkan 1.4/2DGS/NTC、WebGPU `<25MB` 蒸馏、弱网/CaMeL AI、流式门禁/存档 v1->v3/时间旅行/Studio QC 与 **Apple Metal 4 硬件光追 (BLAS/TLAS) & MetalFX** 全栈自检。 |
 | **`nomos info`** | `cargo run -p nomos_cli -- info` | 输出 Nomos v2.0 架构版本、微米坐标定律、双域防火墙、三端图形契约、Phase 5 增益插件与 17 微内核拓扑清单。 |
 | **`nomos resolve`** | `cargo run -p nomos_cli -- resolve <scene_dir>` | 对目录式 `.ron` 场景执行关系空间约束确定性求解，写出并哈希校验 `scene.resolved.ron`。 |
 | **`nomos parity`** | `cargo run -p nomos_cli -- parity [--wasm <p>] [--seed <n>]` | 运行 1,000-Tick Native ARM64 vs `wasm32`（Wasmtime Cranelift）双端物理+ECS BLAKE3 状态树逐比特对拍。 |
 | **`nomos dev`** | `cargo run -p nomos_cli -- dev [--once \| --smoke-hot-reload]` | 启动 `<500ms` 实时 `.slang` / `.ron` 热重载 Metal + WebGPU 双轨渲染预览循环及自动化热更冒烟校验。 |
 | **`nomos inspect`** | `cargo run -p nomos_cli -- inspect [--scene <dir>] [--out <dir>] [--size <WxH>]` | 生成 4 合 1 `3D-SoM` 诊断拼图（默认 `target/nomos_preview/som/som_4in1_panel.png`）与 `spatial_hypergraph.json`。 |
-| **`nomos play`** | `cargo run -p nomos_cli -- play [--scene <dir>] [--size <WxH>] [--smoke-window] [--capture-dir <dir>]` | 启动原生 macOS Metal 通用零品类交互沙盒窗口：支持任意已求解 `.ron` 场景、`oxijolt` `CharacterVirtual` KCC、4 类通用相机（含越肩 Jolt 弹簧臂防穿墙）、屋顶剖面无漏光、空格暂停 3D-SoM 射线锚点与 `<500ms` `.ron`/`.slang` 在线热重载。 |
+| **`nomos play`** | `cargo run -p nomos_cli -- play [--scene <dir>] [--size <WxH>] [--rt] [--smoke-window] [--capture-dir <dir>]` | 启动原生 macOS Metal 通用零品类交互沙盒窗口：支持任意已求解 `.ron` 场景、`oxijolt` `CharacterVirtual` KCC、4 类通用相机（含越肩 Jolt 弹簧臂防穿墙）、`--rt`/`T` 实时切换 Apple Metal 4 硬件光追 + MetalFX、屋顶剖面无漏光（硬件 TLAS BVH）、空格暂停 3D-SoM 射线锚点与 `<500ms` `.ron`/`.slang` 在线热重载。 |
+| **`nomos rt-probe`** | `cargo run -p nomos_cli -- rt-probe [--scene <dir>] [--out <dir>] [--size <WxH>] [--frames <N>]` | 在 Apple Silicon GPU 上运行原生 Metal 4 硬件光追（`MTLAccelerationStructure` BLAS/TLAS + Slang `RayQuery`）与真实 `MTLFXTemporalDenoisedScaler` 时域降噪探针，输出 `rt_noisy_1spp.png`、`rt_metalfx_denoised.png`、`rt_cutaway_zero_leak.png` 及硬件方差/漏光实测遥测。 |
 | **`nomos cook`** | `cargo run -p nomos_cli -- cook [--scene <dir>] [--out <dir>] [--wasm <path>]` | 运行同源 WebGPU `<25 MiB` 蒸馏管线（默认输出 `target/nomos_web_dist/`：`index.html`、`nomos_webgpu.js`、`pbr_basic.wgsl`、`scene.json`、`scene.resolved.ron`、`probes.sh.bin`、`meshlets.bin`、`atlas.ktx2`、`manifest.json` 及按优先级自动挂载的 `wasm_web_guest.wasm` / `wasm_parity_guest.wasm`），打印逐文件字节占比与 `bundle_blake3`。 |
 | **`nomos serve`** | `cargo run -p nomos_cli -- serve [--dir <dir>] [--host <addr>] [--port <port>] [--open]` | 启动纯 Rust 零 `unsafe` 本地静态 WebGPU 服务器（默认 `http://127.0.0.1:8080/` 服务 `target/nomos_web_dist`），自动输出 `application/wasm` MIME 与 `COOP`/`COEP` 响应头，支持 Chrome/Safari 并行拉取及 `--open` 一键打开浏览器。 |
 | **`nomos qc`** | `cargo run -p nomos_cli -- qc [--out <dir>]` | 运行 3 阶段无头审片室 `StudioQcGate` 自测，输出 Stage 1 水密/微米/Socket、Stage 2 8 相机极端姿态拉伸、Stage 3 3 光照掠射角 PBR 与 `target/nomos_preview/studio_qc/studio_qc_turntable.png`。 |
@@ -111,13 +112,53 @@ cargo run -p nomos_cli -- play --smoke-window [--capture-dir target/nomos_previe
 | **`C`** | 通用 | 切换蹲伏潜行姿态（降低角色轮廓高度与移动速度） |
 | **`E`** | `nomos_player` / 自由飞行 | 《清河寨》：`<= 2.2m` 静默近战制服（消耗 `0` 弹药）；自由飞行模式：上升（`Q` 下降） |
 | **`F`（与 `G` / `Tab` / `H`）** | `nomos_player` | 《清河寨》：`F` 发射消音步枪（严格守恒 L2 弹药并绘制弹道曳光）、`H` 重置任务；FPS 切片：`F`/`G` 拉动枪械拉机柄（`0..78mm`）、`Tab` 切换枪械检视与四足战马奔跑 |
-| **`R`** | 通用 | 实时切换**屋顶剖面无漏光模式（`ROOF_CUTAWAY_NO_LEAK`）**，隐藏屋顶层并将高建筑剖切至 `2.6m` 琥珀色剖面边沿 |
+| **`R`** | 通用 | 实时切换**屋顶剖面无漏光模式（`ROOF_CUTAWAY_NO_LEAK`）**，隐藏屋顶层并将高建筑剖切至 `2.6m` 琥珀色剖面边沿；在硬件光追模式下自动注入硬件 TLAS `0b10` 屋顶遮挡体确保室内零漏光 |
+| **`T`** | 通用（macOS） | 实时切换 **Raster PBR** 与 **Apple Metal 4 硬件光追 + `MTLFXTemporalDenoisedScaler`（`RT:METAL-HW+FX`）**，切换时自动重置时域历史缓冲 |
 | **`1` / `2` / `3` / `4`** | 通用 | 即时切换全部 4 类通用相机：`1` 战术俯仰、`2` 越肩第三人称（含 Jolt 弹簧臂防穿墙）、`3` 第一人称（`5cm` 近裁剪面）、`4` 自由飞行 |
 | **右键拖拽 / 方向键 / 滚轮（`=`/`-`）** | 通用 | 旋转相机偏航与俯仰角、平滑缩放战术/越肩臂长距离 |
 | **`Space` + 左键点击** | 通用 | **暂停仿真并进入 Director `3D-SoM` 射线框选模式**：左键点击任意 3D 实体即金色高亮 + 悬浮棱标，并写入 `target/nomos_preview/director_anchor.json` |
 | **`I`** | 通用 | 运行期一键捕获当前视角 4 合 1 `3D-SoM` 诊断包至 `target/nomos_preview/som/` |
 | **`F12`** | 通用 | 保存当前 3D + HUD 合成帧 PNG 截图 |
 | **`Esc`** | 通用 | 干净退出原生交互窗口 |
+
+---
+
+## Direction B — Apple Metal 4 Hardware Ray Tracing & MetalFX Denoiser
+
+在 macOS Apple Silicon（如 Apple M4）上，Nomos 通过 `shaders/metal_hw_raytrace.slang` + `crates/nomos_rhi/src/metal_rt.rs` 打通了**零动态 SBT 的 Compute + Inline `RayQuery` 硬件光追闭环**：构建真实 `MTLAccelerationStructure`（`BLAS` + `TLAS` 实例掩码），单 Pass 产出软日光阴影、1-Bounce 间接 GI 与镜面反射 9-Buffer G-Buffer，并直连原生 Apple **`MTLFXTemporalDenoisedScaler`** 时域降噪与硬件 BVH `ROOF_CUTAWAY_NO_LEAK`（`0b10`）无漏光屋顶剖面。
+
+### 1. 硬件光追与 MetalFX 诊断 CLI：`nomos rt-probe`
+
+```bash
+# 默认在《清河寨：1122》场景运行 8 帧 640x360 时域累积 + 封闭房间硬件 BVH 零漏光对比
+cargo run -p nomos_cli -- rt-probe
+cargo run -p nomos_cli -- rt-probe --scene cartridges/tactical_stealth/scenes/m01_qinghe_relay --out target/nomos_preview/metal_rt --size 640x360 --frames 8
+```
+
+- 默认输出 3 张原生 GPU 实测对比 PNG 至 `target/nomos_preview/metal_rt/`：
+  1. **`rt_noisy_1spp.png`**：1-spp 硬件 `RayQuery` 原始未降噪辐射度（ACES 色调映射）；
+  2. **`rt_metalfx_denoised.png`**：经真实 Apple `MTLFXTemporalDenoisedScaler` 时域累积降噪后的成片；
+  3. **`rt_cutaway_zero_leak.png`**：封闭房间在硬件 Metal TLAS 中挂载 `ROOF_CUTAWAY_NO_LEAK`（`0b10`）屋顶 vs 无屋顶的左右对比图与室内地面亮度比实证。
+- 同步打印结构化硬件遥测：GPU 设备名、`supportsRaytracing`、`supportsMetalFXTemporalDenoiser`、`supportsMetal4FX`、激活的 `MetalFxDenoiserMode`、`TLAS` 实例数与 `BLAS` 数、3×3 局部亮度方差降噪幅度（`noisy -> denoised` 及 `%` 降幅）以及屋顶剖面遮光率。
+
+### 2. 原生实窗实时 `T` 热键、`--rt` 启动与 `--smoke-rt` 验收
+
+```bash
+# 完整可玩卡带窗口（nomos-player）：直接以硬件光追 + MetalFX 启动，或在运行期按 T 键实时切换
+cargo run -p nomos_player -- --rt
+# 实窗硬件光追自动化冒烟验收（输出 05_qinghe_metal_hw_rt_metalfx.png 与 06_qinghe_metal_hw_rt_cutaway.png）
+cargo run -p nomos_player -- --smoke-rt
+
+# 通用零品类交互沙盒（nomos play）：同样支持 --rt 启动与运行期 T 键切换（顶栏显示 RT:METAL-HW+FX，底栏显示 T:RT-GI）
+cargo run -p nomos_cli -- play --rt
+```
+
+- 开启屋顶剖面（`R` 键）时，`nomos_player` 与 `nomos play` 均会自动将隐藏屋顶层与 `2.6m` 以上剖切体作为 `MetalRtCutawayRoof`（`GeometryVisibilityMask::ROOF_CUTAWAY_NO_LEAK = 0b10`）注入 Metal 硬件 TLAS：主相机射线（`0b01`）无障碍透视室内，而日光阴影与 1-Bounce GI 射线（`0b02`）仍被真实屋顶 BVH 遮挡，彻底消除室内漏光。
+- 经 `WindowSurfaceBackend::present_rgba8_with_hud` 全屏上屏并叠加 GPU Alpha 合成 2D HUD。
+
+### 3. `13/13` `nomos doctor` 全栈自检升级
+
+- `cargo run -p nomos_cli -- doctor` 现已升级为 **13/13** 项确定性与硬件自检；新增 **Check 13 (`Apple Metal 4 HW RT (BLAS/TLAS) & MetalFX`)** 在 macOS 上自动编译 `shaders/metal_hw_raytrace.slang`、初始化 `MetalRayTracingBackend`、渲染 4 帧 `160x90` 探针场景并硬校验 `supportsRaytracing`、`supportsMetalFXTemporalDenoiser`、`tlas_instance_count >= 2`、`non_background_pixels > 1_000` 与 `denoised_luma_variance <= noisy_luma_variance`。
 
 ---
 
@@ -201,8 +242,11 @@ cargo build -p wasm_parity_guest --target wasm32-unknown-unknown
 ### 3. 全量 CLI 端到端交付验收
 
 ```bash
-# 12/12 微内核全栈确定性自检
+# 13/13 微内核全栈确定性与 Apple Metal 4 HW RT/MetalFX 自检
 cargo run -p nomos_cli -- doctor
+
+# Apple Metal 4 硬件光追 (BLAS/TLAS) + MetalFX 降噪与零漏光剖面诊断探针
+cargo run -p nomos_cli -- rt-probe
 
 # 1,000-Tick Native ARM64 vs WASM32 BLAKE3 比特级一致对拍
 cargo run -p nomos_cli -- parity
@@ -226,9 +270,10 @@ cargo run -p nomos_cli -- qc
 # 120ms/3% 弱网双人联机靶场 + DeepMind CaMeL 运行期 AI 导演安全审计
 cargo run -p nomos_cli -- net-range
 
-# macOS 原生 Metal 实窗自动化冒烟验收（通用沙盒 + 可玩卡带窗口）
+# macOS 原生 Metal 实窗自动化冒烟验收（通用沙盒 + 可玩卡带光栅/硬件光追双模式）
 cargo run -p nomos_cli -- play --smoke-window
 cargo run -p nomos_player -- --smoke-window
+cargo run -p nomos_player -- --smoke-rt
 ```
 
 ---

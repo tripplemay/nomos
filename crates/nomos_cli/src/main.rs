@@ -8,6 +8,7 @@ mod commands;
 mod dev;
 mod doctor_ext;
 mod play;
+mod rt_probe;
 mod serve;
 
 use std::collections::BTreeMap;
@@ -89,6 +90,7 @@ fn main() -> ExitCode {
         "parity" => run_parity(&args[1..]),
         "inspect" => run_inspect(&args[1..]),
         "play" => play::run_play(&args[1..]),
+        "rt-probe" => rt_probe::run_rt_probe(&args[1..]),
         "dev" => dev::run_dev(&args[1..]),
         "cook" => commands::run_cook(&args[1..]),
         "serve" => serve::run_serve(&args[1..]),
@@ -113,14 +115,16 @@ fn print_help() {
     println!("  nomos <SUBCOMMAND> [OPTIONS]");
     println!();
     println!("SUBCOMMANDS:");
-    println!("  doctor                       Run all 12 spatial, firewall, RHI, WebGPU, Net, CaMeL, Save & QC checks");
+    println!("  doctor                       Run all 13 spatial, firewall, RHI, Metal 4 HW RT/MetalFX, WebGPU, Net, CaMeL, Save & QC checks");
     println!("  info                         Print architecture version, coordinate laws & 17-crate topology");
     println!("  resolve <scene_dir>          Resolve directory-based .ron scene into scene.resolved.ron");
     println!("  parity [--wasm <p>] [--seed <n>]  Verify 1,000-tick Native ARM64 vs WASM32 BLAKE3 parity");
     println!("  inspect [--scene <dir>] [--out <dir>] [--size <WxH>]");
     println!("                               Render 4-in-1 3D-SoM diagnostic panels & spatial_hypergraph.json");
-    println!("  play [--scene <dir>] [--size <WxH>] [--smoke-window] [--capture-dir <dir>]");
-    println!("                               Launch native macOS Metal interactive sandbox (KCC + 4 cams + Cutaway + 3D-SoM)");
+    println!("  play [--scene <dir>] [--size <WxH>] [--rt] [--smoke-window] [--capture-dir <dir>]");
+    println!("                               Launch native macOS Metal interactive sandbox (KCC + 4 cams + Cutaway + HW RT + 3D-SoM)");
+    println!("  rt-probe [--scene <dir>] [--out <dir>] [--size <WxH>] [--frames <N>]");
+    println!("                               Run Apple Metal 4 HW RT (BLAS/TLAS) + MetalFX denoiser & zero-leak cutaway probe");
     println!("  dev [--once|--smoke-hot-reload]  Live <500ms Slang/RON hot-reload Metal & WebGPU loop");
     println!("  cook [--scene <dir>] [--out <dir>] [--wasm <path>]");
     println!("                               Distill scene into <25 MiB instant-play WebGPU bundle");
@@ -546,6 +550,7 @@ fn run_doctor() -> ExitCode {
         doctor_ext::check_webgpu_distiller_and_meshlets(),
         doctor_ext::check_weak_net_anti_wallhack_and_camel(),
         doctor_ext::check_streaming_save_v3_timetravel_and_studio_qc(),
+        doctor_ext::check_apple_metal_hw_rt_and_metalfx(),
     ];
 
     let mut passed_count = 0usize;
@@ -1263,8 +1268,9 @@ mod tests {
             doctor_ext::check_webgpu_distiller_and_meshlets(),
             doctor_ext::check_weak_net_anti_wallhack_and_camel(),
             doctor_ext::check_streaming_save_v3_timetravel_and_studio_qc(),
+            doctor_ext::check_apple_metal_hw_rt_and_metalfx(),
         ];
-        assert_eq!(checks.len(), 12);
+        assert_eq!(checks.len(), 13);
         for item in &checks {
             assert!(
                 item.passed,

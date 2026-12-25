@@ -21,10 +21,13 @@ use nomos_core::{math::DetMath, WorldPos, MICROMETERS_PER_METER};
 use nomos_ecs::SimTransform;
 use nomos_input::QuantizedInputFrame;
 use nomos_mcp::{raycast_select_entity, DirectorSpatialAnchor};
-use nomos_rhi::{DrawUniforms, SceneCameraView, SceneRenderSnapshot, VertexData};
+use nomos_rhi::{
+    DrawUniforms, GeometryVisibilityMask, MetalRtCutawayRoof, SceneCameraView,
+    SceneRenderSnapshot, VertexData,
+};
 use nomos_world_ir::{
-    resolve_scene_directory, BoundsUm, PrefabColliderSpec, PrefabRef, ResolvedEntityRecord,
-    ResolvedSceneLockfile,
+    resolve_scene_directory, BoundsUm, IrValue, PrefabColliderSpec, PrefabRef,
+    ResolvedEntityRecord, ResolvedSceneLockfile,
 };
 
 use crate::camera::{CameraRigMode, QingheCameraController};
@@ -525,12 +528,78 @@ impl QingheMode {
         (snap, cam)
     }
 
+    /// Computes hardware BVH `ROOF_CUTAWAY_NO_LEAK` (`mask = 0x02`) roof slabs in camera-relative
+    /// coordinates for every removed architectural upper story (`relay_gatehouse`,
+    /// `watchtower_east`, `perimeter_wall_west`) when `roof_cutaway_active == true`.
+    ///
+    /// Primary camera rays (`mask = 0x01`) ignore these slabs so the courtyard & gatehouse
+    /// interior remain unobstructed, while Apple M4 hardware shadow & 1-bounce GI rays
+    /// (`mask = 0x02`) still hit them at their full original height (zero indoor light leak).
+    pub fn build_cutaway_roof_boxes(&self, camera_origin: WorldPos) -> Vec<MetalRtCutawayRoof> {
+        if !self.roof_cutaway_active {
+            return Vec::new();
+        }
+        const CUTAWAY_SLICE_Y_M: f32 = 2.6;
+        // Clear the 0.08 m amber cutaway slice rim (2.60..2.68 m) by 1 cm to avoid coplanar
+        // shadow self-intersection on sliced lower stubs.
+        const SLICED_CAP_MIN_Y_M: f32 = 2.69;
+
+        let mut roofs = Vec::new();
+        for rec in &self.live_lockfile.entities {
+            let hidden_by_cutaway = matches!(
+                rec.merged_fields.get("cutaway_layer"),
+                Some(IrValue::Int(layer)) if *layer > 0
+            ) || rec.id.to_ascii_lowercase().contains("roof");
+
+            let min_y_m = (rec.bounds_um.min_um[1] as f64 / 1e6) as f32;
+            let max_y_m = (rec.bounds_um.max_um[1] as f64 / 1e6) as f32;
+            let sliced_upper = !hidden_by_cutaway
+                && rec.bounds_um.max_um[1] > 2_800_000
+                && min_y_m < 2.55;
+
+            if !hidden_by_cutaway && !sliced_upper {
+                continue;
+            }
+
+            let size = rec.bounds_um.size_um();
+            let sx = (size[0].max(100_000) as f64 / 1e6) as f32;
+            let sz = (size[2].max(100_000) as f64 / 1e6) as f32;
+            let cx = ((rec.bounds_um.min_um[0] + rec.bounds_um.max_um[0]) as f64 / 2e6) as f32;
+            let cz = ((rec.bounds_um.min_um[2] + rec.bounds_um.max_um[2]) as f64 / 2e6) as f32;
+
+            let (slab_min_y, slab_max_y) = if sliced_upper {
+                (SLICED_CAP_MIN_Y_M.min(max_y_m - 0.10), max_y_m)
+            } else if min_y_m < 2.55 && max_y_m > 2.8 {
+                (CUTAWAY_SLICE_Y_M, max_y_m)
+            } else {
+                (min_y_m, max_y_m)
+            };
+            let sy = (slab_max_y - slab_min_y).max(0.15);
+            let cy = (slab_min_y + slab_max_y) * 0.5;
+
+            let base_tf =
+                rec.world_pos
+                    .camera_relative_transform_f32(camera_origin, rec.yaw_micro_rad, 0);
+            let model = base_tf
+                * Mat4::from_translation(Vec3::new(cx, cy, cz))
+                * Mat4::from_scale(Vec3::new(sx, sy, sz));
+
+            roofs.push(MetalRtCutawayRoof {
+                model: model.to_cols_array_2d(),
+                base_color: classify_cutaway_roof_color(rec),
+                visibility_mask: GeometryVisibilityMask::ROOF_CUTAWAY_NO_LEAK,
+            });
+        }
+        roofs
+    }
+
     /// Builds the HUD state snapshot for the current Mission 01 frame.
     pub fn build_hud_state(
         &self,
         fps: u32,
         toast: Option<String>,
         cursor_norm: Option<(f32, f32)>,
+        rt_mode_active: bool,
     ) -> HudState {
         let ammo = self.session.scout_ammo();
         let state = self.session.scout_state();
@@ -573,6 +642,7 @@ impl QingheMode {
             tick: self.session.sim.tick().0,
             fps,
             camera_rig_label: self.camera.mode.label(),
+            rt_mode_active,
             qinghe: Some(QingheHudInfo {
                 ammo_current: ammo.current_rounds,
                 ammo_cap: ammo.initial_supply_cap,
@@ -744,4 +814,19 @@ pub fn build_sentry_vision_cone_mesh_at_y(
     }
 
     (fan_verts, rim_verts)
+}
+
+fn classify_cutaway_roof_color(rec: &ResolvedEntityRecord) -> [f32; 4] {
+    let uri = rec.prefab.0.as_str();
+    let is_lit = matches!(rec.merged_fields.get("torch_lit"), Some(IrValue::Bool(true)));
+    if uri.contains("gatehouse") {
+        [0.46, 0.33, 0.23, 1.0]
+    } else if uri.contains("watchtower") {
+        let warm = if is_lit { 1.15 } else { 0.85 };
+        [0.52 * warm, 0.38 * warm, 0.24 * warm, 1.0]
+    } else if uri.contains("wall") {
+        [0.58, 0.54, 0.46, 1.0]
+    } else {
+        [0.50, 0.42, 0.34, 1.0]
+    }
 }

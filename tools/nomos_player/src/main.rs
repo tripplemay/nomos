@@ -23,8 +23,13 @@ use std::sync::{mpsc, Arc};
 use nomos_mcp::{
     inspect_scene, project_world_pos_to_pixel, DirectorSpatialAnchor, WorldAabbUm,
 };
+#[cfg(target_os = "macos")]
 use nomos_rhi::{
-    CompiledShaderPair, RenderedFrame, SceneRenderSnapshot, SlangCompiler, WindowSurfaceBackend,
+    MetalFxDenoiserMode, MetalRayTracingBackend, MetalRtFrameConfig, MetalRtRenderedFrame,
+};
+use nomos_rhi::{
+    CompiledMetalHwRtShader, CompiledShaderPair, MetalRtCutawayRoof, RenderedFrame,
+    SceneRenderSnapshot, SlangCompiler, WindowSurfaceBackend,
 };
 use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher};
 use winit::application::ApplicationHandler;
@@ -43,10 +48,21 @@ const WINDOW_TITLE: &str =
     "Nomos Engine v2.0 — macOS Metal Playable Window (《清河寨：1122》 / FPS)";
 const DEFAULT_SCENE_REL: &str = "cartridges/tactical_stealth/scenes/m01_qinghe_relay";
 const DEFAULT_SHADER_REL: &str = "shaders/pbr_basic.slang";
+const DEFAULT_RT_SHADER_REL: &str = "shaders/metal_hw_raytrace.slang";
 const DEFAULT_CAPTURE_DIR_REL: &str = "target/nomos_preview/window_smoke";
 const DIRECTOR_ANCHOR_REL: &str = "target/nomos_preview/director_anchor.json";
 const SOM_CAPTURE_DIR_REL: &str = "target/nomos_preview/som";
 const SCREENSHOT_DIR_REL: &str = "target/nomos_preview/screenshots";
+
+/// Internal Apple M4 Metal Hardware Ray Tracing render resolution (crisp 1:1 with `640x360` HUD
+/// and fast real-time frame pacing).
+#[cfg(target_os = "macos")]
+const RT_RENDER_WIDTH: u32 = 640;
+#[cfg(target_os = "macos")]
+const RT_RENDER_HEIGHT: u32 = 360;
+/// Number of temporally accumulated `MTLFXTemporalDenoisedScaler` frames per `--smoke-rt` phase.
+#[cfg(target_os = "macos")]
+const SMOKE_RT_ACCUM_FRAMES: u32 = 8;
 
 /// Fixed `20 Hz` authoritative simulation tick period (`50 ms`).
 const SIM_TICK_STEP_SECS: f64 = 0.05;
@@ -63,6 +79,8 @@ pub struct PlayerConfig {
     pub width: u32,
     pub height: u32,
     pub smoke_window: bool,
+    pub smoke_rt: bool,
+    pub rt_enabled: bool,
     pub capture_dir: PathBuf,
 }
 
@@ -73,6 +91,8 @@ impl Default for PlayerConfig {
             width: 1280,
             height: 720,
             smoke_window: false,
+            smoke_rt: false,
+            rt_enabled: false,
             capture_dir: PathBuf::from(DEFAULT_CAPTURE_DIR_REL),
         }
     }
@@ -139,8 +159,16 @@ pub fn parse_cli_args(args: &[String]) -> Result<Option<PlayerConfig>, String> {
                 cfg.height = h;
                 i += 2;
             }
+            "--rt" => {
+                cfg.rt_enabled = true;
+                i += 1;
+            }
             "--smoke-window" => {
                 cfg.smoke_window = true;
+                i += 1;
+            }
+            "--smoke-rt" => {
+                cfg.smoke_rt = true;
                 i += 1;
             }
             "--capture-dir" => {
@@ -169,9 +197,12 @@ fn print_help() {
     println!("OPTIONS:");
     println!("  --cartridge <qinghe|fps>  Select initial cartridge (default: qinghe)");
     println!("  --size <WxH>              Window & smoke capture resolution (default: 1280x720)");
+    println!("  --rt                      Launch directly in Apple Metal HW Ray Tracing + MetalFX mode");
     println!("  --smoke-window            Open real macOS Metal window, run 4-phase verification,");
     println!("                            capture 4 PNGs + director_anchor.json, and exit 0");
-    println!("  --capture-dir <dir>       Output directory for --smoke-window PNGs");
+    println!("  --smoke-rt                Open real macOS Metal window, run 8-frame Metal HW RT + MetalFX");
+    println!("                            verification (Normal & BVH Roof-Cutaway), capture 2 PNGs, exit 0");
+    println!("  --capture-dir <dir>       Output directory for --smoke-window / --smoke-rt PNGs");
     println!("                            (default: target/nomos_preview/window_smoke)");
     println!("  -h, --help                Show this help message");
 }
@@ -288,10 +319,11 @@ pub fn validate_director_anchor_json(json_text: &str) -> Result<u32, String> {
     Ok(badge_id)
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct WatchSignal {
     reload_scene: bool,
-    reload_shader: bool,
+    reload_pbr_shader: bool,
+    reload_rt_shader: bool,
 }
 
 fn classify_watch_path(path: &Path) -> Option<WatchSignal> {
@@ -306,11 +338,13 @@ fn classify_watch_path(path: &Path) -> Option<WatchSignal> {
     match path.extension().and_then(|e| e.to_str()) {
         Some("ron") => Some(WatchSignal {
             reload_scene: true,
-            reload_shader: false,
+            reload_pbr_shader: false,
+            reload_rt_shader: false,
         }),
         Some("slang") => Some(WatchSignal {
             reload_scene: false,
-            reload_shader: true,
+            reload_pbr_shader: name != "metal_hw_raytrace.slang",
+            reload_rt_shader: name != "pbr_basic.slang",
         }),
         _ => None,
     }
@@ -322,7 +356,7 @@ struct LiveAssetWatcher {
 }
 
 impl LiveAssetWatcher {
-    fn start(scene_dir: &Path, shader_path: &Path) -> Option<Self> {
+    fn start(scene_dir: &Path, shader_path: &Path, rt_shader_path: &Path) -> Option<Self> {
         let (tx, rx) = mpsc::channel::<WatchSignal>();
         let mut watcher = notify::recommended_watcher(move |res: notify::Result<Event>| {
             if let Ok(event) = res {
@@ -338,9 +372,15 @@ impl LiveAssetWatcher {
         if scene_dir.exists() {
             let _ = watcher.watch(scene_dir, RecursiveMode::Recursive);
         }
-        if let Some(shader_parent) = shader_path.parent() {
-            if shader_parent.exists() {
-                let _ = watcher.watch(shader_parent, RecursiveMode::NonRecursive);
+        let shader_parent = shader_path.parent();
+        if let Some(parent) = shader_parent {
+            if parent.exists() {
+                let _ = watcher.watch(parent, RecursiveMode::NonRecursive);
+            }
+        }
+        if let Some(rt_parent) = rt_shader_path.parent() {
+            if Some(rt_parent) != shader_parent && rt_parent.exists() {
+                let _ = watcher.watch(rt_parent, RecursiveMode::NonRecursive);
             }
         }
         Some(Self {
@@ -349,14 +389,16 @@ impl LiveAssetWatcher {
         })
     }
 
-    fn drain(&self) -> (bool, bool) {
+    fn drain(&self) -> (bool, bool, bool) {
         let mut scene = false;
-        let mut shader = false;
+        let mut pbr_shader = false;
+        let mut rt_shader = false;
         while let Ok(sig) = self.rx.try_recv() {
             scene |= sig.reload_scene;
-            shader |= sig.reload_shader;
+            pbr_shader |= sig.reload_pbr_shader;
+            rt_shader |= sig.reload_rt_shader;
         }
-        (scene, shader)
+        (scene, pbr_shader, rt_shader)
     }
 }
 
@@ -443,15 +485,46 @@ impl SmokeWindowDriver {
     }
 }
 
+struct SmokeRtDriver {
+    #[cfg(target_os = "macos")]
+    phase: u8,
+    #[cfg(target_os = "macos")]
+    frames: Vec<RenderedFrame>,
+    error: Option<String>,
+    completed: bool,
+}
+
+impl SmokeRtDriver {
+    fn new() -> Self {
+        Self {
+            #[cfg(target_os = "macos")]
+            phase: 0,
+            #[cfg(target_os = "macos")]
+            frames: Vec::with_capacity(2),
+            error: None,
+            completed: false,
+        }
+    }
+}
+
 struct PlayerApp {
     config: PlayerConfig,
     shader_path: PathBuf,
+    rt_shader_path: PathBuf,
     anchor_path: PathBuf,
     som_dir: PathBuf,
     screenshot_dir: PathBuf,
     window: Option<Arc<Window>>,
     backend: Option<WindowSurfaceBackend>,
     shaders: CompiledShaderPair,
+    rt_shader: CompiledMetalHwRtShader,
+    #[cfg(target_os = "macos")]
+    rt_backend: Option<MetalRayTracingBackend>,
+    rt_mode_active: bool,
+    #[cfg(target_os = "macos")]
+    rt_frame_index: u32,
+    #[cfg(target_os = "macos")]
+    rt_history_reset_pending: bool,
     watcher: Option<LiveAssetWatcher>,
     active_cartridge: CartridgeKind,
     qinghe: QingheMode,
@@ -462,12 +535,14 @@ struct PlayerApp {
     clock: HostFrameClock,
     screenshot_seq: u32,
     smoke: Option<SmokeWindowDriver>,
+    smoke_rt: Option<SmokeRtDriver>,
     fatal_error: Option<String>,
 }
 
 impl PlayerApp {
     fn new(config: PlayerConfig) -> Result<Self, String> {
         let shader_path = resolve_workspace_path(DEFAULT_SHADER_REL);
+        let rt_shader_path = resolve_workspace_path(DEFAULT_RT_SHADER_REL);
         let scene_dir = resolve_workspace_path(DEFAULT_SCENE_REL);
         let anchor_path = resolve_workspace_path(DIRECTOR_ANCHOR_REL);
         let som_dir = resolve_workspace_path(SOM_CAPTURE_DIR_REL);
@@ -475,27 +550,75 @@ impl PlayerApp {
 
         let shaders = SlangCompiler::compile_pbr_dual_track_with_fallback(&shader_path)
             .map_err(|e| format!("failed to compile PBR shader: {e}"))?;
+        let rt_shader = SlangCompiler::compile_metal_hw_rt_with_fallback(&rt_shader_path)
+            .map_err(|e| format!("failed to compile Metal HW RT shader: {e}"))?;
 
-        let watcher = if config.smoke_window {
+        let watcher = if config.smoke_window || config.smoke_rt {
             None
         } else {
-            LiveAssetWatcher::start(&scene_dir, &shader_path)
+            LiveAssetWatcher::start(&scene_dir, &shader_path, &rt_shader_path)
+        };
+
+        #[cfg(target_os = "macos")]
+        let rt_backend = match MetalRayTracingBackend::new_headless() {
+            Ok(b) if b.capabilities().supports_raytracing => {
+                let caps = b.capabilities();
+                println!(
+                    "[nomos-player] Metal HW RT ready :: {} | RT={} | MetalFXTemporal={} | Metal4FX={}",
+                    caps.device_name,
+                    caps.supports_raytracing,
+                    caps.supports_metalfx_temporal_denoiser,
+                    caps.supports_metal4_fx
+                );
+                Some(b)
+            }
+            Ok(b) => {
+                eprintln!(
+                    "[nomos-player] Metal device '{}' lacks hardware ray tracing; staying in Raster PBR",
+                    b.device_name()
+                );
+                None
+            }
+            Err(err) => {
+                eprintln!("[nomos-player] Metal HW RT init unavailable: {err}");
+                None
+            }
+        };
+
+        #[cfg(target_os = "macos")]
+        let rt_mode_active = (config.rt_enabled || config.smoke_rt) && rt_backend.is_some();
+        #[cfg(not(target_os = "macos"))]
+        let rt_mode_active = {
+            if config.rt_enabled {
+                eprintln!("[nomos-player] --rt requires macOS Apple Silicon Metal; staying in Raster PBR");
+            }
+            false
         };
 
         let qinghe = QingheMode::new(scene_dir.clone());
         let fps_mode = FpsShowcaseMode::new();
         let active_cartridge = config.cartridge;
-        let smoke = config.smoke_window.then(SmokeWindowDriver::new);
+        let smoke = (config.smoke_window && !config.smoke_rt).then(SmokeWindowDriver::new);
+        let smoke_rt = config.smoke_rt.then(SmokeRtDriver::new);
 
         Ok(Self {
             config,
             shader_path,
+            rt_shader_path,
             anchor_path,
             som_dir,
             screenshot_dir,
             window: None,
             backend: None,
             shaders,
+            rt_shader,
+            #[cfg(target_os = "macos")]
+            rt_backend,
+            rt_mode_active,
+            #[cfg(target_os = "macos")]
+            rt_frame_index: 0,
+            #[cfg(target_os = "macos")]
+            rt_history_reset_pending: true,
             watcher,
             active_cartridge,
             qinghe,
@@ -506,8 +629,45 @@ impl PlayerApp {
             clock: HostFrameClock::new(),
             screenshot_seq: 0,
             smoke,
+            smoke_rt,
             fatal_error: None,
         })
+    }
+
+    fn reset_rt_history(&mut self) {
+        #[cfg(target_os = "macos")]
+        {
+            self.rt_frame_index = 0;
+            self.rt_history_reset_pending = true;
+            if let Some(rt) = self.rt_backend.as_mut() {
+                rt.reset_temporal_history();
+            }
+        }
+    }
+
+    fn toggle_rt_mode(&mut self) {
+        #[cfg(target_os = "macos")]
+        {
+            if self.rt_backend.is_some() {
+                self.rt_mode_active = !self.rt_mode_active;
+                self.reset_rt_history();
+                let msg = if self.rt_mode_active {
+                    "RT: METAL-HW + METALFX ON"
+                } else {
+                    "RENDERER: RASTER PBR"
+                };
+                println!("[nomos-player] {msg}");
+                self.clock.set_toast(msg, 2.5);
+            } else {
+                self.rt_mode_active = false;
+                self.clock.set_toast("METAL HW RT UNAVAILABLE", 2.5);
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            self.rt_mode_active = false;
+            self.clock.set_toast("METAL HW RT MACOS ONLY", 2.5);
+        }
     }
 
     fn key_down(&self, code: KeyCode) -> bool {
@@ -518,10 +678,11 @@ impl PlayerApp {
         let Some(watcher) = self.watcher.as_ref() else {
             return;
         };
-        let (reload_scene, reload_shader) = watcher.drain();
+        let (reload_scene, reload_pbr_shader, reload_rt_shader) = watcher.drain();
         if reload_scene {
             match self.qinghe.reload_scene_from_disk() {
                 Ok(msg) => {
+                    self.reset_rt_history();
                     println!("[hot-reload] {msg}");
                     self.clock.set_toast(msg, 3.0);
                 }
@@ -531,7 +692,7 @@ impl PlayerApp {
                 }
             }
         }
-        if reload_shader {
+        if reload_pbr_shader {
             match SlangCompiler::compile_pbr_dual_track_with_fallback(&self.shader_path) {
                 Ok(compiled) => {
                     let msg = format!("SHADER RELOADED ({}ms)", compiled.compile_duration_ms);
@@ -542,6 +703,21 @@ impl PlayerApp {
                 Err(err) => {
                     eprintln!("[hot-reload] shader compile error: {err}");
                     self.clock.set_toast("SHADER RELOAD ERR", 3.0);
+                }
+            }
+        }
+        if reload_rt_shader {
+            match SlangCompiler::compile_metal_hw_rt_with_fallback(&self.rt_shader_path) {
+                Ok(compiled) => {
+                    let msg = format!("RT SHADER RELOADED ({}ms)", compiled.compile_duration_ms);
+                    self.rt_shader = compiled;
+                    self.reset_rt_history();
+                    println!("[hot-reload] {msg}");
+                    self.clock.set_toast(msg, 3.0);
+                }
+                Err(err) => {
+                    eprintln!("[hot-reload] RT shader compile error: {err}");
+                    self.clock.set_toast("RT SHADER RELOAD ERR", 3.0);
                 }
             }
         }
@@ -631,12 +807,22 @@ impl PlayerApp {
         }
     }
 
-    fn build_current_snapshot_and_hud(&self, width: u32, height: u32) -> (SceneRenderSnapshot, nomos_mcp::RgbaCanvas) {
+    fn build_current_snapshot_hud_and_cutaways(
+        &self,
+        width: u32,
+        height: u32,
+    ) -> (
+        SceneRenderSnapshot,
+        nomos_mcp::RgbaCanvas,
+        Vec<MetalRtCutawayRoof>,
+    ) {
         let fps = self.clock.current_fps;
         let toast = self.clock.active_toast();
+        let rt_active = self.rt_mode_active;
         match self.active_cartridge {
             CartridgeKind::Qinghe => {
-                let (snap, _) = self.qinghe.build_snapshot(width, height);
+                let (snap, cam) = self.qinghe.build_snapshot(width, height);
+                let cutaways = self.qinghe.build_cutaway_roof_boxes(cam.origin);
                 let cursor_norm = self.last_cursor_px.and_then(|(cx, cy)| {
                     self.backend.as_ref().map(|b| {
                         let (bw, bh) = b.size();
@@ -646,14 +832,35 @@ impl PlayerApp {
                         )
                     })
                 });
-                let hud_state = self.qinghe.build_hud_state(fps, toast, cursor_norm);
-                (snap, render_hud_canvas(&hud_state))
+                let hud_state = self
+                    .qinghe
+                    .build_hud_state(fps, toast, cursor_norm, rt_active);
+                (snap, render_hud_canvas(&hud_state), cutaways)
             }
             CartridgeKind::Fps => {
                 let snap = self.fps_mode.build_snapshot(width, height);
-                let hud_state = self.fps_mode.build_hud_state(fps, toast);
-                (snap, render_hud_canvas(&hud_state))
+                let hud_state = self.fps_mode.build_hud_state(fps, toast, rt_active);
+                (snap, render_hud_canvas(&hud_state), Vec::new())
             }
+        }
+    }
+
+    fn build_current_snapshot_and_hud(
+        &self,
+        width: u32,
+        height: u32,
+    ) -> (SceneRenderSnapshot, nomos_mcp::RgbaCanvas) {
+        let (snap, hud, _) = self.build_current_snapshot_hud_and_cutaways(width, height);
+        (snap, hud)
+    }
+
+    fn resolve_capture_dir(&self) -> PathBuf {
+        if self.config.capture_dir.is_absolute() || Path::new(DEFAULT_SHADER_REL).exists() {
+            self.config.capture_dir.clone()
+        } else {
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../..")
+                .join(&self.config.capture_dir)
         }
     }
 
@@ -686,7 +893,66 @@ impl PlayerApp {
         }
     }
 
+    #[cfg(target_os = "macos")]
+    fn render_current_rt_frame(
+        &mut self,
+    ) -> Option<Result<(MetalRtRenderedFrame, nomos_mcp::RgbaCanvas), nomos_rhi::RhiError>> {
+        if !self.rt_mode_active {
+            return None;
+        }
+        let (snap, hud_canvas, cutaways) =
+            self.build_current_snapshot_hud_and_cutaways(RT_RENDER_WIDTH, RT_RENDER_HEIGHT);
+        let rt_backend = self.rt_backend.as_mut()?;
+        let rt_cfg = MetalRtFrameConfig {
+            frame_index: self.rt_frame_index,
+            reset_history: self.rt_history_reset_pending,
+            enable_metalfx_denoiser: true,
+            capture_noisy_comparison: false,
+            cutaway_roof_boxes: cutaways,
+            ..MetalRtFrameConfig::default()
+        };
+        let rt_res = rt_backend.render_scene(&self.rt_shader, &snap, &rt_cfg);
+        self.rt_history_reset_pending = false;
+        self.rt_frame_index = self.rt_frame_index.wrapping_add(1);
+        Some(rt_res.map(|rt| (rt, hud_canvas)))
+    }
+
     fn save_screenshot_png(&mut self) {
+        #[cfg(target_os = "macos")]
+        if let Some(rt_res) = self.render_current_rt_frame() {
+            let Some(backend) = self.backend.as_mut() else {
+                return;
+            };
+            match rt_res.and_then(|(rt, hud_canvas)| {
+                backend.composite_rgba8_with_hud_offscreen(
+                    &rt.frame.rgba8,
+                    rt.frame.width,
+                    rt.frame.height,
+                    Some((&hud_canvas.pixels, HUD_WIDTH, HUD_HEIGHT)),
+                )
+            }) {
+                Ok(frame) => {
+                    self.screenshot_seq += 1;
+                    let path = self
+                        .screenshot_dir
+                        .join(format!("nomos_player_rt_{:03}.png", self.screenshot_seq));
+                    if let Err(err) = frame.write_png(&path) {
+                        eprintln!("[screenshot] write failed: {err}");
+                        self.clock.set_toast("PNG SAVE ERR", 3.0);
+                    } else {
+                        println!("[screenshot] saved RT -> {}", path.display());
+                        self.clock
+                            .set_toast(format!("SAVED RT PNG #{:03}", self.screenshot_seq), 3.0);
+                    }
+                }
+                Err(err) => {
+                    eprintln!("[screenshot] RT render failed: {err}");
+                    self.clock.set_toast("RT PNG RENDER ERR", 3.0);
+                }
+            }
+            return;
+        }
+
         let (snap, hud_canvas) =
             self.build_current_snapshot_and_hud(self.config.width, self.config.height);
         let Some(backend) = self.backend.as_mut() else {
@@ -772,15 +1038,7 @@ impl PlayerApp {
             }
         };
 
-        let capture_dir = if self.config.capture_dir.is_absolute()
-            || Path::new(DEFAULT_SHADER_REL).exists()
-        {
-            self.config.capture_dir.clone()
-        } else {
-            Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("../..")
-                .join(&self.config.capture_dir)
-        };
+        let capture_dir = self.resolve_capture_dir();
         let (cap_w, cap_h) = (self.config.width, self.config.height);
 
         let step_result: Result<(String, RenderedFrame), String> = (|| {
@@ -1000,6 +1258,241 @@ impl PlayerApp {
             }
         }
     }
+
+    /// Drives the 2-phase real-window Apple M4 Metal Hardware Ray Tracing + `MTLFXTemporalDenoisedScaler`
+    /// verification (`--smoke-rt`) in both Normal and Hardware-BVH `ROOF_CUTAWAY_NO_LEAK` modes.
+    #[cfg(target_os = "macos")]
+    fn run_smoke_rt_step(&mut self, event_loop: &ActiveEventLoop) {
+        let phase = match self.smoke_rt.as_ref() {
+            Some(s) if !s.completed && s.error.is_none() => s.phase,
+            _ => {
+                event_loop.exit();
+                return;
+            }
+        };
+
+        let capture_dir = self.resolve_capture_dir();
+
+        let step_result: Result<RenderedFrame, String> = (|| {
+            match phase {
+                0 => {
+                    self.active_cartridge = CartridgeKind::Qinghe;
+                    self.rt_mode_active = true;
+                    self.qinghe.reset();
+                    if self.qinghe.roof_cutaway_active {
+                        self.qinghe.toggle_roof_cutaway();
+                    }
+                    self.qinghe.switch_camera_rig(CameraRigMode::Tactical);
+                    for _ in 0..18 {
+                        self.qinghe.step_sim_tick(-350, -920);
+                        self.qinghe.tick_visual_frame();
+                    }
+                    self.clock
+                        .set_toast("SMOKE-RT 1/2: METAL-HW + METALFX", 5.0);
+                }
+                1 => {
+                    // Keep exact same Mission 01 camera & pose so 05 vs 06 is a crisp A/B proof
+                    // of Hardware BVH `ROOF_CUTAWAY_NO_LEAK` shadows with zero light leak!
+                    self.active_cartridge = CartridgeKind::Qinghe;
+                    self.rt_mode_active = true;
+                    if !self.qinghe.roof_cutaway_active {
+                        self.qinghe.toggle_roof_cutaway();
+                    }
+                    self.clock
+                        .set_toast("SMOKE-RT 2/2: BVH ROOF CUTAWAY", 5.0);
+                }
+                _ => unreachable!(),
+            }
+
+            let file_name = match phase {
+                0 => "05_qinghe_metal_hw_rt_metalfx.png",
+                1 => "06_qinghe_metal_hw_rt_cutaway.png",
+                _ => unreachable!(),
+            };
+
+            self.reset_rt_history();
+            let (snap, hud_canvas, cutaway_roofs) =
+                self.build_current_snapshot_hud_and_cutaways(RT_RENDER_WIDTH, RT_RENDER_HEIGHT);
+            if phase == 1 && cutaway_roofs.len() < 2 {
+                return Err(format!(
+                    "expected >= 2 hardware BVH ROOF_CUTAWAY_NO_LEAK boxes in cutaway phase, got {}",
+                    cutaway_roofs.len()
+                ));
+            }
+
+            let rt_backend = self.rt_backend.as_mut().ok_or_else(|| {
+                "Apple Metal hardware ray tracing backend unavailable on this device".to_owned()
+            })?;
+            let caps = rt_backend.capabilities().clone();
+            if !caps.supports_raytracing {
+                return Err(format!(
+                    "Metal device '{}' reports supports_raytracing == false",
+                    caps.device_name
+                ));
+            }
+
+            let mut converged: Option<MetalRtRenderedFrame> = None;
+            for frame_idx in 0..SMOKE_RT_ACCUM_FRAMES {
+                let cfg = MetalRtFrameConfig {
+                    frame_index: frame_idx,
+                    reset_history: frame_idx == 0,
+                    enable_metalfx_denoiser: true,
+                    capture_noisy_comparison: frame_idx + 1 == SMOKE_RT_ACCUM_FRAMES,
+                    cutaway_roof_boxes: cutaway_roofs.clone(),
+                    ..MetalRtFrameConfig::default()
+                };
+                let out = rt_backend
+                    .render_scene(&self.rt_shader, &snap, &cfg)
+                    .map_err(|e| {
+                        format!(
+                            "Metal HW RT render_scene failed (phase {}, frame {}): {e}",
+                            phase + 1,
+                            frame_idx
+                        )
+                    })?;
+                converged = Some(out);
+            }
+            let rt_out = converged.expect("at least 1 converged RT frame");
+
+            if caps.supports_metalfx_temporal_denoiser
+                && rt_out.denoiser_mode != MetalFxDenoiserMode::TemporalDenoisedScaler
+            {
+                return Err(format!(
+                    "expected MetalFxDenoiserMode::TemporalDenoisedScaler, got {:?}",
+                    rt_out.denoiser_mode
+                ));
+            }
+            if rt_out.tlas_instance_count < 10 {
+                return Err(format!(
+                    "expected tlas_instance_count >= 10, got {}",
+                    rt_out.tlas_instance_count
+                ));
+            }
+
+            let backend = self
+                .backend
+                .as_mut()
+                .ok_or_else(|| "Metal window surface not initialized".to_owned())?;
+
+            // 1. Present live Hardware RT + HUD frame to the native macOS Metal swapchain!
+            let present_info = backend
+                .present_rgba8_with_hud(
+                    &rt_out.frame.rgba8,
+                    rt_out.frame.width,
+                    rt_out.frame.height,
+                    Some((&hud_canvas.pixels, HUD_WIDTH, HUD_HEIGHT)),
+                )
+                .map_err(|e| {
+                    format!(
+                        "Metal swapchain present_rgba8_with_hud failed on phase {}: {e}",
+                        phase + 1
+                    )
+                })?;
+
+            // 2. Composite crisp RT + 2D HUD PNG offscreen via the exact same GPU blit+HUD pipeline!
+            let composited = backend
+                .composite_rgba8_with_hud_offscreen(
+                    &rt_out.frame.rgba8,
+                    rt_out.frame.width,
+                    rt_out.frame.height,
+                    Some((&hud_canvas.pixels, HUD_WIDTH, HUD_HEIGHT)),
+                )
+                .map_err(|e| {
+                    format!(
+                        "composite_rgba8_with_hud_offscreen failed on phase {}: {e}",
+                        phase + 1
+                    )
+                })?;
+
+            if composited.non_background_pixels <= 50_000 {
+                return Err(format!(
+                    "phase {} ({file_name}) rendered only {} non-bg pixels (must be > 50,000)",
+                    phase + 1,
+                    composited.non_background_pixels
+                ));
+            }
+
+            let out_path = capture_dir.join(file_name);
+            composited
+                .write_png(&out_path)
+                .map_err(|e| format!("write PNG {} failed: {e}", out_path.display()))?;
+
+            let var_reduction_pct = if rt_out.noisy_luma_variance > 1e-9 {
+                ((rt_out.noisy_luma_variance - rt_out.denoised_luma_variance)
+                    / rt_out.noisy_luma_variance)
+                    * 100.0
+            } else {
+                0.0
+            };
+
+            println!(
+                "[smoke-rt] phase {}/2 PASS :: {} | {}x{} | device={} | denoiser={:?} | TLAS={} BLAS={} cutaways={} | luma_var={:.6}->{:.6} (reduction={:.1}%) | non_bg_px={} (rt={}) | swapchain={}x{} hud={}",
+                phase + 1,
+                out_path.display(),
+                composited.width,
+                composited.height,
+                caps.device_name,
+                rt_out.denoiser_mode,
+                rt_out.tlas_instance_count,
+                rt_out.blas_count,
+                cutaway_roofs.len(),
+                rt_out.noisy_luma_variance,
+                rt_out.denoised_luma_variance,
+                var_reduction_pct,
+                composited.non_background_pixels,
+                rt_out.frame.non_background_pixels,
+                present_info.width,
+                present_info.height,
+                present_info.hud_composited,
+            );
+
+            Ok(composited)
+        })();
+
+        match step_result {
+            Ok(frame) => {
+                let smoke_rt = self.smoke_rt.as_mut().expect("smoke_rt driver");
+                smoke_rt.frames.push(frame);
+                smoke_rt.phase += 1;
+                if smoke_rt.phase >= 2 {
+                    let mad_05_06 = smoke_rt.frames[0].mean_abs_rgb_diff(&smoke_rt.frames[1]);
+                    let threshold = 2.0_f32 / 255.0_f32;
+                    println!(
+                        "[smoke-rt] visual diff :: MAD(05,06)={:.4} ({:.2}/255, threshold > 2.00/255)",
+                        mad_05_06,
+                        mad_05_06 * 255.0
+                    );
+                    if mad_05_06 <= threshold {
+                        smoke_rt.error = Some(format!(
+                            "RT normal vs cutaway frames did not differ enough (need > 2/255): MAD={:.2}/255",
+                            mad_05_06 * 255.0
+                        ));
+                    } else {
+                        println!("[smoke-rt] ALL 2 HARDWARE RT + METALFX PHASES VERIFIED PASS!");
+                        smoke_rt.completed = true;
+                    }
+                    event_loop.exit();
+                } else if let Some(w) = self.window.as_ref() {
+                    w.request_redraw();
+                }
+            }
+            Err(err) => {
+                if let Some(smoke_rt) = self.smoke_rt.as_mut() {
+                    smoke_rt.error = Some(err);
+                }
+                event_loop.exit();
+            }
+        }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn run_smoke_rt_step(&mut self, event_loop: &ActiveEventLoop) {
+        println!("[smoke-rt] Apple Metal hardware ray tracing requires macOS; skipping.");
+        if let Some(smoke_rt) = self.smoke_rt.as_mut() {
+            smoke_rt.completed = true;
+        }
+        event_loop.exit();
+    }
 }
 
 impl ApplicationHandler for PlayerApp {
@@ -1125,6 +1618,9 @@ impl ApplicationHandler for PlayerApp {
                     KeyCode::F12 => {
                         self.save_screenshot_png();
                     }
+                    KeyCode::KeyT => {
+                        self.toggle_rt_mode();
+                    }
                     KeyCode::Tab => {
                         if self.active_cartridge == CartridgeKind::Fps {
                             self.fps_mode.toggle_sub_mode();
@@ -1137,12 +1633,14 @@ impl ApplicationHandler for PlayerApp {
                             self.active_cartridge = CartridgeKind::Fps;
                             self.clock.set_toast("SWITCHED TO FPS CARTRIDGE", 2.5);
                         }
+                        self.reset_rt_history();
                     }
                     KeyCode::F5 => {
                         self.active_cartridge = match self.active_cartridge {
                             CartridgeKind::Qinghe => CartridgeKind::Fps,
                             CartridgeKind::Fps => CartridgeKind::Qinghe,
                         };
+                        self.reset_rt_history();
                         let label = match self.active_cartridge {
                             CartridgeKind::Qinghe => "CARTRIDGE: QINGHE 1122",
                             CartridgeKind::Fps => "CARTRIDGE: FPS SHOWCASE",
@@ -1179,6 +1677,7 @@ impl ApplicationHandler for PlayerApp {
                     KeyCode::KeyR => match self.active_cartridge {
                         CartridgeKind::Qinghe => {
                             self.qinghe.toggle_roof_cutaway();
+                            self.reset_rt_history();
                             let msg = if self.qinghe.roof_cutaway_active {
                                 "ROOF CUTAWAY ON (NO LEAK)"
                             } else {
@@ -1194,18 +1693,22 @@ impl ApplicationHandler for PlayerApp {
                     },
                     KeyCode::Digit1 if self.active_cartridge == CartridgeKind::Qinghe => {
                         self.qinghe.switch_camera_rig(CameraRigMode::Tactical);
+                        self.reset_rt_history();
                         self.clock.set_toast("RIG: 1 TACTICAL TOP-DOWN", 2.0);
                     }
                     KeyCode::Digit2 if self.active_cartridge == CartridgeKind::Qinghe => {
                         self.qinghe.switch_camera_rig(CameraRigMode::OverTheShoulder);
+                        self.reset_rt_history();
                         self.clock.set_toast("RIG: 2 OVER-THE-SHOULDER", 2.0);
                     }
                     KeyCode::Digit3 if self.active_cartridge == CartridgeKind::Qinghe => {
                         self.qinghe.switch_camera_rig(CameraRigMode::FirstPerson);
+                        self.reset_rt_history();
                         self.clock.set_toast("RIG: 3 FIRST-PERSON", 2.0);
                     }
                     KeyCode::Digit4 if self.active_cartridge == CartridgeKind::Qinghe => {
                         self.qinghe.switch_camera_rig(CameraRigMode::FreeFlight);
+                        self.reset_rt_history();
                         self.clock.set_toast("RIG: 4 FREE-FLIGHT 6-DOF", 2.0);
                     }
                     KeyCode::Space if self.active_cartridge == CartridgeKind::Qinghe => {
@@ -1222,12 +1725,17 @@ impl ApplicationHandler for PlayerApp {
                     }
                     KeyCode::KeyH if self.active_cartridge == CartridgeKind::Qinghe => {
                         self.qinghe.reset();
+                        self.reset_rt_history();
                         self.clock.set_toast("MISSION 01 RESET (30/30 AMMO)", 2.5);
                     }
                     _ => {}
                 }
             }
             WindowEvent::RedrawRequested => {
+                if self.smoke_rt.is_some() {
+                    self.run_smoke_rt_step(event_loop);
+                    return;
+                }
                 if self.smoke.is_some() {
                     self.run_smoke_window_step(event_loop);
                     return;
@@ -1235,6 +1743,30 @@ impl ApplicationHandler for PlayerApp {
                 self.poll_hot_reload();
                 let (dt_s, sim_steps) = self.clock.tick_frame();
                 self.apply_continuous_controls(dt_s, sim_steps);
+
+                #[cfg(target_os = "macos")]
+                if let Some(rt_res) = self.render_current_rt_frame() {
+                    match rt_res {
+                        Ok((rt_out, hud_canvas)) => {
+                            if let Some(backend) = self.backend.as_mut() {
+                                if let Err(err) = backend.present_rgba8_with_hud(
+                                    &rt_out.frame.rgba8,
+                                    rt_out.frame.width,
+                                    rt_out.frame.height,
+                                    Some((&hud_canvas.pixels, HUD_WIDTH, HUD_HEIGHT)),
+                                ) {
+                                    eprintln!("[nomos-player] RT present error: {err}");
+                                }
+                            }
+                        }
+                        Err(err) => {
+                            eprintln!("[nomos-player] Metal HW RT render error: {err}");
+                            self.rt_mode_active = false;
+                            self.clock.set_toast("RT ERR -> RASTER FALLBACK", 3.0);
+                        }
+                    }
+                    return;
+                }
 
                 let Some((surf_w, surf_h)) = self.backend.as_ref().map(WindowSurfaceBackend::size)
                 else {
@@ -1299,6 +1831,16 @@ fn main() -> ExitCode {
         eprintln!("error: {err}");
         return ExitCode::FAILURE;
     }
+    if let Some(smoke_rt) = app.smoke_rt {
+        if let Some(err) = smoke_rt.error {
+            eprintln!("[smoke-rt] FAIL: {err}");
+            return ExitCode::FAILURE;
+        }
+        if !smoke_rt.completed {
+            eprintln!("[smoke-rt] FAIL: exited before completing all 2 phases");
+            return ExitCode::FAILURE;
+        }
+    }
     if let Some(smoke) = app.smoke {
         if let Some(err) = smoke.error {
             eprintln!("[smoke-window] FAIL: {err}");
@@ -1319,9 +1861,10 @@ mod tests {
         extract_scene_occluders, load_m01_resolved_scene, OccluderAabb,
     };
     use cartridge_tactical_stealth::SentryVisionInterlock;
-    use glam::Vec3;
+    use glam::{Mat4, Vec3};
     use nomos_core::{CellId, Tick, WorldPos, MICROMETERS_PER_METER};
     use nomos_ecs::EntityId;
+    use nomos_rhi::GeometryVisibilityMask;
 
     use super::*;
     use crate::camera::{CameraRigMode, QingheCameraController};
@@ -1392,6 +1935,7 @@ mod tests {
             tick: 42,
             fps: 60,
             camera_rig_label: "TACTICAL",
+            rt_mode_active: false,
             qinghe: Some(QingheHudInfo {
                 ammo_current: 29,
                 ammo_cap: 30,
@@ -1513,5 +2057,91 @@ mod tests {
         let (snap, _) = q.build_snapshot(640, 360);
         assert!(snap.draws.len() > 10);
         assert!(snap.custom_draws.len() >= 6); // 3 sentries x (fan + rim)
+    }
+
+    #[test]
+    fn cli_parser_supports_rt_and_smoke_rt_flags_and_watch_classifies_rt_shader() {
+        let rt_args: Vec<String> = ["--rt", "--cartridge", "qinghe"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        let rt_cfg = parse_cli_args(&rt_args).unwrap().unwrap();
+        assert!(rt_cfg.rt_enabled);
+        assert!(!rt_cfg.smoke_rt);
+        assert!(!rt_cfg.smoke_window);
+
+        let smoke_rt_args: Vec<String> = [
+            "--smoke-rt",
+            "--capture-dir",
+            "target/custom_rt_smoke",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        let smoke_rt_cfg = parse_cli_args(&smoke_rt_args).unwrap().unwrap();
+        assert!(smoke_rt_cfg.smoke_rt);
+        assert!(!smoke_rt_cfg.smoke_window);
+        assert_eq!(
+            smoke_rt_cfg.capture_dir,
+            PathBuf::from("target/custom_rt_smoke")
+        );
+
+        let rt_sig = classify_watch_path(Path::new("shaders/metal_hw_raytrace.slang")).unwrap();
+        assert!(rt_sig.reload_rt_shader);
+        assert!(!rt_sig.reload_pbr_shader);
+        assert!(!rt_sig.reload_scene);
+
+        let pbr_sig = classify_watch_path(Path::new("shaders/pbr_basic.slang")).unwrap();
+        assert!(pbr_sig.reload_pbr_shader);
+        assert!(!pbr_sig.reload_rt_shader);
+        assert!(!pbr_sig.reload_scene);
+    }
+
+    #[test]
+    fn qinghe_cutaway_roofs_emit_hardware_bvh_no_leak_slabs_and_hud_rt_badge() {
+        let mut q = QingheMode::new(resolve_workspace_path(DEFAULT_SCENE_REL));
+        let cam = q.current_camera_view();
+
+        // Normal mode emits zero cutaway roof boxes
+        assert!(q.build_cutaway_roof_boxes(cam.origin).is_empty());
+
+        // Roof cutaway ON emits hardware BVH ROOF_CUTAWAY_NO_LEAK roof slabs at full original height
+        q.toggle_roof_cutaway();
+        let roofs = q.build_cutaway_roof_boxes(cam.origin);
+        assert!(
+            roofs.len() >= 2,
+            "expected >= 2 cutaway roof boxes (relay_gatehouse & watchtower_east), got {}",
+            roofs.len()
+        );
+        let cam_y_m = (cam.origin.0.y as f64 / 1e6) as f32;
+        let mut max_world_y = 0.0_f32;
+        for roof in &roofs {
+            assert_eq!(
+                roof.visibility_mask,
+                GeometryVisibilityMask::ROOF_CUTAWAY_NO_LEAK
+            );
+            let mat = Mat4::from_cols_array_2d(&roof.model);
+            let top_rel = mat.transform_point3(Vec3::new(0.0, 0.5, 0.0));
+            let top_world_y = top_rel.y + cam_y_m;
+            assert!(
+                top_world_y.is_finite() && top_world_y >= 2.9,
+                "cutaway roof top should preserve full architectural elevation, got {top_world_y}"
+            );
+            max_world_y = max_world_y.max(top_world_y);
+        }
+        // watchtower_east full original height is 6.5 m
+        assert!(
+            (max_world_y - 6.5).abs() < 0.05,
+            "expected watchtower_east cutaway roof top at ~6.5m, got {max_world_y}"
+        );
+
+        // HUD renders distinct top-right badge for RT:METAL-HW+FX vs RASTER
+        let hud_raster = render_hud_canvas(&q.build_hud_state(60, None, None, false));
+        let hud_rt = render_hud_canvas(&q.build_hud_state(60, None, None, true));
+        assert_ne!(hud_raster.pixels, hud_rt.pixels);
+        assert_eq!(
+            hud_rt.pixels[((HUD_HEIGHT / 2 * HUD_WIDTH + HUD_WIDTH / 2) * 4 + 3) as usize],
+            0
+        );
     }
 }

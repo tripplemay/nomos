@@ -90,6 +90,8 @@ pub struct SceneRenderSnapshot {
     pub width: u32,
     pub height: u32,
     pub frame_uniforms: FrameUniforms,
+    pub view_matrix: [[f32; 4]; 4],
+    pub proj_matrix: [[f32; 4]; 4],
     pub vertices: Vec<VertexData>,
     pub albedo_rgba8: Vec<u8>,
     pub albedo_size: u32,
@@ -415,7 +417,7 @@ fn build_forward_render_graph(width: u32, height: u32, albedo_size: u32) -> Comp
         .expect("default whitebox RenderGraph compiles cleanly")
 }
 
-fn build_frame_uniforms(camera: SceneCameraView, width: u32, height: u32) -> FrameUniforms {
+fn build_frame_uniforms(camera: SceneCameraView, width: u32, height: u32) -> (FrameUniforms, [[f32; 4]; 4], [[f32; 4]; 4]) {
     let target_rel = camera.target.camera_relative_meters_f32(camera.origin);
     let forward = normalize_det(target_rel);
     let up = if forward.cross(Vec3::Y).length_squared() > 1e-6 { Vec3::Y } else { Vec3::Z };
@@ -423,12 +425,13 @@ fn build_frame_uniforms(camera: SceneCameraView, width: u32, height: u32) -> Fra
     let z_near = camera.z_near.max(1e-4);
     let proj = perspective_rh_zero_to_one(camera.fov_y_rad, (width.max(1) as f32) / (height.max(1) as f32), z_near, camera.z_far.max(z_near + 0.1));
     let sun_dir = normalize_det(Vec3::new(0.55, 0.72, 0.42));
-    FrameUniforms {
+    let uniforms = FrameUniforms {
         view_proj: (proj * view).to_cols_array_2d(),
         sun_dir_intensity: [sun_dir.x, sun_dir.y, sun_dir.z, 3.2],
         sun_color: [1.0, 0.89, 0.74, 0.95],
         camera_pos_rel: [0.0, 0.0, 0.0, 1.0],
-    }
+    };
+    (uniforms, view.to_cols_array_2d(), proj.to_cols_array_2d())
 }
 
 impl SceneRenderSnapshot {
@@ -436,10 +439,13 @@ impl SceneRenderSnapshot {
     /// for custom cartridge scenes such as 10cm FPS inspection at 5,000km LWC coordinates.
     pub fn build_empty_with_camera(camera: SceneCameraView, width: u32, height: u32) -> Self {
         let (w, h, albedo_size) = (width.max(1), height.max(1), 64_u32);
+        let (frame_uniforms, view_matrix, proj_matrix) = build_frame_uniforms(camera, w, h);
         Self {
             width: w,
             height: h,
-            frame_uniforms: build_frame_uniforms(camera, w, h),
+            frame_uniforms,
+            view_matrix,
+            proj_matrix,
             vertices: unit_cube_vertices(),
             albedo_rgba8: procedural_song_timber_albedo_64x64(),
             albedo_size,

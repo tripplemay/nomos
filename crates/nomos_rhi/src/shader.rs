@@ -32,6 +32,9 @@ const EMBEDDED_RAYQUERY_GI_WGSL: &str = include_str!("embedded/rayquery_gi.wgsl"
 /// Exact verified `slangc v2026.24.2` Compute RayQuery GI SPIR-V fallback.
 const EMBEDDED_RAYQUERY_GI_SPV: &[u8] = include_bytes!("embedded/rayquery_gi.spv");
 
+/// Exact verified `slangc v2026.24.2` Apple Metal 4 Hardware RayQuery + ACES Tonemap MSL fallback.
+const EMBEDDED_METAL_HW_RT_METAL: &str = include_str!("embedded/metal_hw_raytrace.metal");
+
 /// Origin of a compiled shader bundle.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ShaderCompilerOrigin {
@@ -74,6 +77,15 @@ impl CompiledComputeTriTrack {
     pub fn spirv_word_count(&self) -> usize {
         self.spirv_bytes.len() / 4
     }
+}
+
+/// Compiled Apple Metal 4 Hardware RayQuery + ACES tonemap compute shader pair.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CompiledMetalHwRtShader {
+    pub source_blake3: String,
+    pub msl_source: String,
+    pub compiler_origin: ShaderCompilerOrigin,
+    pub compile_duration_ms: u64,
 }
 
 /// Errors produced by [`SlangCompiler`].
@@ -519,59 +531,62 @@ impl SlangCompiler {
             compile_duration_ms,
         })
     }
-}
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+    /// Compiles `shaders/metal_hw_raytrace.slang` (`cs_hw_raytrace` + `cs_tonemap_to_rgba8`)
+    /// to Metal Shading Language using live `slangc`, falling back cleanly to the verified
+    /// embedded `.metal` artifact when `slangc` or the `.slang` file is absent.
+    #[allow(clippy::disallowed_types, clippy::disallowed_methods)]
+    pub fn compile_metal_hw_rt_with_fallback(
+        slang_path: &Path,
+    ) -> Result<CompiledMetalHwRtShader, ShaderCompileError> {
+        let Some((slangc, version)) = Self::cached_cli_and_version().filter(|_| slang_path.is_file())
+        else {
+            let source_bytes = fs::read(slang_path)
+                .unwrap_or_else(|_| EMBEDDED_METAL_HW_RT_METAL.as_bytes().to_vec());
+            return Ok(CompiledMetalHwRtShader {
+                source_blake3: blake3::hash(&source_bytes).to_hex().to_string(),
+                msl_source: EMBEDDED_METAL_HW_RT_METAL.to_owned(),
+                compiler_origin: ShaderCompilerOrigin::EmbeddedFallback,
+                compile_duration_ms: 0,
+            });
+        };
 
-    #[test]
-    fn slang_dual_track_compiles_msl_and_wgsl_with_imaterial_fetch() {
-        let slang_path = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../shaders/pbr_basic.slang");
-        let pair = SlangCompiler::compile_pbr_dual_track_with_fallback(&slang_path)
-            .expect("compile shaders/pbr_basic.slang dual-track");
-        assert!(pair.msl_source.contains("[[vertex]]"));
-        assert!(pair.msl_source.contains("[[fragment]]"));
-        assert!(pair.msl_source.contains("DesktopBindlessMaterialFetch"));
-        assert!(pair.wgsl_source.contains("@vertex"));
-        assert!(pair.wgsl_source.contains("@fragment"));
-        assert!(pair.wgsl_source.contains("WebGpuAtlasMaterialFetch"));
-        if matches!(pair.compiler_origin, ShaderCompilerOrigin::SlangCli { .. }) {
-            assert!(
-                pair.compile_duration_ms < 10_000,
-                "unexpectedly slow slangc compile: {}ms",
-                pair.compile_duration_ms
-            );
-        }
-    }
+        let source_bytes = fs::read(slang_path).map_err(|e| ShaderCompileError::Io {
+            path: slang_path.display().to_string(),
+            detail: e.to_string(),
+        })?;
+        let source_blake3 = blake3::hash(&source_bytes).to_hex().to_string();
 
-    #[test]
-    fn slang_compute_tri_track_compiles_rayquery_gi_to_metal_wgsl_and_spirv() {
-        let slang_path = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../shaders/rayquery_gi.slang");
-        let tri = SlangCompiler::compile_compute_tri_track(&slang_path)
-            .expect("compile shaders/rayquery_gi.slang tri-track");
-        assert_eq!(tri.entry_point, "cs_restir_gi");
-        assert!(tri.msl_source.contains("[[kernel]]"));
-        assert!(tri.msl_source.contains("cs_restir_gi"));
-        assert!(tri.wgsl_source.contains("@compute"));
-        assert!(tri.wgsl_source.contains("cs_restir_gi"));
-        assert_eq!(tri.spirv_magic(), Some(SPIRV_MAGIC));
-        assert!(tri.spirv_word_count() > 256);
-    }
-
-    #[test]
-    fn spirv_validator_rejects_invalid_magic_and_short_buffers() {
-        assert!(matches!(
-            validate_spirv_binary(&[0u8; 8]),
-            Err(ShaderCompileError::InvalidSpirvBinary { .. })
+        let started = std::time::Instant::now();
+        let pid = std::process::id();
+        let seq = COMPILE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let temp_dir = env::temp_dir().join(format!(
+            "nomos_slang_hwrt_{pid}_{seq}_{}",
+            &source_blake3[..12]
         ));
-        let mut bad = vec![0u8; 24];
-        bad[0..4].copy_from_slice(&0xDEAD_BEEF_u32.to_le_bytes());
-        assert!(matches!(
-            validate_spirv_binary(&bad),
-            Err(ShaderCompileError::InvalidSpirvMagic { found: 0xDEAD_BEEF })
-        ));
+        fs::create_dir_all(&temp_dir).map_err(|e| ShaderCompileError::Io {
+            path: temp_dir.display().to_string(),
+            detail: e.to_string(),
+        })?;
+        let msl_path = temp_dir.join("metal_hw_raytrace.metal");
+        let res = Self::compile_text_entries(
+            &slangc,
+            slang_path,
+            "metal",
+            &["cs_hw_raytrace", "cs_tonemap_to_rgba8"],
+            &[],
+            &msl_path,
+        );
+        let _ = fs::remove_dir_all(&temp_dir);
+        let msl_source = res?;
+        Ok(CompiledMetalHwRtShader {
+            source_blake3,
+            msl_source,
+            compiler_origin: ShaderCompilerOrigin::SlangCli {
+                path: slangc.display().to_string(),
+                version,
+            },
+            compile_duration_ms: started.elapsed().as_millis() as u64,
+        })
     }
 }

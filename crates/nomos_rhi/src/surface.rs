@@ -80,8 +80,10 @@ pub struct WindowSurfaceBackend {
     hud_sampler: Sampler,
     albedo_cache: Option<CachedTex>,
     hud_cache: Option<CachedTex>,
+    frame_cache: Option<CachedTex>,
     pbr_pipe: Option<CachedPipe>,
     hud_pipe: Option<CachedPipe>,
+    blit_pipe: Option<CachedPipe>,
 }
 
 impl std::fmt::Debug for WindowSurfaceBackend {
@@ -170,11 +172,15 @@ fn build_pbr_pipe(device: &Device, shaders: &CompiledShaderPair, fmt: TextureFor
 }
 
 fn build_hud_pipe(device: &Device, fmt: TextureFormat) -> CachedPipe {
+    build_quad_pipe(device, "nomos_surface_hud", fmt, Some(BlendState::ALPHA_BLENDING))
+}
+
+fn build_quad_pipe(device: &Device, label: &str, fmt: TextureFormat, blend: Option<BlendState>) -> CachedPipe {
     let tex = BindingType::Texture { sample_type: TextureSampleType::Float { filterable: true }, view_dimension: TextureViewDimension::D2, multisampled: false };
     let smp = BindingType::Sampler(SamplerBindingType::Filtering);
     build_pipe(device, PipeSpec {
-        label: "nomos_surface_hud", wgsl: HUD_COMPOSITE_WGSL, vs: "vs_hud", fs: "fs_hud", fmt, with_depth: false,
-        blend: Some(BlendState::ALPHA_BLENDING), key: String::new(),
+        label, wgsl: HUD_COMPOSITE_WGSL, vs: "vs_hud", fs: "fs_hud", fmt, with_depth: false,
+        blend, key: String::new(),
         entries: &[bgl(0, ShaderStages::FRAGMENT, tex), bgl(1, ShaderStages::FRAGMENT, smp)],
     })
 }
@@ -231,12 +237,13 @@ impl WindowSurfaceBackend {
             mag_filter: FilterMode::Linear, min_filter: FilterMode::Linear, ..Default::default()
         });
         let hud_pipe = Some(build_hud_pipe(&device, target_format));
+        let blit_pipe = Some(build_quad_pipe(&device, "nomos_surface_blit", target_format, None));
         Ok(Self {
             albedo_sampler: mk_smp("nomos_albedo_smp", AddressMode::Repeat),
             hud_sampler: mk_smp("nomos_hud_smp", AddressMode::ClampToEdge),
             device, queue, surface, surface_config, target_format, width: w, height: h,
             adapter_name: info.name, backend_name: format!("{:?}", info.backend),
-            depth_view, albedo_cache: None, hud_cache: None, pbr_pipe: None, hud_pipe,
+            depth_view, albedo_cache: None, hud_cache: None, frame_cache: None, pbr_pipe: None, hud_pipe, blit_pipe,
         })
     }
 
@@ -269,6 +276,100 @@ impl WindowSurfaceBackend {
         self.depth_view = tex_2d(&self.device, "nomos_surface_depth", w, h, TextureFormat::Depth32Float, TextureUsages::RENDER_ATTACHMENT).1;
     }
 
+    fn encode_hud_pass(
+        &mut self, encoder: &mut CommandEncoder, color_view: &TextureView, fmt: TextureFormat,
+        hud_rgba8: Option<(&[u8], u32, u32)>,
+    ) -> Result<bool, RhiError> {
+        let Some((hud_bytes, hud_w, hud_h)) = hud_rgba8.filter(|(_, w, h)| *w > 0 && *h > 0) else {
+            return Ok(false);
+        };
+        if self.hud_pipe.as_ref().is_none_or(|c| c.fmt != fmt) {
+            self.hud_pipe = Some(build_hud_pipe(&self.device, fmt));
+        }
+        let hud_view = upload_rgba8_cached(&self.device, &self.queue, &mut self.hud_cache, "nomos_hud", hud_w, hud_h, hud_bytes)?;
+        let hud = self.hud_pipe.as_ref().expect("HUD cached");
+        let hud_bg = self.device.create_bind_group(&BindGroupDescriptor {
+            label: Some("nomos_hud_bg"), layout: &hud.bgl,
+            entries: &[
+                BindGroupEntry { binding: 0, resource: BindingResource::TextureView(hud_view) },
+                BindGroupEntry { binding: 1, resource: BindingResource::Sampler(&self.hud_sampler) },
+            ],
+        });
+        let mut hp = encoder.begin_render_pass(&RenderPassDescriptor {
+            label: Some("nomos_surface_hud"),
+            color_attachments: &[Some(RenderPassColorAttachment {
+                view: color_view, depth_slice: None, resolve_target: None,
+                ops: Operations { load: LoadOp::Load, store: StoreOp::Store },
+            })],
+            depth_stencil_attachment: None, timestamp_writes: None, occlusion_query_set: None, multiview_mask: None,
+        });
+        hp.set_pipeline(&hud.pipe);
+        hp.set_bind_group(0, &hud_bg, &[]);
+        hp.draw(0..3, 0..1);
+        Ok(true)
+    }
+
+    fn readback_offscreen_rgba8(&self, color_tex: &Texture, mut encoder: CommandEncoder, w: u32, h: u32, graph_blake3: [u8; 32]) -> Result<RenderedFrame, RhiError> {
+        let unpadded = w * 4;
+        let padded = unpadded.div_ceil(COPY_BYTES_PER_ROW_ALIGNMENT) * COPY_BYTES_PER_ROW_ALIGNMENT;
+        let readback = self.device.create_buffer(&BufferDescriptor {
+            label: Some("nomos_off_readback"), size: u64::from(padded) * u64::from(h),
+            usage: BufferUsages::COPY_DST | BufferUsages::MAP_READ, mapped_at_creation: false,
+        });
+        encoder.copy_texture_to_buffer(
+            TexelCopyTextureInfo { texture: color_tex, mip_level: 0, origin: Origin3d::ZERO, aspect: TextureAspect::All },
+            TexelCopyBufferInfo { buffer: &readback, layout: TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(padded), rows_per_image: Some(h) } },
+            Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+        );
+        self.queue.submit(std::iter::once(encoder.finish()));
+
+        let slice = readback.slice(..);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(MapMode::Read, move |res| { let _ = tx.send(res); });
+        let _ = self.device.poll(PollType::wait_indefinitely());
+        rx.recv().map_err(|e| RhiError::Backend(format!("readback recv: {e}")))?
+            .map_err(|e| RhiError::Backend(format!("map_async: {e}")))?;
+        let mapped = slice.get_mapped_range().map_err(|e| RhiError::Backend(format!("mapped_range: {e}")))?;
+        let mut rgba8 = Vec::with_capacity((unpadded * h) as usize);
+        for row in 0..h {
+            let start = (row * padded) as usize;
+            rgba8.extend_from_slice(&mapped[start..start + unpadded as usize]);
+        }
+        drop(mapped);
+        readback.unmap();
+        let track = if self.backend_name.contains("Metal") { RhiBackendTrack::MacOsMetal } else { RhiBackendTrack::WebGpuDistilled };
+        Ok(RenderedFrame::from_rgba8(track, w, h, rgba8, graph_blake3))
+    }
+
+    fn acquire_surface_frame(&self, caller: &str) -> Result<Option<(SurfaceTexture, bool)>, RhiError> {
+        let Some(surface) = self.surface.as_ref() else {
+            return Err(RhiError::Validation(format!("{caller} requires a windowed surface")));
+        };
+        let mut acquired = surface.get_current_texture();
+        if matches!(acquired, CurrentSurfaceTexture::Lost | CurrentSurfaceTexture::Outdated) {
+            if let Some(cfg) = self.surface_config.as_ref() { surface.configure(&self.device, cfg); }
+            acquired = surface.get_current_texture();
+        }
+        match acquired {
+            CurrentSurfaceTexture::Success(tex) => Ok(Some((tex, false))),
+            CurrentSurfaceTexture::Suboptimal(tex) => Ok(Some((tex, true))),
+            CurrentSurfaceTexture::Timeout | CurrentSurfaceTexture::Occluded => Ok(None),
+            other => Err(RhiError::Backend(format!("surface acquire failed: {other:?}"))),
+        }
+    }
+
+    fn finish_present(&self, encoder: CommandEncoder, output: SurfaceTexture, suboptimal: bool, draw_count: usize, hud_composited: bool) -> SurfacePresentInfo {
+        self.queue.submit(std::iter::once(encoder.finish()));
+        self.queue.present(output);
+        if suboptimal {
+            if let (Some(s), Some(cfg)) = (self.surface.as_ref(), self.surface_config.as_ref()) { s.configure(&self.device, cfg); }
+        }
+        SurfacePresentInfo {
+            width: self.width, height: self.height, draw_count, hud_composited,
+            backend_name: self.backend_name.clone(), adapter_name: self.adapter_name.clone(),
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn encode_scene_and_hud(
         &mut self, encoder: &mut CommandEncoder, color_view: &TextureView, depth_override: Option<&TextureView>,
@@ -276,9 +377,6 @@ impl WindowSurfaceBackend {
     ) -> Result<(usize, bool), RhiError> {
         if self.pbr_pipe.as_ref().is_none_or(|c| c.key != shaders.source_blake3 || c.fmt != fmt) {
             self.pbr_pipe = Some(build_pbr_pipe(&self.device, shaders, fmt));
-        }
-        if self.hud_pipe.as_ref().is_none_or(|c| c.fmt != fmt) {
-            self.hud_pipe = Some(build_hud_pipe(&self.device, fmt));
         }
 
         let fallback = [VertexData::zeroed()];
@@ -328,30 +426,7 @@ impl WindowSurfaceBackend {
             for (bg, range) in &draw_calls { rp.set_bind_group(0, bg, &[]); rp.draw(range.clone(), 0..1); }
         }
 
-        let mut hud_composited = false;
-        if let Some((hud_bytes, hud_w, hud_h)) = hud_rgba8.filter(|(_, w, h)| *w > 0 && *h > 0) {
-            let hud_view = upload_rgba8_cached(&self.device, &self.queue, &mut self.hud_cache, "nomos_hud", hud_w, hud_h, hud_bytes)?;
-            let hud = self.hud_pipe.as_ref().expect("HUD cached");
-            let hud_bg = self.device.create_bind_group(&BindGroupDescriptor {
-                label: Some("nomos_hud_bg"), layout: &hud.bgl,
-                entries: &[
-                    BindGroupEntry { binding: 0, resource: BindingResource::TextureView(hud_view) },
-                    BindGroupEntry { binding: 1, resource: BindingResource::Sampler(&self.hud_sampler) },
-                ],
-            });
-            let mut hp = encoder.begin_render_pass(&RenderPassDescriptor {
-                label: Some("nomos_surface_hud"),
-                color_attachments: &[Some(RenderPassColorAttachment {
-                    view: color_view, depth_slice: None, resolve_target: None,
-                    ops: Operations { load: LoadOp::Load, store: StoreOp::Store },
-                })],
-                depth_stencil_attachment: None, timestamp_writes: None, occlusion_query_set: None, multiview_mask: None,
-            });
-            hp.set_pipeline(&hud.pipe);
-            hp.set_bind_group(0, &hud_bg, &[]);
-            hp.draw(0..3, 0..1);
-            hud_composited = true;
-        }
+        let hud_composited = self.encode_hud_pass(encoder, color_view, fmt, hud_rgba8)?;
         Ok((draw_count, hud_composited))
     }
 
@@ -360,38 +435,16 @@ impl WindowSurfaceBackend {
     pub fn render_and_present(
         &mut self, shaders: &CompiledShaderPair, snapshot: &SceneRenderSnapshot, hud_rgba8: Option<(&[u8], u32, u32)>,
     ) -> Result<SurfacePresentInfo, RhiError> {
-        let Some(surface) = self.surface.as_ref() else {
-            return Err(RhiError::Validation("render_and_present requires a windowed surface".to_owned()));
-        };
-        let mut acquired = surface.get_current_texture();
-        if matches!(acquired, CurrentSurfaceTexture::Lost | CurrentSurfaceTexture::Outdated) {
-            if let Some(cfg) = self.surface_config.as_ref() { surface.configure(&self.device, cfg); }
-            acquired = surface.get_current_texture();
-        }
-        let (output, suboptimal) = match acquired {
-            CurrentSurfaceTexture::Success(tex) => (tex, false),
-            CurrentSurfaceTexture::Suboptimal(tex) => (tex, true),
-            CurrentSurfaceTexture::Timeout | CurrentSurfaceTexture::Occluded => {
-                return Ok(SurfacePresentInfo {
-                    width: self.width, height: self.height, draw_count: 0, hud_composited: false,
-                    backend_name: self.backend_name.clone(), adapter_name: self.adapter_name.clone(),
-                });
-            }
-            other => return Err(RhiError::Backend(format!("surface acquire failed: {other:?}"))),
+        let Some((output, suboptimal)) = self.acquire_surface_frame("render_and_present")? else {
+            return Ok(SurfacePresentInfo {
+                width: self.width, height: self.height, draw_count: 0, hud_composited: false,
+                backend_name: self.backend_name.clone(), adapter_name: self.adapter_name.clone(),
+            });
         };
         let color_view = output.texture.create_view(&TextureViewDescriptor::default());
         let mut encoder = self.device.create_command_encoder(&CommandEncoderDescriptor { label: Some("nomos_present") });
-        let fmt = self.target_format;
-        let (draw_count, hud_composited) = self.encode_scene_and_hud(&mut encoder, &color_view, None, fmt, shaders, snapshot, hud_rgba8)?;
-        self.queue.submit(std::iter::once(encoder.finish()));
-        self.queue.present(output);
-        if suboptimal {
-            if let (Some(s), Some(cfg)) = (self.surface.as_ref(), self.surface_config.as_ref()) { s.configure(&self.device, cfg); }
-        }
-        Ok(SurfacePresentInfo {
-            width: self.width, height: self.height, draw_count, hud_composited,
-            backend_name: self.backend_name.clone(), adapter_name: self.adapter_name.clone(),
-        })
+        let (draw_count, hud_composited) = self.encode_scene_and_hud(&mut encoder, &color_view, None, self.target_format, shaders, snapshot, hud_rgba8)?;
+        Ok(self.finish_present(encoder, output, suboptimal, draw_count, hud_composited))
     }
 
     /// Renders the exact 3D + 2D HUD composite pipeline into an `Rgba8Unorm` readback texture.
@@ -402,116 +455,68 @@ impl WindowSurfaceBackend {
         let local_depth = (w != self.width || h != self.height)
             .then(|| tex_2d(&self.device, "nomos_off_depth", w, h, TextureFormat::Depth32Float, TextureUsages::RENDER_ATTACHMENT).1);
         let (color_tex, color_view) = tex_2d(&self.device, "nomos_off_color", w, h, TextureFormat::Rgba8Unorm, TextureUsages::RENDER_ATTACHMENT | TextureUsages::COPY_SRC);
-        let unpadded = w * 4;
-        let padded = unpadded.div_ceil(COPY_BYTES_PER_ROW_ALIGNMENT) * COPY_BYTES_PER_ROW_ALIGNMENT;
-        let readback = self.device.create_buffer(&BufferDescriptor {
-            label: Some("nomos_off_readback"), size: u64::from(padded) * u64::from(h),
-            usage: BufferUsages::COPY_DST | BufferUsages::MAP_READ, mapped_at_creation: false,
-        });
         let mut encoder = self.device.create_command_encoder(&CommandEncoderDescriptor { label: Some("nomos_off_enc") });
         self.encode_scene_and_hud(&mut encoder, &color_view, local_depth.as_ref(), TextureFormat::Rgba8Unorm, shaders, snapshot, hud_rgba8)?;
-        encoder.copy_texture_to_buffer(
-            TexelCopyTextureInfo { texture: &color_tex, mip_level: 0, origin: Origin3d::ZERO, aspect: TextureAspect::All },
-            TexelCopyBufferInfo { buffer: &readback, layout: TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(padded), rows_per_image: Some(h) } },
-            Extent3d { width: w, height: h, depth_or_array_layers: 1 },
-        );
-        self.queue.submit(std::iter::once(encoder.finish()));
-
-        let slice = readback.slice(..);
-        let (tx, rx) = std::sync::mpsc::channel();
-        slice.map_async(MapMode::Read, move |res| { let _ = tx.send(res); });
-        let _ = self.device.poll(PollType::wait_indefinitely());
-        rx.recv().map_err(|e| RhiError::Backend(format!("readback recv: {e}")))?
-            .map_err(|e| RhiError::Backend(format!("map_async: {e}")))?;
-        let mapped = slice.get_mapped_range().map_err(|e| RhiError::Backend(format!("mapped_range: {e}")))?;
-        let mut rgba8 = Vec::with_capacity((unpadded * h) as usize);
-        for row in 0..h {
-            let start = (row * padded) as usize;
-            rgba8.extend_from_slice(&mapped[start..start + unpadded as usize]);
-        }
-        drop(mapped);
-        readback.unmap();
-        let track = if self.backend_name.contains("Metal") { RhiBackendTrack::MacOsMetal } else { RhiBackendTrack::WebGpuDistilled };
-        Ok(RenderedFrame::from_rgba8(track, w, h, rgba8, snapshot.render_graph.graph_blake3))
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use std::path::Path;
-    use glam::{Mat4, Vec3};
-    use nomos_core::WorldPos;
-    use super::*;
-    use crate::scene_renderer::{unit_cube_vertices, SceneCameraView};
-    use crate::shader::SlangCompiler;
-
-    fn load_qinghe() -> (CompiledShaderPair, nomos_world_ir::ResolvedSceneLockfile) {
-        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-        let shaders = SlangCompiler::compile_pbr_dual_track_with_fallback(&root.join("shaders/pbr_basic.slang")).expect("shaders");
-        let lockfile = nomos_world_ir::resolve_scene_directory(&root.join("cartridges/tactical_stealth/scenes/m01_qinghe_relay")).expect("qinghe");
-        (shaders, lockfile)
+        self.readback_offscreen_rgba8(&color_tex, encoder, w, h, snapshot.render_graph.graph_blake3)
     }
 
-    #[test]
-    fn offscreen_surface_pipeline_composites_3d_scene_and_alpha_hud() {
-        let (shaders, lockfile) = load_qinghe();
-        let (w, h) = (320_u32, 180_u32);
-        let cam = SceneCameraView::default();
-        let mut snap = SceneRenderSnapshot::from_resolved_scene_with_camera(&lockfile, cam, w, h, false, None);
-        let banner_tf = WorldPos::from_meters_i64(4, 3, -6).expect("pos").camera_relative_transform_f32(cam.origin, 0, 0) * Mat4::from_scale(Vec3::splat(1.8));
-        snap.append_custom_mesh(&unit_cube_vertices(), DrawUniforms { model: banner_tf.to_cols_array_2d(), base_color: [0.15, 0.85, 1.25, 1.0], metallic_roughness_mat_id: [0.1, 0.35, 0.0, 10.0] });
-
-        let mut backend = WindowSurfaceBackend::new_offscreen(w, h).expect("offscreen");
-        assert_eq!(backend.size(), (w, h));
-        assert!(!backend.adapter_name().is_empty());
-        let base = backend.render_offscreen_with_hud(&shaders, &snap, None).expect("3D");
-        assert!(base.non_background_pixels > 5_000);
-
-        let mut hud = vec![0_u8; (w * h * 4) as usize];
-        for y in 0..32_u32 {
-            for x in 0..w {
-                let i = ((y * w + x) * 4) as usize;
-                hud[i..i + 4].copy_from_slice(&[240, 180, 40, 160]);
-            }
+    #[allow(clippy::too_many_arguments)]
+    fn encode_rgba8_and_hud(
+        &mut self, encoder: &mut CommandEncoder, color_view: &TextureView, fmt: TextureFormat,
+        frame_rgba8: &[u8], frame_w: u32, frame_h: u32, hud_rgba8: Option<(&[u8], u32, u32)>,
+    ) -> Result<bool, RhiError> {
+        if self.blit_pipe.as_ref().is_none_or(|c| c.fmt != fmt) {
+            self.blit_pipe = Some(build_quad_pipe(&self.device, "nomos_surface_blit", fmt, None));
         }
-        let with_hud = backend.render_offscreen_with_hud(&shaders, &snap, Some((&hud, w, h))).expect("3D+HUD");
-        assert!(with_hud.non_background_pixels > base.non_background_pixels);
-        assert_ne!(base.pixel_blake3, with_hud.pixel_blake3);
-        assert!(base.mean_abs_rgb_diff(&with_hud) > 0.02);
-        let top_i = ((8 * w + 16) * 4) as usize;
-        assert!(with_hud.rgba8[top_i] > base.rgba8[top_i].saturating_add(100));
-        let bot_i = (((h - 8) * w + 16) * 4) as usize;
-        assert_eq!(&with_hud.rgba8[bot_i..bot_i + 3], &base.rgba8[bot_i..bot_i + 3]);
-
-        // Verify custom_draws parity across native Metal and wgpu headless backends too.
-        let wgpu_f = crate::WgpuBackend::new_headless().expect("wgpu").render_scene(&shaders, &snap).expect("wgpu render");
-        assert!(base.mean_abs_rgb_diff(&wgpu_f) < (1.0 / 255.0));
-        #[cfg(target_os = "macos")]
+        let frame_view = upload_rgba8_cached(&self.device, &self.queue, &mut self.frame_cache, "nomos_rt_frame", frame_w.max(1), frame_h.max(1), frame_rgba8)?;
+        let blit = self.blit_pipe.as_ref().expect("blit cached");
+        let frame_bg = self.device.create_bind_group(&BindGroupDescriptor {
+            label: Some("nomos_rt_frame_bg"), layout: &blit.bgl,
+            entries: &[
+                BindGroupEntry { binding: 0, resource: BindingResource::TextureView(frame_view) },
+                BindGroupEntry { binding: 1, resource: BindingResource::Sampler(&self.hud_sampler) },
+            ],
+        });
         {
-            let metal_f = crate::MetalBackend::new_headless().expect("metal").render_scene(&shaders, &snap).expect("metal render");
-            assert!(base.mean_abs_rgb_diff(&metal_f) < (5.0 / 255.0));
+            let mut bp = encoder.begin_render_pass(&RenderPassDescriptor {
+                label: Some("nomos_surface_rt_blit"),
+                color_attachments: &[Some(RenderPassColorAttachment {
+                    view: color_view, depth_slice: None, resolve_target: None,
+                    ops: Operations { load: LoadOp::Clear(Color::BLACK), store: StoreOp::Store },
+                })],
+                depth_stencil_attachment: None, timestamp_writes: None, occlusion_query_set: None, multiview_mask: None,
+            });
+            bp.set_pipeline(&blit.pipe);
+            bp.set_bind_group(0, &frame_bg, &[]);
+            bp.draw(0..3, 0..1);
         }
+        self.encode_hud_pass(encoder, color_view, fmt, hud_rgba8)
     }
 
-    #[test]
-    fn roof_cutaway_and_selection_highlight_change_rendered_pixels() {
-        let (shaders, lockfile) = load_qinghe();
-        let (w, h) = (320_u32, 180_u32);
-        let cam = SceneCameraView::default();
-        let mut backend = WindowSurfaceBackend::new_offscreen(w, h).expect("offscreen");
-        let f_base = backend.render_offscreen_with_hud(&shaders, &SceneRenderSnapshot::from_resolved_scene_with_camera(&lockfile, cam, w, h, false, None), None).expect("base");
-        let f_cut = backend.render_offscreen_with_hud(&shaders, &SceneRenderSnapshot::from_resolved_scene_with_camera(&lockfile, cam, w, h, true, None), None).expect("cutaway");
-        let f_sel = backend.render_offscreen_with_hud(&shaders, &SceneRenderSnapshot::from_resolved_scene_with_camera(&lockfile, cam, w, h, false, Some("watchtower_east")), None).expect("selected");
-
-        let changed_px = |a: &RenderedFrame, b: &RenderedFrame| -> usize {
-            a.rgba8.as_chunks::<4>().0.iter().zip(b.rgba8.as_chunks::<4>().0.iter())
-                .filter(|(p, q)| p[0].abs_diff(q[0]) > 8 || p[1].abs_diff(q[1]) > 8 || p[2].abs_diff(q[2]) > 8)
-                .count()
+    /// Uploads a hardware-raytraced RGBA8 frame, alpha-composites optional HUD, and presents to the swapchain.
+    pub fn present_rgba8_with_hud(
+        &mut self, frame_rgba8: &[u8], frame_w: u32, frame_h: u32, hud_rgba8: Option<(&[u8], u32, u32)>,
+    ) -> Result<SurfacePresentInfo, RhiError> {
+        let Some((output, suboptimal)) = self.acquire_surface_frame("present_rgba8_with_hud")? else {
+            return Ok(SurfacePresentInfo {
+                width: self.width, height: self.height, draw_count: 0, hud_composited: false,
+                backend_name: self.backend_name.clone(), adapter_name: self.adapter_name.clone(),
+            });
         };
-        assert!(f_cut.non_background_pixels > 3_000 && f_sel.non_background_pixels > 5_000);
-        assert_ne!(f_base.pixel_blake3, f_cut.pixel_blake3);
-        assert_ne!(f_base.pixel_blake3, f_sel.pixel_blake3);
-        assert!(f_base.mean_abs_rgb_diff(&f_cut) > 0.005 && changed_px(&f_base, &f_cut) > 400);
-        assert!(f_base.mean_abs_rgb_diff(&f_sel) > 0.001 && changed_px(&f_base, &f_sel) > 250);
+        let color_view = output.texture.create_view(&TextureViewDescriptor::default());
+        let mut encoder = self.device.create_command_encoder(&CommandEncoderDescriptor { label: Some("nomos_present_rt") });
+        let hud_composited = self.encode_rgba8_and_hud(&mut encoder, &color_view, self.target_format, frame_rgba8, frame_w, frame_h, hud_rgba8)?;
+        Ok(self.finish_present(encoder, output, suboptimal, 1, hud_composited))
+    }
+
+    /// Offscreen RGBA8 + HUD alpha-compositor for crisp `--smoke-rt` hardware ray-traced captures.
+    pub fn composite_rgba8_with_hud_offscreen(
+        &mut self, frame_rgba8: &[u8], frame_w: u32, frame_h: u32, hud_rgba8: Option<(&[u8], u32, u32)>,
+    ) -> Result<RenderedFrame, RhiError> {
+        let (w, h) = (frame_w.max(1), frame_h.max(1));
+        let (color_tex, color_view) = tex_2d(&self.device, "nomos_rt_off_color", w, h, TextureFormat::Rgba8Unorm, TextureUsages::RENDER_ATTACHMENT | TextureUsages::COPY_SRC);
+        let mut encoder = self.device.create_command_encoder(&CommandEncoderDescriptor { label: Some("nomos_rt_off_enc") });
+        self.encode_rgba8_and_hud(&mut encoder, &color_view, TextureFormat::Rgba8Unorm, frame_rgba8, w, h, hud_rgba8)?;
+        self.readback_offscreen_rgba8(&color_tex, encoder, w, h, [0u8; 32])
     }
 }

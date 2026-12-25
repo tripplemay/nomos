@@ -52,6 +52,7 @@ pub struct HudState {
     pub tick: u64,
     pub fps: u32,
     pub camera_rig_label: &'static str,
+    pub rt_mode_active: bool,
     pub qinghe: Option<QingheHudInfo>,
     pub fps_rifle: Option<FpsRifleHudInfo>,
     pub fps_warhorse: Option<FpsWarhorseHudInfo>,
@@ -83,7 +84,7 @@ pub fn render_hud_canvas(state: &HudState) -> RgbaCanvas {
     // Mode pill on top-left
     let (badge_w, badge_h) = RgbaCanvas::measure_badge_pill(&state.cartridge_badge, 1);
     canvas.draw_badge_pill(
-        PixelRect::new(6, 5, badge_w, badge_h),
+        PixelRect::new(4, 5, badge_w, badge_h),
         &state.cartridge_badge,
         1,
         Rgba8::rgba(22, 48, 72, 235),
@@ -91,24 +92,24 @@ pub fn render_hud_canvas(state: &HudState) -> RgbaCanvas {
         text_hi,
     );
 
-    let mut x = 12 + badge_w;
+    let mut x = 8 + badge_w;
     let core_stats = format!(
-        "T:{:<4} FPS:{:<2} RIG:{}",
+        "T:{} FPS:{} {}",
         state.tick, state.fps, state.camera_rig_label
     );
     canvas.draw_text(x, 8, &core_stats, 1, text_hi);
-    x += RgbaCanvas::measure_text(&core_stats, 1).0 + 10;
+    x += RgbaCanvas::measure_text(&core_stats, 1).0 + 6;
 
     if let Some(q) = &state.qinghe {
         let ammo_txt = format!("AMMO:{}/{}", q.ammo_current, q.ammo_cap);
         let ammo_col = if q.ammo_current <= 5 { amber_col } else { cyan_col };
         canvas.draw_text(x, 8, &ammo_txt, 1, ammo_col);
-        x += RgbaCanvas::measure_text(&ammo_txt, 1).0 + 8;
+        x += RgbaCanvas::measure_text(&ammo_txt, 1).0 + 6;
 
         let stance_txt = if q.crouched { "CROUCH" } else { "STAND" };
         let stance_col = if q.crouched { emerald_col } else { text_dim };
         canvas.draw_text(x, 8, stance_txt, 1, stance_col);
-        x += RgbaCanvas::measure_text(stance_txt, 1).0 + 8;
+        x += RgbaCanvas::measure_text(stance_txt, 1).0 + 6;
 
         let (alert_txt, alert_bg, alert_border, alert_fg) = match q.alert_state {
             AlertState::Unaware => (
@@ -139,12 +140,12 @@ pub fn render_hud_canvas(state: &HudState) -> RgbaCanvas {
             alert_border,
             alert_fg,
         );
-        x += aw + 8;
+        x += aw + 6;
 
         let cut_txt = if q.roof_cutaway { "CUT:ON" } else { "CUT:OFF" };
         let cut_col = if q.roof_cutaway { amber_col } else { text_dim };
         canvas.draw_text(x, 8, cut_txt, 1, cut_col);
-        x += RgbaCanvas::measure_text(cut_txt, 1).0 + 8;
+        x += RgbaCanvas::measure_text(cut_txt, 1).0 + 6;
 
         let obj_txt = if q.objective_complete {
             "OBJ:DONE".to_owned()
@@ -155,12 +156,12 @@ pub fn render_hud_canvas(state: &HudState) -> RgbaCanvas {
         canvas.draw_text(x, 8, &obj_txt, 1, obj_col);
     } else if let Some(r) = &state.fps_rifle {
         let rifle_txt = format!(
-            "BOLT:{:.1}mm DIST:{:.0}cm ERR:{:.4}mm NAIVE:{:.0}mm",
+            "BOLT:{:.1}mm {:.0}cm ERR:{:.4}mm NV:{:.0}mm",
             r.charging_mm, r.inspect_dist_cm, r.rel_err_mm, r.naive_err_mm
         );
         canvas.draw_text(x, 8, &rifle_txt, 1, emerald_col);
         if r.mag_tilted {
-            let rx = (HUD_WIDTH as i32) - 62;
+            let rx = x + RgbaCanvas::measure_text(&rifle_txt, 1).0 + 6;
             canvas.draw_text(rx, 8, "MAG:TILT", 1, amber_col);
         }
     } else if let Some(w) = &state.fps_warhorse {
@@ -170,6 +171,32 @@ pub fn render_hud_canvas(state: &HudState) -> RgbaCanvas {
         );
         canvas.draw_text(x, 8, &horse_txt, 1, amber_col);
     }
+
+    // Live renderer mode badge pinned cleanly to the top-right edge
+    let (rt_label, rt_bg, rt_border, rt_fg) = if state.rt_mode_active {
+        (
+            "RT:METAL-HW+FX",
+            Rgba8::rgba(10, 62, 68, 240),
+            cyan_col,
+            emerald_col,
+        )
+    } else {
+        (
+            "RASTER",
+            Rgba8::rgba(24, 32, 46, 230),
+            border_col,
+            text_dim,
+        )
+    };
+    let (rt_w, rt_h) = RgbaCanvas::measure_badge_pill(rt_label, 1);
+    canvas.draw_badge_pill(
+        PixelRect::new((HUD_WIDTH as i32) - rt_w - 4, 5, rt_w, rt_h),
+        rt_label,
+        1,
+        rt_bg,
+        rt_border,
+        rt_fg,
+    );
 
     // 2. Center-Top Golden Pause Banner (when Space-paused for 3D-SoM Director Bridge)
     if state.paused {
@@ -246,11 +273,11 @@ pub fn render_hud_canvas(state: &HudState) -> RgbaCanvas {
     }
 
     let legend = if state.qinghe.is_some() {
-        "WASD:Move C:Crouch E:Takedown F:Fire R:Cutaway 1-4:Cam SPC:Pause+Click I:SoM H:Reset F12:PNG ESC:Quit"
+        "WASD:Move C:Crouch E:Takedown F:Fire R:Cut T:RT-GI 1-4:Cam SPC:Pause I:SoM H:Reset F12:PNG ESC:Quit"
     } else if state.fps_rifle.is_some() {
-        "TAB:Warhorse F/G:BoltPull/Rel M:Mag R:Sway Drag/Arrows/QZ:Orbit +/-:Zoom F12:PNG ESC:Quit"
+        "TAB:Warhorse T:RT-GI F/G:Bolt M:Mag R:Sway Drag/Arrows/QZ:Orbit +/-:Zoom F12:PNG ESC:Quit"
     } else {
-        "TAB:5000kmRifle W/S:Speed A/D:Steer Drag/Arrows/QZ:Orbit +/-:Zoom F12:PNG ESC:Quit"
+        "TAB:5000kmRifle T:RT-GI W/S:Speed A/D:Steer Drag/Arrows/QZ:Orbit +/-:Zoom F12:PNG ESC:Quit"
     };
     canvas.draw_text(8, bot_y + 17, legend, 1, text_dim);
 

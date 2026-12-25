@@ -17,7 +17,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::{mpsc, Arc};
 
-use glam::{I64Vec3, Vec3};
+use glam::{I64Vec3, Mat4, Vec3};
 use nomos_character::{
     resolve_camera_rig, resolve_camera_rig_with_physics, step_free_director, CameraPerspectiveMode,
     CameraRigInput, JoltKccWorld, KccConfig, KccGroundState, KccHandle, KccStepOutput,
@@ -33,9 +33,11 @@ use nomos_mcp::{
 use nomos_physics::{
     BodyCreateDesc, BodyMotionKind, ColliderShape, JoltPhysicsWorld, PhysicsStepConfig,
 };
+#[cfg(target_os = "macos")]
+use nomos_rhi::{CompiledMetalHwRtShader, MetalRayTracingBackend, MetalRtFrameConfig};
 use nomos_rhi::{
-    CompiledShaderPair, GeometryVisibilityMask, SceneCameraView, SceneRenderSnapshot,
-    SlangCompiler, WindowSurfaceBackend,
+    CompiledShaderPair, GeometryVisibilityMask, MetalRtCutawayRoof, SceneCameraView,
+    SceneRenderSnapshot, SlangCompiler, WindowSurfaceBackend,
 };
 use nomos_world_ir::{
     resolve_scene_directory, rotate_xz_um_by_yaw, IrValue, PrefabColliderSpec,
@@ -49,6 +51,8 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{Window, WindowAttributes, WindowId};
 
+#[cfg(target_os = "macos")]
+use crate::rt_probe::resolve_metal_hw_rt_shader_path;
 use crate::{parse_size_arg, resolve_default_shader_path};
 
 pub(crate) const DEFAULT_PLAY_SCENE_DIR: &str = "cartridges/tactical_stealth/scenes/m01_qinghe_relay";
@@ -76,6 +80,7 @@ pub(crate) struct PlayOptions {
     pub scene_dir: PathBuf,
     pub width: u32,
     pub height: u32,
+    pub rt_enabled: bool,
     pub smoke_window: bool,
     pub capture_dir: PathBuf,
 }
@@ -86,6 +91,7 @@ impl Default for PlayOptions {
             scene_dir: PathBuf::from(DEFAULT_PLAY_SCENE_DIR),
             width: DEFAULT_PLAY_WIDTH,
             height: DEFAULT_PLAY_HEIGHT,
+            rt_enabled: false,
             smoke_window: false,
             capture_dir: PathBuf::from(DEFAULT_PLAY_CAPTURE_DIR),
         }
@@ -113,6 +119,10 @@ pub(crate) fn parse_play_args(args: &[String]) -> Result<PlayOptions, String> {
                 opts.height = h;
                 idx += 2;
             }
+            "--rt" => {
+                opts.rt_enabled = true;
+                idx += 1;
+            }
             "--smoke-window" => {
                 opts.smoke_window = true;
                 idx += 1;
@@ -126,7 +136,7 @@ pub(crate) fn parse_play_args(args: &[String]) -> Result<PlayOptions, String> {
             }
             other => {
                 return Err(format!(
-                    "Unknown option '{other}' for `nomos play`.\nUsage: nomos play [--scene <dir>] [--size <WxH>] [--smoke-window] [--capture-dir <dir>]"
+                    "Unknown option '{other}' for `nomos play`.\nUsage: nomos play [--scene <dir>] [--size <WxH>] [--rt] [--smoke-window] [--capture-dir <dir>]"
                 ));
             }
         }
@@ -544,6 +554,7 @@ pub(crate) struct HudState<'a> {
     pub crouched: bool,
     pub sprinting: bool,
     pub roof_cutaway: bool,
+    pub rt_enabled: bool,
     pub paused: bool,
     pub selected: Option<&'a SelectedEntityInfo>,
     pub cursor_norm: (f32, f32),
@@ -617,6 +628,63 @@ pub(crate) fn build_play_snapshot(
     snapshot
 }
 
+/// Computes universal hardware BVH [`MetalRtCutawayRoof`] occluders (`ROOF_CUTAWAY_NO_LEAK` = `0b10`)
+/// matching every hidden roof layer and sliced upper structural volume in `lockfile`.
+pub(crate) fn build_play_cutaway_roofs(
+    lockfile: &ResolvedSceneLockfile,
+    camera_origin: WorldPos,
+) -> Vec<MetalRtCutawayRoof> {
+    let mut roofs = Vec::new();
+    for rec in &lockfile.entities {
+        if rec.bounds_um.is_zero_volume() {
+            continue;
+        }
+        let size = rec.bounds_um.size_um();
+        let sx = (size[0].max(100_000) as f64 / 1e6) as f32;
+        let sy = (size[1].max(100_000) as f64 / 1e6) as f32;
+        let sz = (size[2].max(100_000) as f64 / 1e6) as f32;
+        let min_y_m = (rec.bounds_um.min_um[1] as f64 / 1e6) as f32;
+        let max_y_m = (rec.bounds_um.max_um[1] as f64 / 1e6) as f32;
+        let cx = ((rec.bounds_um.min_um[0] + rec.bounds_um.max_um[0]) as f64 / 2e6) as f32;
+        let cy = ((rec.bounds_um.min_um[1] + rec.bounds_um.max_um[1]) as f64 / 2e6) as f32;
+        let cz = ((rec.bounds_um.min_um[2] + rec.bounds_um.max_um[2]) as f64 / 2e6) as f32;
+
+        let is_cutaway_layer = matches!(
+            rec.merged_fields.get("cutaway_layer"),
+            Some(IrValue::Int(layer)) if *layer > 0
+        ) || rec.id.to_ascii_lowercase().contains("roof");
+
+        let base_tf =
+            rec.world_pos
+                .camera_relative_transform_f32(camera_origin, rec.yaw_micro_rad, 0);
+
+        if is_cutaway_layer {
+            let model = (base_tf
+                * Mat4::from_translation(Vec3::new(cx, cy, cz))
+                * Mat4::from_scale(Vec3::new(sx, sy, sz)))
+            .to_cols_array_2d();
+            roofs.push(MetalRtCutawayRoof {
+                model,
+                base_color: [0.42, 0.34, 0.26, 1.0],
+                visibility_mask: GeometryVisibilityMask::ROOF_CUTAWAY_NO_LEAK,
+            });
+        } else if rec.bounds_um.max_um[1] > 2_800_000 && min_y_m < 2.55 {
+            let upper_h = (max_y_m - 2.6_f32).max(0.15);
+            let upper_cy = 2.6_f32 + upper_h * 0.5;
+            let model = (base_tf
+                * Mat4::from_translation(Vec3::new(cx, upper_cy, cz))
+                * Mat4::from_scale(Vec3::new(sx, upper_h, sz)))
+            .to_cols_array_2d();
+            roofs.push(MetalRtCutawayRoof {
+                model,
+                base_color: [0.46, 0.38, 0.28, 1.0],
+                visibility_mask: GeometryVisibilityMask::ROOF_CUTAWAY_NO_LEAK,
+            });
+        }
+    }
+    roofs
+}
+
 /// Renders crisp semi-transparent 2D HUD bars + golden pause/anchor banner onto `RgbaCanvas`.
 pub(crate) fn render_play_hud(state: &HudState<'_>) -> RgbaCanvas {
     let w = HUD_LOGICAL_WIDTH;
@@ -635,7 +703,7 @@ pub(crate) fn render_play_hud(state: &HudState<'_>) -> RgbaCanvas {
     canvas.fill_rect(0, 0, w as i32, 30, bar_bg);
     canvas.fill_rect(0, 29, w as i32, 1, border_cyan);
 
-    let scene_short: String = state.scene_id.chars().take(40).collect();
+    let scene_short: String = state.scene_id.chars().take(32).collect();
     let fps_i = DetMath::round_f32(state.fps.clamp(0.0, 999.0)) as i32;
     let line1 = format!(
         "NOMOS PLAY | {} | TICK:{} | {:>3} FPS",
@@ -670,19 +738,39 @@ pub(crate) fn render_play_hud(state: &HudState<'_>) -> RgbaCanvas {
     );
     canvas.draw_text(8, 17, &line2, 1, text_dim);
 
-    // Top-right cutaway / live status badge
+    // Top-right cutaway + hardware RT status badges
     let (badge_txt, badge_bg, badge_border) = if state.roof_cutaway {
         ("CUTAWAY:ON", Rgba8::rgba(68, 42, 8, 235), amber)
     } else {
         ("CUTAWAY:OFF", Rgba8::rgba(14, 40, 32, 230), emerald)
     };
     let (bw, bh) = RgbaCanvas::measure_badge_pill(badge_txt, 1);
+    let cutaway_x = (w as i32) - bw - 8;
     canvas.draw_badge_pill(
-        nomos_mcp::PixelRect::new((w as i32) - bw - 8, 7, bw, bh),
+        nomos_mcp::PixelRect::new(cutaway_x, 7, bw, bh),
         badge_txt,
         1,
         badge_bg,
         badge_border,
+        text_hi,
+    );
+
+    let (rt_txt, rt_bg, rt_border) = if state.rt_enabled {
+        (
+            "RT:METAL-HW+FX",
+            Rgba8::rgba(8, 52, 66, 238),
+            Rgba8::rgb(56, 224, 240),
+        )
+    } else {
+        ("RASTER", Rgba8::rgba(22, 32, 48, 224), border_cyan)
+    };
+    let (rt_bw, rt_bh) = RgbaCanvas::measure_badge_pill(rt_txt, 1);
+    canvas.draw_badge_pill(
+        nomos_mcp::PixelRect::new(cutaway_x - rt_bw - 6, 7, rt_bw, rt_bh),
+        rt_txt,
+        1,
+        rt_bg,
+        rt_border,
         text_hi,
     );
 
@@ -764,7 +852,7 @@ pub(crate) fn render_play_hud(state: &HudState<'_>) -> RgbaCanvas {
     canvas.draw_text(
         8,
         bot_y + 17,
-        "WASD:Move Shift:Sprint C:Crouch 1-4:Cam RMB/Arr:Orbit R:Cutaway Space:Pause+Click I:SoM F12:Snap Esc:Quit",
+        "WASD:Move Shift:Run C:Crouch 1-4:Cam RMB:Orbit R:Cut T:RT-GI Space:Pause+Click I:SoM F12:Snap Esc:Quit",
         1,
         text_dim,
     );
@@ -999,6 +1087,19 @@ struct PlayApp {
     window: Option<Arc<Window>>,
     surface: Option<WindowSurfaceBackend>,
 
+    // Apple Silicon Metal 4 HW RT + MetalFX live toggle state
+    rt_enabled: bool,
+    #[cfg(target_os = "macos")]
+    rt_shader_path: PathBuf,
+    #[cfg(target_os = "macos")]
+    rt_shader: Option<CompiledMetalHwRtShader>,
+    #[cfg(target_os = "macos")]
+    rt_backend: Option<MetalRayTracingBackend>,
+    #[cfg(target_os = "macos")]
+    rt_frame_index: u32,
+    #[cfg(target_os = "macos")]
+    rt_reset_pending: bool,
+
     // Interactive input & simulation state
     keys_held: BTreeSet<KeyCode>,
     right_mouse_down: bool,
@@ -1040,6 +1141,34 @@ impl PlayApp {
             HotReloadWatcher::start(&opts.scene_dir, &shader_path).ok()
         };
 
+        #[cfg(target_os = "macos")]
+        let rt_shader_path = resolve_metal_hw_rt_shader_path();
+        #[cfg(target_os = "macos")]
+        let (rt_enabled, rt_shader, rt_backend) = if opts.rt_enabled {
+            let compiled = SlangCompiler::compile_metal_hw_rt_with_fallback(&rt_shader_path)
+                .map_err(|e| format!("compile HW RT shader '{}': {e}", rt_shader_path.display()))?;
+            let backend = MetalRayTracingBackend::new_headless()
+                .map_err(|e| format!("init MetalRayTracingBackend: {e}"))?;
+            if !backend.capabilities().supports_raytracing {
+                return Err(format!(
+                    "Metal device '{}' does not support hardware ray tracing",
+                    backend.device_name()
+                ));
+            }
+            (true, Some(compiled), Some(backend))
+        } else {
+            (false, None, None)
+        };
+        #[cfg(not(target_os = "macos"))]
+        let rt_enabled = {
+            if opts.rt_enabled {
+                eprintln!(
+                    "[nomos play] --rt requires macOS Apple Silicon Metal 4 HW RT; falling back to Raster PBR."
+                );
+            }
+            false
+        };
+
         Ok(Self {
             opts,
             shader_path,
@@ -1050,6 +1179,17 @@ impl PlayApp {
             watcher,
             window: None,
             surface: None,
+            rt_enabled,
+            #[cfg(target_os = "macos")]
+            rt_shader_path,
+            #[cfg(target_os = "macos")]
+            rt_shader,
+            #[cfg(target_os = "macos")]
+            rt_backend,
+            #[cfg(target_os = "macos")]
+            rt_frame_index: 0,
+            #[cfg(target_os = "macos")]
+            rt_reset_pending: true,
             keys_held: BTreeSet::new(),
             right_mouse_down: false,
             cursor_px: (640.0, 360.0),
@@ -1075,6 +1215,123 @@ impl PlayApp {
     fn set_toast(&mut self, msg: impl Into<String>) {
         self.toast_text = Some(msg.into());
         self.toast_ticks_left = 180;
+    }
+
+    fn mark_rt_history_reset(&mut self) {
+        #[cfg(target_os = "macos")]
+        {
+            self.rt_reset_pending = true;
+            self.rt_frame_index = 0;
+            if let Some(rt) = &mut self.rt_backend {
+                rt.reset_temporal_history();
+            }
+        }
+    }
+
+    fn toggle_rt_mode(&mut self) {
+        #[cfg(target_os = "macos")]
+        {
+            if self.rt_enabled {
+                self.rt_enabled = false;
+                self.set_toast("RENDERER: RASTER PBR");
+                println!("[nomos play] Switched renderer -> Raster PBR");
+                return;
+            }
+            if self.rt_shader.is_none() {
+                match SlangCompiler::compile_metal_hw_rt_with_fallback(&self.rt_shader_path) {
+                    Ok(s) => self.rt_shader = Some(s),
+                    Err(err) => {
+                        self.set_toast(format!("RT SHADER ERR: {err}"));
+                        return;
+                    }
+                }
+            }
+            if self.rt_backend.is_none() {
+                match MetalRayTracingBackend::new_headless() {
+                    Ok(b) if b.capabilities().supports_raytracing => {
+                        self.rt_backend = Some(b);
+                    }
+                    Ok(b) => {
+                        self.set_toast(format!(
+                            "METAL DEVICE '{}' LACKS HW RT",
+                            b.device_name()
+                        ));
+                        return;
+                    }
+                    Err(err) => {
+                        self.set_toast(format!("RT INIT ERR: {err}"));
+                        return;
+                    }
+                }
+            }
+            self.rt_enabled = true;
+            self.mark_rt_history_reset();
+            let dev = self
+                .rt_backend
+                .as_ref()
+                .map_or("Apple Metal", MetalRayTracingBackend::device_name)
+                .to_owned();
+            let msg = format!("RT:METAL-HW+FX ON ({dev} | RayQuery + MetalFX)");
+            println!("[nomos play] {msg}");
+            self.set_toast(msg);
+        }
+
+        #[cfg(not(target_os = "macos"))]
+        {
+            self.set_toast("HARDWARE RT REQUIRES MACOS APPLE SILICON");
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn render_hw_rt_frame(
+        &mut self,
+        cam_view: SceneCameraView,
+        target_w: u32,
+        target_h: u32,
+    ) -> Result<nomos_rhi::RenderedFrame, String> {
+        let rt_h = 360_u32.min(target_h.max(96));
+        let rt_w = ((u64::from(target_w.max(128)) * u64::from(rt_h)) / u64::from(target_h.max(1)))
+            .clamp(128, 800) as u32;
+        let snap = build_play_snapshot(
+            &self.lockfile,
+            cam_view,
+            rt_w,
+            rt_h,
+            self.roof_cutaway,
+            self.selected.as_ref().map(|s| s.ir_node_id.as_str()),
+            self.camera.mode,
+            self.physics.last_kcc.position,
+            self.avatar_yaw_micro_rad,
+            self.crouched,
+        );
+        let cutaway_roof_boxes = if self.roof_cutaway {
+            build_play_cutaway_roofs(&self.lockfile, cam_view.origin)
+        } else {
+            Vec::new()
+        };
+        let shader = self
+            .rt_shader
+            .as_ref()
+            .ok_or_else(|| "HW RT shader missing".to_owned())?;
+        let rt = self
+            .rt_backend
+            .as_mut()
+            .ok_or_else(|| "MetalRayTracingBackend missing".to_owned())?;
+        let cfg = MetalRtFrameConfig {
+            frame_index: self.rt_frame_index,
+            reset_history: self.rt_reset_pending,
+            enable_metalfx_denoiser: true,
+            capture_noisy_comparison: false,
+            sun_softness_rad: 0.061,
+            gi_bounce_intensity: 1.0,
+            cutaway_roof_boxes,
+        };
+        let out = rt
+            .render_scene(shader, &snap, &cfg)
+            .map_err(|e| format!("MetalRayTracingBackend::render_scene: {e}"))?;
+        self.rt_frame_index = self.rt_frame_index.wrapping_add(1);
+        self.rt_reset_pending = false;
+        Ok(out.frame)
     }
 
     fn is_sprinting(&self) -> bool {
@@ -1224,8 +1481,19 @@ impl PlayApp {
                 }
                 Err(err) => self.set_toast(format!("HOT-RELOAD SLANG ERR: {err}")),
             }
+            #[cfg(target_os = "macos")]
+            if self.rt_shader.is_some() {
+                match SlangCompiler::compile_metal_hw_rt_with_fallback(&self.rt_shader_path) {
+                    Ok(new_rt) => {
+                        self.rt_shader = Some(new_rt);
+                        parts.push("RT-SLANG");
+                    }
+                    Err(err) => self.set_toast(format!("HOT-RELOAD RT-SLANG ERR: {err}")),
+                }
+            }
         }
         if !parts.is_empty() {
+            self.mark_rt_history_reset();
             #[allow(clippy::disallowed_types, clippy::disallowed_methods)]
             let ms = start.elapsed().as_millis();
             let msg = format!("HOT-RELOAD {} OK ({ms}ms)", parts.join("+"));
@@ -1336,10 +1604,13 @@ impl PlayApp {
 
     fn capture_screenshot_png(&mut self) {
         let sprinting = self.is_sprinting();
-        let Some(surface) = &mut self.surface else {
+        let Some((w, h, backend_name)) = self
+            .surface
+            .as_ref()
+            .map(|s| (s.size().0, s.size().1, s.backend_name().to_owned()))
+        else {
             return;
         };
-        let (w, h) = surface.size();
         let Ok((rig, cam_view)) = self.camera.resolve(
             self.physics.last_kcc.position,
             self.crouched,
@@ -1347,6 +1618,61 @@ impl PlayApp {
         ) else {
             return;
         };
+        let hud = render_play_hud(&HudState {
+            scene_id: &self.lockfile.scene_id,
+            tick: self.tick,
+            fps: self.fps_smoothed,
+            camera_mode: self.camera.mode,
+            spring_arm_occluded: rig.occluded,
+            kcc_pos: self.physics.last_kcc.position,
+            ground_state: self.physics.last_kcc.ground_state,
+            crouched: self.crouched,
+            sprinting,
+            roof_cutaway: self.roof_cutaway,
+            rt_enabled: self.rt_enabled,
+            paused: self.paused,
+            selected: self.selected.as_ref(),
+            cursor_norm: (
+                (self.cursor_px.0 as f32) / (w.max(1) as f32),
+                (self.cursor_px.1 as f32) / (h.max(1) as f32),
+            ),
+            entity_count: self.lockfile.entities.len(),
+            collider_count: self.physics.static_collider_count,
+            backend_label: &backend_name,
+            toast: self.toast_text.as_deref(),
+        });
+        let path = Path::new(SCREENSHOT_OUT_DIR)
+            .join(format!("nomos_play_tick_{:06}.png", self.tick.0));
+
+        #[cfg(target_os = "macos")]
+        if self.rt_enabled {
+            match self.render_hw_rt_frame(cam_view, w, h) {
+                Ok(rt_frame) => {
+                    let Some(surface) = &mut self.surface else {
+                        return;
+                    };
+                    match surface
+                        .composite_rgba8_with_hud_offscreen(
+                            &rt_frame.rgba8,
+                            rt_frame.width,
+                            rt_frame.height,
+                            Some((&hud.pixels, hud.width, hud.height)),
+                        )
+                        .and_then(|frame| frame.write_png(&path))
+                    {
+                        Ok(()) => {
+                            let msg = format!("RT SCREENSHOT SAVED -> {}", path.display());
+                            println!("[nomos play] {msg}");
+                            self.set_toast(msg);
+                        }
+                        Err(err) => self.set_toast(format!("SCREENSHOT ERR: {err}")),
+                    }
+                }
+                Err(err) => self.set_toast(format!("RT SCREENSHOT ERR: {err}")),
+            }
+            return;
+        }
+
         let snap = build_play_snapshot(
             &self.lockfile,
             cam_view,
@@ -1359,32 +1685,15 @@ impl PlayApp {
             self.avatar_yaw_micro_rad,
             self.crouched,
         );
-        let hud = render_play_hud(&HudState {
-            scene_id: &self.lockfile.scene_id,
-            tick: self.tick,
-            fps: self.fps_smoothed,
-            camera_mode: self.camera.mode,
-            spring_arm_occluded: rig.occluded,
-            kcc_pos: self.physics.last_kcc.position,
-            ground_state: self.physics.last_kcc.ground_state,
-            crouched: self.crouched,
-            sprinting,
-            roof_cutaway: self.roof_cutaway,
-            paused: self.paused,
-            selected: self.selected.as_ref(),
-            cursor_norm: (
-                (self.cursor_px.0 as f32) / (w.max(1) as f32),
-                (self.cursor_px.1 as f32) / (h.max(1) as f32),
-            ),
-            entity_count: self.lockfile.entities.len(),
-            collider_count: self.physics.static_collider_count,
-            backend_label: surface.backend_name(),
-            toast: self.toast_text.as_deref(),
-        });
-        let path = Path::new(SCREENSHOT_OUT_DIR)
-            .join(format!("nomos_play_tick_{:06}.png", self.tick.0));
+        let Some(surface) = &mut self.surface else {
+            return;
+        };
         match surface
-            .render_offscreen_with_hud(&self.shaders, &snap, Some((&hud.pixels, hud.width, hud.height)))
+            .render_offscreen_with_hud(
+                &self.shaders,
+                &snap,
+                Some((&hud.pixels, hud.width, hud.height)),
+            )
             .and_then(|frame| frame.write_png(&path))
         {
             Ok(()) => {
@@ -1525,6 +1834,7 @@ impl PlayApp {
                 crouched: self.crouched,
                 sprinting: false,
                 roof_cutaway: self.roof_cutaway,
+                rt_enabled: self.rt_enabled,
                 paused: self.paused,
                 selected: self.selected.as_ref(),
                 cursor_norm: (
@@ -1642,15 +1952,59 @@ impl PlayApp {
 
     fn render_live_frame(&mut self) -> Result<(), String> {
         let sprinting = self.is_sprinting();
-        let Some(surface) = &mut self.surface else {
+        let Some((w, h, backend_name)) = self
+            .surface
+            .as_ref()
+            .map(|s| (s.size().0, s.size().1, s.backend_name().to_owned()))
+        else {
             return Ok(());
         };
-        let (w, h) = surface.size();
         let (rig, cam_view) = self.camera.resolve(
             self.physics.last_kcc.position,
             self.crouched,
             &self.physics.camera_physics,
         )?;
+        let hud = render_play_hud(&HudState {
+            scene_id: &self.lockfile.scene_id,
+            tick: self.tick,
+            fps: self.fps_smoothed,
+            camera_mode: self.camera.mode,
+            spring_arm_occluded: rig.occluded,
+            kcc_pos: self.physics.last_kcc.position,
+            ground_state: self.physics.last_kcc.ground_state,
+            crouched: self.crouched,
+            sprinting,
+            roof_cutaway: self.roof_cutaway,
+            rt_enabled: self.rt_enabled,
+            paused: self.paused,
+            selected: self.selected.as_ref(),
+            cursor_norm: (
+                (self.cursor_px.0 as f32) / (w.max(1) as f32),
+                (self.cursor_px.1 as f32) / (h.max(1) as f32),
+            ),
+            entity_count: self.lockfile.entities.len(),
+            collider_count: self.physics.static_collider_count,
+            backend_label: &backend_name,
+            toast: self.toast_text.as_deref(),
+        });
+
+        #[cfg(target_os = "macos")]
+        if self.rt_enabled {
+            let rt_frame = self.render_hw_rt_frame(cam_view, w, h)?;
+            let Some(surface) = &mut self.surface else {
+                return Ok(());
+            };
+            surface
+                .present_rgba8_with_hud(
+                    &rt_frame.rgba8,
+                    rt_frame.width,
+                    rt_frame.height,
+                    Some((&hud.pixels, hud.width, hud.height)),
+                )
+                .map_err(|e| format!("present_rgba8_with_hud: {e}"))?;
+            return Ok(());
+        }
+
         let snap = build_play_snapshot(
             &self.lockfile,
             cam_view,
@@ -1663,28 +2017,9 @@ impl PlayApp {
             self.avatar_yaw_micro_rad,
             self.crouched,
         );
-        let hud = render_play_hud(&HudState {
-            scene_id: &self.lockfile.scene_id,
-            tick: self.tick,
-            fps: self.fps_smoothed,
-            camera_mode: self.camera.mode,
-            spring_arm_occluded: rig.occluded,
-            kcc_pos: self.physics.last_kcc.position,
-            ground_state: self.physics.last_kcc.ground_state,
-            crouched: self.crouched,
-            sprinting,
-            roof_cutaway: self.roof_cutaway,
-            paused: self.paused,
-            selected: self.selected.as_ref(),
-            cursor_norm: (
-                (self.cursor_px.0 as f32) / (w.max(1) as f32),
-                (self.cursor_px.1 as f32) / (h.max(1) as f32),
-            ),
-            entity_count: self.lockfile.entities.len(),
-            collider_count: self.physics.static_collider_count,
-            backend_label: surface.backend_name(),
-            toast: self.toast_text.as_deref(),
-        });
+        let Some(surface) = &mut self.surface else {
+            return Ok(());
+        };
         surface
             .render_and_present(
                 &self.shaders,
@@ -1813,6 +2148,7 @@ impl ApplicationHandler for PlayApp {
                                     &self.physics.camera_physics,
                                 ) {
                                     self.camera.switch_mode(CameraMode::Tactical, &rig);
+                                    self.mark_rt_history_reset();
                                 }
                             }
                             KeyCode::Digit2 => {
@@ -1822,6 +2158,7 @@ impl ApplicationHandler for PlayApp {
                                     &self.physics.camera_physics,
                                 ) {
                                     self.camera.switch_mode(CameraMode::OverTheShoulder, &rig);
+                                    self.mark_rt_history_reset();
                                 }
                             }
                             KeyCode::Digit3 => {
@@ -1831,6 +2168,7 @@ impl ApplicationHandler for PlayApp {
                                     &self.physics.camera_physics,
                                 ) {
                                     self.camera.switch_mode(CameraMode::FirstPerson, &rig);
+                                    self.mark_rt_history_reset();
                                 }
                             }
                             KeyCode::Digit4 => {
@@ -1840,6 +2178,7 @@ impl ApplicationHandler for PlayApp {
                                     &self.physics.camera_physics,
                                 ) {
                                     self.camera.switch_mode(CameraMode::FreeFlight, &rig);
+                                    self.mark_rt_history_reset();
                                 }
                             }
                             KeyCode::KeyC => {
@@ -1847,6 +2186,10 @@ impl ApplicationHandler for PlayApp {
                             }
                             KeyCode::KeyR => {
                                 self.roof_cutaway = !self.roof_cutaway;
+                                self.mark_rt_history_reset();
+                            }
+                            KeyCode::KeyT => {
+                                self.toggle_rt_mode();
                             }
                             KeyCode::Space => {
                                 self.paused = !self.paused;
@@ -1967,6 +2310,7 @@ mod tests {
         let def = parse_play_args(&[]).expect("default args");
         assert_eq!(def.scene_dir, Path::new(DEFAULT_PLAY_SCENE_DIR));
         assert_eq!((def.width, def.height), (1280, 720));
+        assert!(!def.rt_enabled);
         assert!(!def.smoke_window);
         assert_eq!(def.capture_dir, Path::new(DEFAULT_PLAY_CAPTURE_DIR));
 
@@ -1975,6 +2319,7 @@ mod tests {
             "scenes/custom".to_owned(),
             "--size".to_owned(),
             "960x540".to_owned(),
+            "--rt".to_owned(),
             "--smoke-window".to_owned(),
             "--capture-dir".to_owned(),
             "target/custom_cap".to_owned(),
@@ -1982,11 +2327,31 @@ mod tests {
         .expect("custom args");
         assert_eq!(custom.scene_dir, Path::new("scenes/custom"));
         assert_eq!((custom.width, custom.height), (960, 540));
+        assert!(custom.rt_enabled);
         assert!(custom.smoke_window);
         assert_eq!(custom.capture_dir, Path::new("target/custom_cap"));
 
         assert!(parse_play_args(&["--bogus".to_owned()]).is_err());
         assert!(parse_play_args(&["--size".to_owned(), "bad".to_owned()]).is_err());
+    }
+
+    #[test]
+    fn build_play_cutaway_roofs_extracts_cutaway_layers_and_sliced_upper_volumes() {
+        let lockfile = resolve_scene_directory(&workspace_scene_dir()).expect("resolve scene");
+        let cam_origin = WorldPos::from_meters_i64(18, 14, 14).expect("cam origin");
+        let roofs = build_play_cutaway_roofs(&lockfile, cam_origin);
+        // Qinghe M01 has cutaway_layer=1 gatehouse + tall watchtower/wall sliced above 2.6m.
+        assert!(
+            roofs.len() >= 3,
+            "expected >= 3 hardware BVH cutaway roofs, got {}",
+            roofs.len()
+        );
+        for roof in &roofs {
+            assert_eq!(
+                roof.visibility_mask,
+                GeometryVisibilityMask::ROOF_CUTAWAY_NO_LEAK
+            );
+        }
     }
 
     #[test]
@@ -2060,6 +2425,7 @@ mod tests {
             crouched: false,
             sprinting: true,
             roof_cutaway: true,
+            rt_enabled: false,
             paused: false,
             selected: None,
             cursor_norm: (0.5, 0.5),
@@ -2069,6 +2435,11 @@ mod tests {
             toast: None,
         };
         let live_hud = render_play_hud(&base_state);
+        let rt_hud = render_play_hud(&HudState {
+            rt_enabled: true,
+            ..base_state
+        });
+        assert_ne!(live_hud.blake3_hex(), rt_hud.blake3_hex());
         assert_eq!((live_hud.width, live_hud.height), (640, 360));
         // Center viewport pixel must remain transparent so 3D scene renders cleanly.
         let center_idx = ((180 * 640 + 320) * 4) as usize;

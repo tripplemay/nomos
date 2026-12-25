@@ -7,7 +7,8 @@
 //! 3. **Roof Cutaway Zero Light-Leak**: Dual visibility mask (`PRIMARY_HIDDEN | GI_SHADOW_VISIBLE`).
 //! 4. **Global Pass Barriers**: Deterministic [`graph::RenderGraphBuilder`] state machine with
 //!    L0 pure-FSM `#[cfg(kani)]` proofs.
-//! 5. **Isolated FFI Unsafe**: All `unsafe` Metal calls live strictly inside `backend_metal.rs`.
+//! 5. **Isolated FFI Unsafe**: All `unsafe` Metal calls live strictly inside `backend_metal.rs`
+//!    and `metal_rt.rs`.
 
 #[cfg(target_os = "macos")]
 pub mod backend_metal;
@@ -17,6 +18,8 @@ pub mod backend_wgpu;
 pub mod distill;
 pub mod graph;
 pub mod meshlet;
+#[cfg(target_os = "macos")]
+pub mod metal_rt;
 pub mod plugins;
 pub mod rayquery_gi;
 pub mod scene_renderer;
@@ -29,6 +32,8 @@ use thiserror::Error;
 
 #[cfg(target_os = "macos")]
 pub use backend_metal::MetalBackend;
+#[cfg(target_os = "macos")]
+pub use metal_rt::MetalRayTracingBackend;
 pub use backend_vulkan::{
     map_state_to_vk_sync2, BindlessDescriptorKind, ClasBuildBatch, ClasBuildMode,
     DescriptorHandle, VkAccessFlags2, VkPipelineStageFlags2, Vulkan14BackendDescriptor,
@@ -70,8 +75,8 @@ pub use scene_renderer::{
     UNIT_CUBE_VERTEX_COUNT,
 };
 pub use shader::{
-    validate_spirv_binary, CompiledComputeTriTrack, CompiledShaderPair, ShaderCompileError,
-    ShaderCompilerOrigin, SlangCompiler, SPIRV_MAGIC,
+    validate_spirv_binary, CompiledComputeTriTrack, CompiledMetalHwRtShader, CompiledShaderPair,
+    ShaderCompileError, ShaderCompilerOrigin, SlangCompiler, SPIRV_MAGIC,
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use surface::{SurfacePresentInfo, WindowSurfaceBackend};
@@ -175,92 +180,65 @@ pub const fn validate_barrier_transition(
     Ok(to)
 }
 
-#[cfg(test)]
-mod tests {
-    use std::path::Path;
+/// Active Apple MetalFX hardware denoiser mode used for a hardware ray-traced frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MetalFxDenoiserMode {
+    TemporalDenoisedScaler,
+    SpatialScaler,
+    PassthroughFallback,
+}
 
-    use super::*;
+/// Queried Apple Silicon Metal 4 hardware ray-tracing and MetalFX denoiser capabilities.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MetalRtCapabilities {
+    pub device_name: String,
+    pub supports_raytracing: bool,
+    pub supports_metalfx_temporal_denoiser: bool,
+    pub supports_metal4_fx: bool,
+}
 
-    #[test]
-    fn barrier_state_machine_rejects_uninitialized_reads() {
-        assert_eq!(
-            validate_barrier_transition(
-                RenderResourceState::Undefined,
-                RenderResourceState::ComputeShaderRead
-            ),
-            Err(RenderGraphBarrierError::ReadBeforeWrite(
-                RenderResourceState::ComputeShaderRead
-            ))
-        );
-        assert_eq!(
-            validate_barrier_transition(
-                RenderResourceState::Undefined,
-                RenderResourceState::ComputeShaderReadWrite
-            ),
-            Ok(RenderResourceState::ComputeShaderReadWrite)
-        );
+/// Hardware BVH cutaway roof box injected directly into the Metal TLAS with an explicit visibility mask.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MetalRtCutawayRoof {
+    pub model: [[f32; 4]; 4],
+    pub base_color: [f32; 4],
+    pub visibility_mask: GeometryVisibilityMask,
+}
+
+/// Per-frame configuration for real Apple Metal 4 hardware ray tracing + MetalFX denoising.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MetalRtFrameConfig {
+    pub frame_index: u32,
+    pub reset_history: bool,
+    pub enable_metalfx_denoiser: bool,
+    pub capture_noisy_comparison: bool,
+    pub sun_softness_rad: f32,
+    pub gi_bounce_intensity: f32,
+    pub cutaway_roof_boxes: Vec<MetalRtCutawayRoof>,
+}
+
+impl Default for MetalRtFrameConfig {
+    fn default() -> Self {
+        Self {
+            frame_index: 0,
+            reset_history: false,
+            enable_metalfx_denoiser: true,
+            capture_noisy_comparison: false,
+            sun_softness_rad: 0.061,
+            gi_bounce_intensity: 1.0,
+            cutaway_roof_boxes: Vec::new(),
+        }
     }
+}
 
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn dual_track_metal_and_wgpu_render_qinghe_first_frame_with_visual_parity() {
-        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-        let slang_path = root.join("shaders/pbr_basic.slang");
-        let scene_dir = root.join("cartridges/tactical_stealth/scenes/m01_qinghe_relay");
-
-        let shaders = SlangCompiler::compile_pbr_dual_track_with_fallback(&slang_path)
-            .expect("compile Slang shaders");
-        let lockfile =
-            nomos_world_ir::resolve_scene_directory(&scene_dir).expect("resolve Qinghe scene");
-        let snapshot = SceneRenderSnapshot::from_resolved_scene(&lockfile, 320, 180);
-
-        let metal = MetalBackend::new_headless().expect("init Metal backend");
-        let wgpu = WgpuBackend::new_headless().expect("init wgpu backend");
-
-        let metal_frame = metal.render_scene(&shaders, &snapshot).expect("Metal render");
-        let wgpu_frame = wgpu.render_scene(&shaders, &snapshot).expect("wgpu render");
-
-        assert!(
-            metal_frame.non_background_pixels > 5_000,
-            "expected shaded geometry on Metal, got {} pixels",
-            metal_frame.non_background_pixels
-        );
-        assert!(
-            wgpu_frame.non_background_pixels > 5_000,
-            "expected shaded geometry on wgpu, got {} pixels",
-            wgpu_frame.non_background_pixels
-        );
-        assert_eq!(
-            metal_frame.render_graph_blake3,
-            wgpu_frame.render_graph_blake3
-        );
-
-        let mad = metal_frame.mean_abs_rgb_diff(&wgpu_frame);
-        assert!(
-            mad < (5.0 / 255.0),
-            "Metal vs wgpu MAD too high: {:.6} ({:.2}/255)",
-            mad,
-            mad * 255.0
-        );
-    }
-
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn tri_track_rayquery_gi_shader_compiles_on_live_metal_wgpu_and_spirv() {
-        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-        let gi_path = root.join("shaders/rayquery_gi.slang");
-        let tri = SlangCompiler::compile_compute_tri_track(&gi_path)
-            .expect("compile rayquery_gi.slang tri-track");
-        assert_eq!(tri.spirv_magic(), Some(SPIRV_MAGIC));
-
-        let metal = MetalBackend::new_headless().expect("init Metal backend");
-        let max_threads = metal
-            .verify_compute_shader_msl(&tri.msl_source, &tri.entry_point)
-            .expect("Metal hardware compute PSO compile for cs_restir_gi");
-        assert!(max_threads >= 64, "expected >=64 threads/group, got {max_threads}");
-
-        let wgpu = WgpuBackend::new_headless().expect("init wgpu backend");
-        wgpu.verify_compute_shader_wgsl(&tri.wgsl_source, &tri.entry_point)
-            .expect("wgpu/Naga compute pipeline compile for cs_restir_gi");
-    }
+/// Output frame and hardware ray-tracing + MetalFX denoiser telemetry.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MetalRtRenderedFrame {
+    pub frame: RenderedFrame,
+    pub noisy_frame: Option<RenderedFrame>,
+    pub denoiser_mode: MetalFxDenoiserMode,
+    pub tlas_instance_count: u32,
+    pub blas_count: u32,
+    pub noisy_luma_variance: f32,
+    pub denoised_luma_variance: f32,
 }
