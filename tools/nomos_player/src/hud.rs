@@ -6,7 +6,7 @@
 use cartridge_tactical_stealth::mission::AlertState;
 use nomos_core::CellId;
 use nomos_mcp::{PixelRect, Rgba8, RgbaCanvas};
-use nomos_rhi::GpuVendorKind;
+use nomos_rhi::{GpuVendorKind, VulkanRtPipelineMode};
 
 pub const HUD_WIDTH: u32 = 640;
 pub const HUD_HEIGHT: u32 = 360;
@@ -24,6 +24,26 @@ pub const fn vulkan_rt_hud_badge(vendor: GpuVendorKind) -> &'static str {
         GpuVendorKind::Nvidia => "RT:VK1.4-NV",
         GpuVendorKind::Amd => "RT:VK1.4-AMD",
         GpuVendorKind::Intel | GpuVendorKind::Apple | GpuVendorKind::Other(_) => "RT:VULKAN-RT",
+    }
+}
+
+/// Returns the frontier-pipeline-specific top-right HUD badge for Vulkan 1.4 Hardware RT.
+#[cfg_attr(
+    not(any(target_os = "windows", target_os = "linux")),
+    allow(dead_code)
+)]
+pub const fn vulkan_rt_pipeline_hud_badge(
+    vendor: GpuVendorKind,
+    mode: VulkanRtPipelineMode,
+) -> &'static str {
+    match mode {
+        VulkanRtPipelineMode::NvClasRayQuery => "RT:VK1.4-CLAS",
+        VulkanRtPipelineMode::MeshShaderHybrid => "RT:VK1.4-MESH",
+        VulkanRtPipelineMode::MeshShaderClasHybrid => "RT:VK1.4-M+C",
+        VulkanRtPipelineMode::NvSerHitObject => "RT:VK1.4-SER",
+        VulkanRtPipelineMode::AutoFrontier | VulkanRtPipelineMode::StandardRayQuery => {
+            vulkan_rt_hud_badge(vendor)
+        }
     }
 }
 

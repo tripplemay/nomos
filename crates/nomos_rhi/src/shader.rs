@@ -46,6 +46,30 @@ const EMBEDDED_VULKAN_HW_RT_DENOISE_SPV: &[u8] =
 const EMBEDDED_VULKAN_HW_RT_TONEMAP_SPV: &[u8] =
     include_bytes!("embedded/vulkan_hw_raytrace_tonemap.spv");
 
+/// Exact verified `slangc v2026.24.2` Vulkan 1.4 SPIR-V 1.6 Frontier `VK_EXT_mesh_shader` G-Buffer.
+const EMBEDDED_VULKAN_FRONTIER_MESH_SPV: &[u8] =
+    include_bytes!("embedded/vulkan_frontier_mesh.spv");
+
+/// Exact verified `slangc v2026.24.2` Vulkan 1.4 SPIR-V 1.6 Frontier 4-MRT G-Buffer Fragment.
+const EMBEDDED_VULKAN_FRONTIER_FRAG_SPV: &[u8] =
+    include_bytes!("embedded/vulkan_frontier_frag.spv");
+
+/// Exact verified `slangc v2026.24.2` Vulkan 1.4 SPIR-V 1.6 Frontier Deferred `RayQuery` Compute.
+const EMBEDDED_VULKAN_FRONTIER_DEFERRED_RT_SPV: &[u8] =
+    include_bytes!("embedded/vulkan_frontier_deferred_rt.spv");
+
+/// Exact verified `slangc v2026.24.2` Vulkan 1.4 SPIR-V 1.6 Frontier Ada/Blackwell Hardware SER RayGen.
+const EMBEDDED_VULKAN_FRONTIER_SER_RGEN_SPV: &[u8] =
+    include_bytes!("embedded/vulkan_frontier_ser_rgen.spv");
+
+/// Exact verified `slangc v2026.24.2` Vulkan 1.4 SPIR-V 1.6 Frontier SER no-op Miss stub.
+const EMBEDDED_VULKAN_FRONTIER_SER_RMISS_SPV: &[u8] =
+    include_bytes!("embedded/vulkan_frontier_ser_rmiss.spv");
+
+/// Exact verified `slangc v2026.24.2` Vulkan 1.4 SPIR-V 1.6 Frontier SER no-op ClosestHit stub.
+const EMBEDDED_VULKAN_FRONTIER_SER_RCHIT_SPV: &[u8] =
+    include_bytes!("embedded/vulkan_frontier_ser_rchit.spv");
+
 /// Origin of a compiled shader bundle.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ShaderCompilerOrigin {
@@ -117,6 +141,57 @@ impl CompiledVulkanHwRtShaders {
         let denoise_words = validate_spirv_binary(&self.denoise_spv)?;
         let tonemap_words = validate_spirv_binary(&self.tonemap_spv)?;
         Ok((rt_words, denoise_words, tonemap_words))
+    }
+}
+
+/// Compiled Vulkan 1.4 Ada Lovelace / Blackwell Frontier SPIR-V 1.6 shader bundle covering:
+/// - `VK_EXT_mesh_shader` G-Buffer (`mesh_spv`, `frag_spv`)
+/// - Deferred Compute Inline `VK_KHR_ray_query` (`deferred_rt_spv`)
+/// - `VK_NV_ray_tracing_invocation_reorder` HitObject RayGen (`ser_rgen_spv`, `ser_rmiss_spv`, `ser_rchit_spv`)
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CompiledVulkanFrontierShaders {
+    pub source_blake3: String,
+    pub mesh_spv: Vec<u8>,
+    pub frag_spv: Vec<u8>,
+    pub deferred_rt_spv: Vec<u8>,
+    pub ser_rgen_spv: Vec<u8>,
+    pub ser_rmiss_spv: Vec<u8>,
+    pub ser_rchit_spv: Vec<u8>,
+    pub compiler_origin: ShaderCompilerOrigin,
+    pub compile_duration_ms: u64,
+}
+
+impl CompiledVulkanFrontierShaders {
+    /// Returns the verified embedded SPIR-V 1.6 frontier shader bundle with zero filesystem I/O.
+    pub fn embedded_default() -> Result<Self, ShaderCompileError> {
+        let bundle = Self {
+            source_blake3: blake3::hash(EMBEDDED_VULKAN_FRONTIER_SER_RGEN_SPV)
+                .to_hex()
+                .to_string(),
+            mesh_spv: EMBEDDED_VULKAN_FRONTIER_MESH_SPV.to_vec(),
+            frag_spv: EMBEDDED_VULKAN_FRONTIER_FRAG_SPV.to_vec(),
+            deferred_rt_spv: EMBEDDED_VULKAN_FRONTIER_DEFERRED_RT_SPV.to_vec(),
+            ser_rgen_spv: EMBEDDED_VULKAN_FRONTIER_SER_RGEN_SPV.to_vec(),
+            ser_rmiss_spv: EMBEDDED_VULKAN_FRONTIER_SER_RMISS_SPV.to_vec(),
+            ser_rchit_spv: EMBEDDED_VULKAN_FRONTIER_SER_RCHIT_SPV.to_vec(),
+            compiler_origin: ShaderCompilerOrigin::EmbeddedFallback,
+            compile_duration_ms: 0,
+        };
+        bundle.validate_all()?;
+        Ok(bundle)
+    }
+
+    /// Validates all six SPIR-V 1.6 binaries (`magic == 0x07230203`) and returns their word counts:
+    /// `(mesh, frag, deferred_rt, ser_rgen, ser_rmiss, ser_rchit)`.
+    pub fn validate_all(&self) -> Result<[usize; 6], ShaderCompileError> {
+        Ok([
+            validate_spirv_binary(&self.mesh_spv)?,
+            validate_spirv_binary(&self.frag_spv)?,
+            validate_spirv_binary(&self.deferred_rt_spv)?,
+            validate_spirv_binary(&self.ser_rgen_spv)?,
+            validate_spirv_binary(&self.ser_rmiss_spv)?,
+            validate_spirv_binary(&self.ser_rchit_spv)?,
+        ])
     }
 }
 
@@ -753,6 +828,153 @@ impl SlangCompiler {
             raytrace_spv,
             denoise_spv,
             tonemap_spv,
+            compiler_origin: ShaderCompilerOrigin::SlangCli {
+                path: slangc.display().to_string(),
+                version,
+            },
+            compile_duration_ms: started.elapsed().as_millis() as u64,
+        };
+        compiled.validate_all()?;
+        Ok(compiled)
+    }
+
+    fn compile_spirv_1_6_stage(
+        slangc: &Path,
+        slang_path: &Path,
+        stage: &str,
+        entry_point: &str,
+        capability: Option<&str>,
+        out_path: &Path,
+    ) -> Result<Vec<u8>, ShaderCompileError> {
+        let mut cmd = Command::new(slangc);
+        cmd.arg(slang_path)
+            .arg("-target")
+            .arg("spirv")
+            .arg("-profile")
+            .arg("spirv_1_6");
+        if let Some(cap) = capability {
+            cmd.arg("-capability").arg(cap);
+        }
+        let output = cmd
+            .arg("-stage")
+            .arg(stage)
+            .arg("-entry")
+            .arg(entry_point)
+            .arg("-matrix-layout-column-major")
+            .arg("-o")
+            .arg(out_path)
+            .output()
+            .map_err(|e| ShaderCompileError::Io {
+                path: slangc.display().to_string(),
+                detail: e.to_string(),
+            })?;
+        if !output.status.success() {
+            return Err(ShaderCompileError::CompileFailed {
+                target: format!("spirv_1_6:{stage}:{entry_point}"),
+                stderr: String::from_utf8_lossy(&output.stderr).trim().to_owned(),
+            });
+        }
+        let bytes = fs::read(out_path).map_err(|e| ShaderCompileError::Io {
+            path: out_path.display().to_string(),
+            detail: e.to_string(),
+        })?;
+        validate_spirv_binary(&bytes)?;
+        Ok(bytes)
+    }
+
+    /// Compiles `shaders/vulkan_hw_frontier.slang` into all 6 SPIR-V 1.6 binaries using live
+    /// `slangc` when available, falling back cleanly to the verified embedded `.spv` bundle.
+    #[allow(clippy::disallowed_types, clippy::disallowed_methods)]
+    pub fn compile_vulkan_frontier_with_fallback(
+        slang_path: &Path,
+    ) -> Result<CompiledVulkanFrontierShaders, ShaderCompileError> {
+        let Some((slangc, version)) = Self::cached_cli_and_version().filter(|_| slang_path.is_file())
+        else {
+            return CompiledVulkanFrontierShaders::embedded_default();
+        };
+
+        let source_bytes = fs::read(slang_path).map_err(|e| ShaderCompileError::Io {
+            path: slang_path.display().to_string(),
+            detail: e.to_string(),
+        })?;
+        let source_blake3 = blake3::hash(&source_bytes).to_hex().to_string();
+
+        let started = std::time::Instant::now();
+        let pid = std::process::id();
+        let seq = COMPILE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let temp_dir = env::temp_dir().join(format!(
+            "nomos_slang_vk_frontier_{pid}_{seq}_{}",
+            &source_blake3[..12]
+        ));
+        fs::create_dir_all(&temp_dir).map_err(|e| ShaderCompileError::Io {
+            path: temp_dir.display().to_string(),
+            detail: e.to_string(),
+        })?;
+
+        let specs: [(&str, &str, Option<&str>, &str); 6] = [
+            ("mesh", "ms_meshlet_gbuffer", None, "mesh.spv"),
+            ("fragment", "fs_meshlet_gbuffer", None, "frag.spv"),
+            (
+                "compute",
+                "cs_hw_deferred_rt",
+                Some("spvRayQueryKHR"),
+                "deferred_rt.spv",
+            ),
+            (
+                "raygeneration",
+                "rg_ser_hw_raytrace",
+                Some("spvShaderInvocationReorderNV+spvRayQueryKHR"),
+                "ser_rgen.spv",
+            ),
+            ("miss", "rmiss_ser_noop", None, "ser_rmiss.spv"),
+            ("closesthit", "rchit_ser_noop", None, "ser_rchit.spv"),
+        ];
+
+        let mut results: [Option<Result<Vec<u8>, ShaderCompileError>>; 6] = Default::default();
+        std::thread::scope(|s| {
+            let handles: Vec<_> = specs
+                .iter()
+                .map(|(stage, entry, cap, file)| {
+                    let out_path = temp_dir.join(file);
+                    let slangc_ref = &slangc;
+                    s.spawn(move || {
+                        Self::compile_spirv_1_6_stage(
+                            slangc_ref,
+                            slang_path,
+                            stage,
+                            entry,
+                            *cap,
+                            &out_path,
+                        )
+                    })
+                })
+                .collect();
+            for (idx, h) in handles.into_iter().enumerate() {
+                results[idx] = Some(h.join().unwrap_or_else(|_| {
+                    Err(ShaderCompileError::CompileFailed {
+                        target: format!("spirv_1_6:{}", specs[idx].1),
+                        stderr: "slangc frontier shader thread panicked".to_owned(),
+                    })
+                }));
+            }
+        });
+        let _ = fs::remove_dir_all(&temp_dir);
+
+        let mesh_spv = results[0].take().expect("mesh")?;
+        let frag_spv = results[1].take().expect("frag")?;
+        let deferred_rt_spv = results[2].take().expect("deferred_rt")?;
+        let ser_rgen_spv = results[3].take().expect("ser_rgen")?;
+        let ser_rmiss_spv = results[4].take().expect("ser_rmiss")?;
+        let ser_rchit_spv = results[5].take().expect("ser_rchit")?;
+
+        let compiled = CompiledVulkanFrontierShaders {
+            source_blake3,
+            mesh_spv,
+            frag_spv,
+            deferred_rt_spv,
+            ser_rgen_spv,
+            ser_rmiss_spv,
+            ser_rchit_spv,
             compiler_origin: ShaderCompilerOrigin::SlangCli {
                 path: slangc.display().to_string(),
                 version,

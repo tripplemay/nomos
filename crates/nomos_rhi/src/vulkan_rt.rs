@@ -62,12 +62,13 @@ pub fn local_3x3_luma_variance(rgba8: &[u8], width: u32, height: u32) -> f32 {
 
 #[cfg(any(target_os = "windows", target_os = "linux"))]
 mod native_vulkan {
-    use core::ffi::CStr;
+    use core::ffi::{c_char, CStr};
     use core::mem::size_of;
     use std::collections::btree_map::Entry;
     use std::collections::{BTreeMap, BTreeSet};
 
-    use ash::khr::acceleration_structure;
+    use ash::ext::mesh_shader;
+    use ash::khr::{acceleration_structure, ray_tracing_pipeline};
     use ash::vk;
     use bytemuck::{Pod, Zeroable};
     use glam::Mat4;
@@ -76,14 +77,27 @@ mod native_vulkan {
     use crate::scene_renderer::{
         unit_cube_vertices, RenderedFrame, SceneRenderSnapshot, VertexData, UNIT_CUBE_VERTEX_COUNT,
     };
-    use crate::shader::{validate_spirv_binary, CompiledVulkanHwRtShaders};
+    use crate::shader::{
+        validate_spirv_binary, CompiledVulkanFrontierShaders, CompiledVulkanHwRtShaders,
+    };
     use crate::vendor_upscaler::{
         probe_and_load_vendor_accelerators, GpuVendorKind, StreamlineFeatureQuery,
         VendorAcceleratorProbe, VulkanRtDenoiserMode,
     };
+    use crate::vulkan_clas::{
+        build_clas_mesh_chunks, BuiltClasMeshCacheEntry, ClasDeviceLoader,
+        VkPhysicalDeviceClusterAccelerationStructureFeaturesNV,
+        VkPhysicalDeviceClusterAccelerationStructurePropertiesNV,
+        VK_NV_CLUSTER_ACCELERATION_STRUCTURE_EXTENSION_NAME,
+    };
+    use crate::vulkan_frontier::{
+        build_meshlet_draw_descs, MeshShaderGBufferTargets, MeshShaderHybridPipelines,
+        SerHitObjectPipeline, VkPhysicalDeviceRayTracingInvocationReorderFeaturesNV,
+        VkPhysicalDeviceRayTracingInvocationReorderPropertiesNV,
+    };
     use crate::{
         GeometryVisibilityMask, RhiBackendTrack, RhiError, VulkanRtCapabilities,
-        VulkanRtFrameConfig, VulkanRtRenderedFrame,
+        VulkanRtFrameConfig, VulkanRtPipelineMode, VulkanRtRenderedFrame,
     };
 
     #[repr(C)]
@@ -126,15 +140,15 @@ mod native_vulkan {
         pad1: u32,
     }
 
-    struct GpuBuffer {
-        buffer: vk::Buffer,
-        memory: vk::DeviceMemory,
-        size: vk::DeviceSize,
-        device_address: vk::DeviceAddress,
+    pub(crate) struct GpuBuffer {
+        pub(crate) buffer: vk::Buffer,
+        pub(crate) memory: vk::DeviceMemory,
+        pub(crate) size: vk::DeviceSize,
+        pub(crate) device_address: vk::DeviceAddress,
     }
 
     impl GpuBuffer {
-        fn destroy(&self, device: &ash::Device) {
+        pub(crate) fn destroy(&self, device: &ash::Device) {
             // SAFETY: Caller guarantees GPU work referencing `buffer`/`memory` has finished.
             unsafe {
                 device.destroy_buffer(self.buffer, None);
@@ -143,15 +157,15 @@ mod native_vulkan {
         }
     }
 
-    struct GpuImage {
-        image: vk::Image,
-        memory: vk::DeviceMemory,
-        view: vk::ImageView,
-        layout: vk::ImageLayout,
+    pub(crate) struct GpuImage {
+        pub(crate) image: vk::Image,
+        pub(crate) memory: vk::DeviceMemory,
+        pub(crate) view: vk::ImageView,
+        pub(crate) layout: vk::ImageLayout,
     }
 
     impl GpuImage {
-        fn destroy(&self, device: &ash::Device) {
+        pub(crate) fn destroy(&self, device: &ash::Device) {
             // SAFETY: Caller guarantees GPU work referencing this image/view/memory has finished.
             unsafe {
                 device.destroy_image_view(self.view, None);
@@ -254,12 +268,17 @@ mod native_vulkan {
     }
 
     /// Persistent native Vulkan 1.4 (`ash`) Hardware Ray Tracing (`VK_KHR_acceleration_structure`
-    /// BLAS/TLAS + `VK_KHR_ray_query` + `VK_KHR_synchronization2`) backend for Windows & Linux GPUs.
+    /// BLAS/TLAS + `VK_KHR_ray_query` + `VK_KHR_synchronization2` + optional Ada/Blackwell CLAS,
+    /// `VK_EXT_mesh_shader` hybrid G-Buffer, and `VK_NV_ray_tracing_invocation_reorder` SER) backend.
     pub struct VulkanRayTracingBackend {
         _entry: ash::Entry,
         instance: ash::Instance,
         device: ash::Device,
         as_loader: acceleration_structure::Device,
+        clas_loader: Option<ClasDeviceLoader>,
+        mesh_loader: Option<mesh_shader::Device>,
+        rt_pipe_loader: Option<ray_tracing_pipeline::Device>,
+        rt_pipe_props: vk::PhysicalDeviceRayTracingPipelinePropertiesKHR<'static>,
         compute_queue: vk::Queue,
         cmd_pool: vk::CommandPool,
         cmd_buf: vk::CommandBuffer,
@@ -270,7 +289,12 @@ mod native_vulkan {
         capabilities: VulkanRtCapabilities,
         vendor_probe: VendorAcceleratorProbe,
         pipelines: Option<CachedVkPipelines>,
+        frontier_shaders: Option<CompiledVulkanFrontierShaders>,
+        mesh_pipelines: Option<MeshShaderHybridPipelines>,
+        mesh_targets: Option<MeshShaderGBufferTargets>,
+        ser_pipeline: Option<SerHitObjectPipeline>,
         cube_blas: Option<(BuiltAccelStruct, GpuBuffer)>,
+        clas_mesh_cache: BTreeMap<[u8; 32], BuiltClasMeshCacheEntry>,
         targets: Option<CachedVkTargets>,
         prev_view_proj: Option<[[f32; 4]; 4]>,
         has_history: bool,
@@ -281,6 +305,7 @@ mod native_vulkan {
             f.debug_struct("VulkanRayTracingBackend")
                 .field("capabilities", &self.capabilities)
                 .field("has_history", &self.has_history)
+                .field("clas_cache_entries", &self.clas_mesh_cache.len())
                 .finish()
         }
     }
@@ -294,6 +319,19 @@ mod native_vulkan {
             }
             if let Some(targets) = self.targets.take() {
                 targets.destroy(&self.device);
+            }
+            if let Some(mt) = self.mesh_targets.take() {
+                mt.destroy(&self.device);
+            }
+            if let Some(mp) = self.mesh_pipelines.take() {
+                mp.destroy(&self.device);
+            }
+            if let Some(sp) = self.ser_pipeline.take() {
+                sp.destroy(&self.device);
+            }
+            let clas_cache = core::mem::take(&mut self.clas_mesh_cache);
+            for (_, entry) in clas_cache {
+                entry.destroy(&self.device);
             }
             if let Some((blas, vbuf)) = self.cube_blas.take() {
                 blas.destroy(&self.device, &self.as_loader);
@@ -313,11 +351,11 @@ mod native_vulkan {
         }
     }
 
-    fn vk_err(ctx: &str, err: vk::Result) -> RhiError {
+    pub(crate) fn vk_err(ctx: &str, err: vk::Result) -> RhiError {
         RhiError::Backend(format!("Vulkan {ctx} failed: {err:?}"))
     }
 
-    fn align_up(value: vk::DeviceSize, align: vk::DeviceSize) -> vk::DeviceSize {
+    pub(crate) fn align_up(value: vk::DeviceSize, align: vk::DeviceSize) -> vk::DeviceSize {
         let a = align.max(1);
         value.div_ceil(a) * a
     }
@@ -339,7 +377,7 @@ mod native_vulkan {
         )))
     }
 
-    fn create_buffer(
+    pub(crate) fn create_buffer(
         device: &ash::Device,
         mem_props: &vk::PhysicalDeviceMemoryProperties,
         size: vk::DeviceSize,
@@ -409,7 +447,7 @@ mod native_vulkan {
         })
     }
 
-    fn create_host_buffer_with_bytes(
+    pub(crate) fn create_host_buffer_with_bytes(
         device: &ash::Device,
         mem_props: &vk::PhysicalDeviceMemoryProperties,
         bytes: &[u8],
@@ -435,7 +473,7 @@ mod native_vulkan {
         Ok(gpu)
     }
 
-    fn create_image_2d(
+    pub(crate) fn create_image_2d(
         device: &ash::Device,
         mem_props: &vk::PhysicalDeviceMemoryProperties,
         width: u32,
@@ -527,7 +565,95 @@ mod native_vulkan {
         })
     }
 
-    fn spv_bytes_to_words(bytes: &[u8]) -> Result<Vec<u32>, RhiError> {
+    pub(crate) fn create_depth_image_2d(
+        device: &ash::Device,
+        mem_props: &vk::PhysicalDeviceMemoryProperties,
+        width: u32,
+        height: u32,
+    ) -> Result<GpuImage, RhiError> {
+        let img_info = vk::ImageCreateInfo::default()
+            .image_type(vk::ImageType::TYPE_2D)
+            .format(vk::Format::D32_SFLOAT)
+            .extent(vk::Extent3D {
+                width: width.max(1),
+                height: height.max(1),
+                depth: 1,
+            })
+            .mip_levels(1)
+            .array_layers(1)
+            .samples(vk::SampleCountFlags::TYPE_1)
+            .tiling(vk::ImageTiling::OPTIMAL)
+            .usage(vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT)
+            .sharing_mode(vk::SharingMode::EXCLUSIVE)
+            .initial_layout(vk::ImageLayout::UNDEFINED);
+        // SAFETY: Valid 2D single-mip D32_SFLOAT depth image descriptor.
+        let image = unsafe { device.create_image(&img_info, None) }
+            .map_err(|e| vk_err("create_image(depth)", e))?;
+        // SAFETY: `image` was just created on `device`.
+        let reqs = unsafe { device.get_image_memory_requirements(image) };
+        let mem_type = match find_memory_type(
+            mem_props,
+            reqs.memory_type_bits,
+            vk::MemoryPropertyFlags::DEVICE_LOCAL,
+        ) {
+            Ok(idx) => idx,
+            Err(err) => {
+                // SAFETY: Clean up `image` on error.
+                unsafe { device.destroy_image(image, None) };
+                return Err(err);
+            }
+        };
+        let alloc_info = vk::MemoryAllocateInfo::default()
+            .allocation_size(reqs.size)
+            .memory_type_index(mem_type);
+        // SAFETY: `alloc_info` matches `reqs`.
+        let memory = match unsafe { device.allocate_memory(&alloc_info, None) } {
+            Ok(m) => m,
+            Err(e) => {
+                // SAFETY: Clean up `image` on allocation failure.
+                unsafe { device.destroy_image(image, None) };
+                return Err(vk_err("allocate_memory(depth)", e));
+            }
+        };
+        // SAFETY: Binding dedicated `memory` at offset 0 to `image`.
+        if let Err(e) = unsafe { device.bind_image_memory(image, memory, 0) } {
+            unsafe {
+                device.destroy_image(image, None);
+                device.free_memory(memory, None);
+            }
+            return Err(vk_err("bind_image_memory(depth)", e));
+        }
+        let view_info = vk::ImageViewCreateInfo::default()
+            .image(image)
+            .view_type(vk::ImageViewType::TYPE_2D)
+            .format(vk::Format::D32_SFLOAT)
+            .subresource_range(vk::ImageSubresourceRange {
+                aspect_mask: vk::ImageAspectFlags::DEPTH,
+                base_mip_level: 0,
+                level_count: 1,
+                base_array_layer: 0,
+                layer_count: 1,
+            });
+        // SAFETY: `image` is bound to memory with matching `DEPTH` aspect.
+        let view = match unsafe { device.create_image_view(&view_info, None) } {
+            Ok(v) => v,
+            Err(e) => {
+                unsafe {
+                    device.destroy_image(image, None);
+                    device.free_memory(memory, None);
+                }
+                return Err(vk_err("create_image_view(depth)", e));
+            }
+        };
+        Ok(GpuImage {
+            image,
+            memory,
+            view,
+            layout: vk::ImageLayout::UNDEFINED,
+        })
+    }
+
+    pub(crate) fn spv_bytes_to_words(bytes: &[u8]) -> Result<Vec<u32>, RhiError> {
         validate_spirv_binary(bytes).map_err(|e| RhiError::Validation(e.to_string()))?;
         Ok(bytes
             .as_chunks::<4>()
@@ -537,7 +663,7 @@ mod native_vulkan {
             .collect())
     }
 
-    fn create_compute_pipeline(
+    pub(crate) fn create_compute_pipeline(
         device: &ash::Device,
         spv_bytes: &[u8],
         layout: vk::PipelineLayout,
@@ -568,16 +694,25 @@ mod native_vulkan {
         }
     }
 
-    fn make_binding(binding: u32, ty: vk::DescriptorType) -> vk::DescriptorSetLayoutBinding<'static> {
+    pub(crate) fn make_binding_stages(
+        binding: u32,
+        ty: vk::DescriptorType,
+        stages: vk::ShaderStageFlags,
+    ) -> vk::DescriptorSetLayoutBinding<'static> {
         vk::DescriptorSetLayoutBinding::default()
             .binding(binding)
             .descriptor_type(ty)
             .descriptor_count(1)
-            .stage_flags(vk::ShaderStageFlags::COMPUTE)
+            .stage_flags(stages)
     }
 
-    fn make_img_barrier(
+    fn make_binding(binding: u32, ty: vk::DescriptorType) -> vk::DescriptorSetLayoutBinding<'static> {
+        make_binding_stages(binding, ty, vk::ShaderStageFlags::COMPUTE)
+    }
+
+    pub(crate) fn make_img_barrier_aspect(
         img: &mut GpuImage,
+        aspect: vk::ImageAspectFlags,
         new_layout: vk::ImageLayout,
         src_stage: vk::PipelineStageFlags2,
         src_access: vk::AccessFlags2,
@@ -602,7 +737,7 @@ mod native_vulkan {
             .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
             .image(img.image)
             .subresource_range(vk::ImageSubresourceRange {
-                aspect_mask: vk::ImageAspectFlags::COLOR,
+                aspect_mask: aspect,
                 base_mip_level: 0,
                 level_count: 1,
                 base_array_layer: 0,
@@ -610,7 +745,26 @@ mod native_vulkan {
             })
     }
 
-    fn cmd_mem_barrier2(
+    pub(crate) fn make_img_barrier(
+        img: &mut GpuImage,
+        new_layout: vk::ImageLayout,
+        src_stage: vk::PipelineStageFlags2,
+        src_access: vk::AccessFlags2,
+        dst_stage: vk::PipelineStageFlags2,
+        dst_access: vk::AccessFlags2,
+    ) -> vk::ImageMemoryBarrier2<'static> {
+        make_img_barrier_aspect(
+            img,
+            vk::ImageAspectFlags::COLOR,
+            new_layout,
+            src_stage,
+            src_access,
+            dst_stage,
+            dst_access,
+        )
+    }
+
+    pub(crate) fn cmd_mem_barrier2(
         device: &ash::Device,
         cmd: vk::CommandBuffer,
         src_stage: vk::PipelineStageFlags2,
@@ -628,7 +782,7 @@ mod native_vulkan {
         unsafe { device.cmd_pipeline_barrier2(cmd, &dep) };
     }
 
-    fn cmd_img_barriers2(
+    pub(crate) fn cmd_img_barriers2(
         device: &ash::Device,
         cmd: vk::CommandBuffer,
         barriers: &[vk::ImageMemoryBarrier2<'_>],
@@ -651,9 +805,14 @@ mod native_vulkan {
         score: u32,
         compute_queue_family: u32,
         scratch_align: vk::DeviceSize,
+        clas_props: VkPhysicalDeviceClusterAccelerationStructurePropertiesNV,
+        rt_pipe_props: vk::PhysicalDeviceRayTracingPipelinePropertiesKHR<'static>,
         capabilities: VulkanRtCapabilities,
         vendor_probe: VendorAcceleratorProbe,
         has_descriptor_indexing: bool,
+        enable_clas: bool,
+        enable_mesh_shader: bool,
+        enable_ser: bool,
     }
 
     fn probe_physical_device(
@@ -740,16 +899,96 @@ mod native_vulkan {
                 s
             })?
             .0 as u32;
+        let supports_graphics_queue =
+            qfams[compute_queue_family as usize].queue_flags.contains(vk::QueueFlags::GRAPHICS);
 
         let vendor = GpuVendorKind::from_pci_vendor_id(props.vendor_id);
         let device_name = cstr_to_string(props.device_name_as_c_str());
         let vendor_probe = probe_and_load_vendor_accelerators(vendor, &[]);
         let supports_vulkan_1_4 = api_major > 1 || (api_major == 1 && api_minor >= 4);
-        let supports_nv_clas = exts.contains("VK_NV_cluster_acceleration_structure");
-        let supports_mesh_shader = exts.contains("VK_EXT_mesh_shader");
+        let has_clas_ext = exts.contains("VK_NV_cluster_acceleration_structure");
+        let has_mesh_ext = exts.contains("VK_EXT_mesh_shader");
+        let has_rt_pipe_ext = exts.contains("VK_KHR_ray_tracing_pipeline");
+        let has_ser_ext = exts.contains("VK_NV_ray_tracing_invocation_reorder");
         let supports_cooperative_matrix = exts.contains("VK_KHR_cooperative_matrix");
+        let supports_opacity_micromap = exts.contains("VK_EXT_opacity_micromap");
+        let supports_rt_motion_blur = exts.contains("VK_NV_ray_tracing_motion_blur");
+        let supports_linear_swept_spheres = exts.contains("VK_NV_ray_tracing_linear_swept_spheres");
         let supports_descriptor_indexing =
             f12.descriptor_indexing == vk::TRUE || exts.contains("VK_EXT_descriptor_indexing");
+        let supports_dynamic_rendering =
+            f13.dynamic_rendering == vk::TRUE && supports_graphics_queue;
+
+        // Query optional frontier features/properties ONLY when the driver advertises each extension.
+        let mut enable_clas = false;
+        let mut clas_props = VkPhysicalDeviceClusterAccelerationStructurePropertiesNV::default();
+        if has_clas_ext {
+            let mut clas_feat = VkPhysicalDeviceClusterAccelerationStructureFeaturesNV::default();
+            let mut f2 = vk::PhysicalDeviceFeatures2::default();
+            f2.p_next = (&mut clas_feat as *mut VkPhysicalDeviceClusterAccelerationStructureFeaturesNV).cast();
+            // SAFETY: Extension `VK_NV_cluster_acceleration_structure` is advertised by `pdev`.
+            unsafe { instance.get_physical_device_features2(pdev, &mut f2) };
+            if clas_feat.cluster_acceleration_structure != 0 {
+                let mut p2 = vk::PhysicalDeviceProperties2::default();
+                p2.p_next = (&mut clas_props
+                    as *mut VkPhysicalDeviceClusterAccelerationStructurePropertiesNV)
+                    .cast();
+                // SAFETY: Extension `VK_NV_cluster_acceleration_structure` is advertised by `pdev`.
+                unsafe { instance.get_physical_device_properties2(pdev, &mut p2) };
+                enable_clas = true;
+            }
+        }
+
+        let mut enable_mesh_shader = false;
+        let mut mesh_max_output_vertices = 0_u32;
+        let mut mesh_max_output_primitives = 0_u32;
+        if has_mesh_ext && supports_dynamic_rendering {
+            let mut mesh_feat = vk::PhysicalDeviceMeshShaderFeaturesEXT::default();
+            let mut f2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut mesh_feat);
+            // SAFETY: Extension `VK_EXT_mesh_shader` is advertised by `pdev`.
+            unsafe { instance.get_physical_device_features2(pdev, &mut f2) };
+            if mesh_feat.mesh_shader == vk::TRUE {
+                let mut mesh_props = vk::PhysicalDeviceMeshShaderPropertiesEXT::default();
+                let mut p2 = vk::PhysicalDeviceProperties2::default().push_next(&mut mesh_props);
+                // SAFETY: Extension `VK_EXT_mesh_shader` is advertised by `pdev`.
+                unsafe { instance.get_physical_device_properties2(pdev, &mut p2) };
+                mesh_max_output_vertices = mesh_props.max_mesh_output_vertices;
+                mesh_max_output_primitives = mesh_props.max_mesh_output_primitives;
+                enable_mesh_shader = true;
+            }
+        }
+
+        let mut enable_ser = false;
+        let mut nv_ser_reordering_hint = 0_u32;
+        let mut rt_pipe_props = vk::PhysicalDeviceRayTracingPipelinePropertiesKHR::default();
+        if has_rt_pipe_ext && has_ser_ext {
+            let mut rt_feat = vk::PhysicalDeviceRayTracingPipelineFeaturesKHR::default();
+            let mut ser_feat = VkPhysicalDeviceRayTracingInvocationReorderFeaturesNV::default();
+            let mut f2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut rt_feat);
+            ser_feat.p_next = f2.p_next;
+            f2.p_next = (&mut ser_feat as *mut VkPhysicalDeviceRayTracingInvocationReorderFeaturesNV)
+                .cast();
+            // SAFETY: Both `VK_KHR_ray_tracing_pipeline` and `VK_NV_ray_tracing_invocation_reorder`
+            // are advertised by `pdev`.
+            unsafe { instance.get_physical_device_features2(pdev, &mut f2) };
+            if rt_feat.ray_tracing_pipeline == vk::TRUE
+                && ser_feat.ray_tracing_invocation_reorder != 0
+            {
+                let mut ser_props =
+                    VkPhysicalDeviceRayTracingInvocationReorderPropertiesNV::default();
+                let mut p2 = vk::PhysicalDeviceProperties2::default().push_next(&mut rt_pipe_props);
+                ser_props.p_next = p2.p_next;
+                p2.p_next = (&mut ser_props
+                    as *mut VkPhysicalDeviceRayTracingInvocationReorderPropertiesNV)
+                    .cast();
+                // SAFETY: Both extensions are advertised by `pdev`.
+                unsafe { instance.get_physical_device_properties2(pdev, &mut p2) };
+                nv_ser_reordering_hint = ser_props.reordering_hint;
+                enable_ser = true;
+            }
+        }
+        // Clear dangling stack `p_next` pointer before storing `rt_pipe_props` in `CandidateGpu`.
+        rt_pipe_props.p_next = core::ptr::null_mut();
 
         let mut score = match props.device_type {
             vk::PhysicalDeviceType::DISCRETE_GPU => 1000,
@@ -776,11 +1015,21 @@ mod native_vulkan {
             supports_vulkan_1_4,
             supports_ray_query: supports_rq,
             supports_acceleration_structure: supports_as,
-            supports_nv_clas,
-            supports_mesh_shader,
+            supports_nv_clas: enable_clas,
+            supports_mesh_shader: enable_mesh_shader,
             supports_cooperative_matrix,
             supports_descriptor_indexing,
             supports_synchronization2: supports_sync2,
+            supports_nv_ser: enable_ser,
+            nv_ser_reordering_hint,
+            supports_opacity_micromap,
+            supports_rt_motion_blur,
+            supports_linear_swept_spheres,
+            supports_dynamic_rendering,
+            clas_max_vertices_per_cluster: clas_props.max_vertices_per_cluster,
+            clas_max_triangles_per_cluster: clas_props.max_triangles_per_cluster,
+            mesh_max_output_vertices,
+            mesh_max_output_primitives,
             vendor_accelerators: vendor_probe.report.clone(),
         };
 
@@ -789,9 +1038,14 @@ mod native_vulkan {
             score,
             compute_queue_family,
             scratch_align,
+            clas_props,
+            rt_pipe_props,
             capabilities,
             vendor_probe,
             has_descriptor_indexing: f12.descriptor_indexing == vk::TRUE,
+            enable_clas,
+            enable_mesh_shader,
+            enable_ser,
         })
     }
 
@@ -860,24 +1114,48 @@ mod native_vulkan {
             let queue_infos = [vk::DeviceQueueCreateInfo::default()
                 .queue_family_index(chosen.compute_queue_family)
                 .queue_priorities(&queue_priorities)];
-            let enabled_exts = [
+            let mut enabled_exts: Vec<*const c_char> = vec![
                 c"VK_KHR_acceleration_structure".as_ptr(),
                 c"VK_KHR_ray_query".as_ptr(),
                 c"VK_KHR_deferred_host_operations".as_ptr(),
             ];
+            if chosen.enable_clas {
+                enabled_exts.push(VK_NV_CLUSTER_ACCELERATION_STRUCTURE_EXTENSION_NAME.as_ptr());
+            }
+            if chosen.enable_mesh_shader {
+                enabled_exts.push(c"VK_EXT_mesh_shader".as_ptr());
+            }
+            if chosen.enable_ser {
+                enabled_exts.push(c"VK_KHR_ray_tracing_pipeline".as_ptr());
+                enabled_exts.push(c"VK_NV_ray_tracing_invocation_reorder".as_ptr());
+            }
+
             let enabled_f10 = vk::PhysicalDeviceFeatures::default()
                 .shader_storage_image_extended_formats(true);
             let mut enabled_f12 = vk::PhysicalDeviceVulkan12Features::default()
                 .buffer_device_address(true)
                 .descriptor_indexing(chosen.has_descriptor_indexing);
             let mut enabled_f13 = vk::PhysicalDeviceVulkan13Features::default()
-                .synchronization2(true);
+                .synchronization2(true)
+                .dynamic_rendering(chosen.enable_mesh_shader);
             let mut enabled_as = vk::PhysicalDeviceAccelerationStructureFeaturesKHR::default()
                 .acceleration_structure(true);
             let mut enabled_rq = vk::PhysicalDeviceRayQueryFeaturesKHR::default()
                 .ray_query(true);
+            let mut enabled_clas = VkPhysicalDeviceClusterAccelerationStructureFeaturesNV {
+                cluster_acceleration_structure: u32::from(chosen.enable_clas),
+                ..Default::default()
+            };
+            let mut enabled_mesh = vk::PhysicalDeviceMeshShaderFeaturesEXT::default()
+                .mesh_shader(chosen.enable_mesh_shader);
+            let mut enabled_rt_pipe = vk::PhysicalDeviceRayTracingPipelineFeaturesKHR::default()
+                .ray_tracing_pipeline(chosen.enable_ser);
+            let mut enabled_ser = VkPhysicalDeviceRayTracingInvocationReorderFeaturesNV {
+                ray_tracing_invocation_reorder: u32::from(chosen.enable_ser),
+                ..Default::default()
+            };
 
-            let dev_info = vk::DeviceCreateInfo::default()
+            let mut dev_info = vk::DeviceCreateInfo::default()
                 .queue_create_infos(&queue_infos)
                 .enabled_extension_names(&enabled_exts)
                 .enabled_features(&enabled_f10)
@@ -885,6 +1163,23 @@ mod native_vulkan {
                 .push_next(&mut enabled_f13)
                 .push_next(&mut enabled_as)
                 .push_next(&mut enabled_rq);
+            if chosen.enable_mesh_shader {
+                dev_info = dev_info.push_next(&mut enabled_mesh);
+            }
+            if chosen.enable_ser {
+                dev_info = dev_info.push_next(&mut enabled_rt_pipe);
+                enabled_ser.p_next = dev_info.p_next.cast_mut();
+                dev_info.p_next = (&mut enabled_ser
+                    as *mut VkPhysicalDeviceRayTracingInvocationReorderFeaturesNV)
+                    .cast();
+            }
+            if chosen.enable_clas {
+                enabled_clas.p_next = dev_info.p_next.cast_mut();
+                dev_info.p_next = (&mut enabled_clas
+                    as *mut VkPhysicalDeviceClusterAccelerationStructureFeaturesNV)
+                    .cast();
+            }
+
             // SAFETY: All enabled extensions and features were verified on `chosen.pdev`.
             let device = match unsafe { instance.create_device(chosen.pdev, &dev_info, None) } {
                 Ok(d) => d,
@@ -898,6 +1193,22 @@ mod native_vulkan {
             // SAFETY: Queue family index & queue 0 were requested in `queue_infos`.
             let compute_queue = unsafe { device.get_device_queue(chosen.compute_queue_family, 0) };
             let as_loader = acceleration_structure::Device::new(&instance, &device);
+            let mut capabilities = chosen.capabilities;
+            let clas_loader = if chosen.enable_clas {
+                let loaded = ClasDeviceLoader::load(&instance, &device, &chosen.clas_props);
+                if loaded.is_none() {
+                    capabilities.supports_nv_clas = false;
+                }
+                loaded
+            } else {
+                None
+            };
+            let mesh_loader = chosen
+                .enable_mesh_shader
+                .then(|| mesh_shader::Device::new(&instance, &device));
+            let rt_pipe_loader = chosen
+                .enable_ser
+                .then(|| ray_tracing_pipeline::Device::new(&instance, &device));
             // SAFETY: Querying physical device memory properties on valid `chosen.pdev`.
             let mem_props = unsafe { instance.get_physical_device_memory_properties(chosen.pdev) };
 
@@ -969,6 +1280,10 @@ mod native_vulkan {
                 instance,
                 device,
                 as_loader,
+                clas_loader,
+                mesh_loader,
+                rt_pipe_loader,
+                rt_pipe_props: chosen.rt_pipe_props,
                 compute_queue,
                 cmd_pool,
                 cmd_buf,
@@ -976,10 +1291,15 @@ mod native_vulkan {
                 sampler,
                 mem_props,
                 scratch_align: chosen.scratch_align,
-                capabilities: chosen.capabilities,
+                capabilities,
                 vendor_probe: chosen.vendor_probe,
                 pipelines: None,
+                frontier_shaders: None,
+                mesh_pipelines: None,
+                mesh_targets: None,
+                ser_pipeline: None,
                 cube_blas: None,
+                clas_mesh_cache: BTreeMap::new(),
                 targets: None,
                 prev_view_proj: None,
                 has_history: false,
@@ -1004,6 +1324,108 @@ mod native_vulkan {
         pub fn reset_temporal_history(&mut self) {
             self.has_history = false;
             self.prev_view_proj = None;
+        }
+
+        fn ensure_frontier_shaders(&mut self) -> Result<CompiledVulkanFrontierShaders, RhiError> {
+            if let Some(s) = &self.frontier_shaders {
+                return Ok(s.clone());
+            }
+            let s = CompiledVulkanFrontierShaders::embedded_default()
+                .map_err(|e| RhiError::Validation(e.to_string()))?;
+            self.frontier_shaders = Some(s.clone());
+            Ok(s)
+        }
+
+        fn ensure_mesh_hybrid(&mut self, width: u32, height: u32) -> Result<(), RhiError> {
+            let shaders = self.ensure_frontier_shaders()?;
+            if self
+                .mesh_pipelines
+                .as_ref()
+                .is_none_or(|p| p.shader_blake3 != shaders.source_blake3)
+            {
+                if let Some(old) = self.mesh_pipelines.take() {
+                    // SAFETY: GPU idle before destroying old mesh hybrid pipelines.
+                    unsafe { let _ = self.device.device_wait_idle(); }
+                    old.destroy(&self.device);
+                }
+                self.mesh_pipelines = Some(MeshShaderHybridPipelines::new(&self.device, &shaders)?);
+            }
+            if self
+                .mesh_targets
+                .as_ref()
+                .is_none_or(|t| t.width != width || t.height != height)
+            {
+                if let Some(old) = self.mesh_targets.take() {
+                    // SAFETY: GPU idle before reallocating G-Buffer attachments.
+                    unsafe { let _ = self.device.device_wait_idle(); }
+                    old.destroy(&self.device);
+                }
+                self.mesh_targets = Some(MeshShaderGBufferTargets::new(
+                    &self.device,
+                    &self.mem_props,
+                    width,
+                    height,
+                )?);
+            }
+            Ok(())
+        }
+
+        fn ensure_ser_pipeline(&mut self) -> Result<(), RhiError> {
+            let shaders = self.ensure_frontier_shaders()?;
+            if self
+                .ser_pipeline
+                .as_ref()
+                .is_some_and(|p| p.shader_blake3 == shaders.source_blake3)
+            {
+                return Ok(());
+            }
+            if let Some(old) = self.ser_pipeline.take() {
+                // SAFETY: GPU idle before destroying old SER RT pipeline.
+                unsafe { let _ = self.device.device_wait_idle(); }
+                old.destroy(&self.device);
+            }
+            let rt_pipe_loader = self.rt_pipe_loader.as_ref().ok_or_else(|| {
+                RhiError::Backend("VK_KHR_ray_tracing_pipeline loader unavailable".to_owned())
+            })?;
+            let pipe = SerHitObjectPipeline::new(
+                &self.device,
+                &self.mem_props,
+                rt_pipe_loader,
+                &self.rt_pipe_props,
+                &shaders,
+                self.capabilities.supports_nv_clas,
+            )?;
+            self.ser_pipeline = Some(pipe);
+            Ok(())
+        }
+
+        fn ensure_clas_mesh_cached(&mut self, vertices: &[VertexData]) -> Result<[u8; 32], RhiError> {
+            let key: [u8; 32] = blake3::hash(bytemuck::cast_slice(vertices)).into();
+            if self.clas_mesh_cache.contains_key(&key) {
+                return Ok(key);
+            }
+            if self.clas_mesh_cache.len() >= 64 {
+                // SAFETY: GPU idle before evicting cached CLAS buffers.
+                unsafe { let _ = self.device.device_wait_idle(); }
+                let old = core::mem::take(&mut self.clas_mesh_cache);
+                for (_, entry) in old {
+                    entry.destroy(&self.device);
+                }
+            }
+            let clas = self.clas_loader.as_ref().ok_or_else(|| {
+                RhiError::Backend("VK_NV_cluster_acceleration_structure loader unavailable".to_owned())
+            })?;
+            let built = build_clas_mesh_chunks(
+                &self.device,
+                &self.mem_props,
+                clas,
+                self.cmd_buf,
+                self.compute_queue,
+                self.fence,
+                vertices,
+            )?;
+            self.clas_mesh_cache.insert(key, built);
+            Ok(key)
         }
 
         fn ensure_pipelines(&mut self, shaders: &CompiledVulkanHwRtShaders) -> Result<(), RhiError> {
@@ -1362,10 +1784,11 @@ mod native_vulkan {
             Ok(addr)
         }
 
-        /// Renders `snapshot` on real Vulkan 1.4 hardware RT cores (`VK_KHR_acceleration_structure`
-        /// BLAS/TLAS + `VK_KHR_ray_query` + `VK_KHR_synchronization2`), denoises via the native
-        /// ping-pong temporal + 5×5 edge-stopping compute denoiser (`cs_vk_temporal_denoise`),
-        /// tonemaps to `RGBA8` (`cs_tonemap_to_rgba8`), and reads back RGBA8 pixels & variance telemetry.
+        /// Renders `snapshot` on real Vulkan 1.4 hardware RT cores using the requested
+        /// [`VulkanRtPipelineMode`] (`StandardRayQuery`, `NvClasRayQuery`, `MeshShaderHybrid`,
+        /// `MeshShaderClasHybrid`, or `NvSerHitObject`), denoises via the native ping-pong
+        /// temporal + 5×5 edge-stopping compute denoiser (`cs_vk_temporal_denoise`),
+        /// tonemaps to `RGBA8` (`cs_tonemap_to_rgba8`), and reads back RGBA8 pixels & telemetry.
         pub fn render_scene(
             &mut self,
             shaders: &CompiledVulkanHwRtShaders,
@@ -1373,13 +1796,34 @@ mod native_vulkan {
             config: &VulkanRtFrameConfig,
         ) -> Result<VulkanRtRenderedFrame, RhiError> {
             let (width, height) = (snapshot.width.max(1), snapshot.height.max(1));
+            let active_mode = config.pipeline_mode.resolve_for_capabilities(&self.capabilities);
+            let use_clas = matches!(
+                active_mode,
+                VulkanRtPipelineMode::NvClasRayQuery | VulkanRtPipelineMode::MeshShaderClasHybrid
+            );
+            let use_mesh = matches!(
+                active_mode,
+                VulkanRtPipelineMode::MeshShaderHybrid | VulkanRtPipelineMode::MeshShaderClasHybrid
+            );
+            let use_ser = active_mode == VulkanRtPipelineMode::NvSerHitObject;
+
             self.ensure_pipelines(shaders)?;
-            let cube_blas_addr = self.ensure_cube_blas()?;
+            let cube_verts = unit_cube_vertices();
+            let cube_blas_addr = if !use_clas {
+                self.ensure_cube_blas()?
+            } else {
+                0
+            };
+            if use_mesh {
+                self.ensure_mesh_hybrid(width, height)?;
+            }
+            if use_ser {
+                self.ensure_ser_pipeline()?;
+            }
             self.ensure_targets(width, height)?;
 
-            let fallback_verts = [VertexData::zeroed()];
-            let vert_slice = if snapshot.vertices.is_empty() {
-                &fallback_verts[..]
+            let vert_slice: &[VertexData] = if snapshot.vertices.is_empty() {
+                &cube_verts[..]
             } else {
                 &snapshot.vertices[..]
             };
@@ -1415,12 +1859,41 @@ mod native_vulkan {
             for cd in &snapshot.custom_draws {
                 let vcount = (cd.vertex_count / 3) * 3;
                 let end = cd.vertex_start.saturating_add(vcount) as usize;
-                if vcount > 0 && end <= snapshot.vertices.len() {
+                if vcount > 0 && end <= vert_slice.len() {
                     let key = (cd.vertex_start, vcount);
                     if let Entry::Vacant(e) = custom_blas_map.entry(key) {
                         e.insert(1 + custom_ranges.len());
                         custom_ranges.push(key);
                     }
+                }
+            }
+
+            // Pre-build & cache CLAS Triangle Clusters + Cluster-BLASes BEFORE opening frame cmd_buf.
+            let mut clas_mesh_chunks: Vec<Vec<(u32, u32, vk::DeviceAddress)>> = Vec::new();
+            let mut clas_cluster_count = 0_u32;
+            if use_clas {
+                let cube_key = self.ensure_clas_mesh_cached(&cube_verts)?;
+                let cube_entry = &self.clas_mesh_cache[&cube_key];
+                clas_cluster_count = clas_cluster_count.saturating_add(cube_entry.cluster_count);
+                clas_mesh_chunks.push(
+                    cube_entry
+                        .chunks
+                        .iter()
+                        .map(|c| (c.vertex_start_offset, c.vertex_count, c.blas_device_address))
+                        .collect(),
+                );
+                for &(vstart, vcount) in &custom_ranges {
+                    let slice = &vert_slice[vstart as usize..(vstart + vcount) as usize];
+                    let key = self.ensure_clas_mesh_cached(slice)?;
+                    let entry = &self.clas_mesh_cache[&key];
+                    clas_cluster_count = clas_cluster_count.saturating_add(entry.cluster_count);
+                    clas_mesh_chunks.push(
+                        entry
+                            .chunks
+                            .iter()
+                            .map(|c| (c.vertex_start_offset, c.vertex_count, c.blas_device_address))
+                            .collect(),
+                    );
                 }
             }
 
@@ -1471,45 +1944,58 @@ mod native_vulkan {
                     &copy_alb,
                 );
             }
+            let albedo_dst_stage = vk::PipelineStageFlags2::COMPUTE_SHADER
+                | if use_mesh {
+                    vk::PipelineStageFlags2::FRAGMENT_SHADER
+                } else {
+                    vk::PipelineStageFlags2::NONE
+                }
+                | if use_ser {
+                    vk::PipelineStageFlags2::RAY_TRACING_SHADER_KHR
+                } else {
+                    vk::PipelineStageFlags2::NONE
+                };
             let b_alb_ro = [make_img_barrier(
                 &mut albedo_img,
                 vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
                 vk::PipelineStageFlags2::TRANSFER,
                 vk::AccessFlags2::TRANSFER_WRITE,
-                vk::PipelineStageFlags2::COMPUTE_SHADER,
+                albedo_dst_stage,
                 vk::AccessFlags2::SHADER_SAMPLED_READ,
             )];
             cmd_img_barriers2(&self.device, self.cmd_buf, &b_alb_ro);
 
-            // Build per-frame custom BLASes (unit cube BLAS 0 is cached across frames).
+            // Build per-frame custom standard BLASes when not using CLAS.
             let mut blas_addrs = vec![cube_blas_addr];
             let mut temp_blases: Vec<BuiltAccelStruct> = Vec::with_capacity(custom_ranges.len());
             let mut temp_bufs: Vec<GpuBuffer> = Vec::new();
-            for (vstart, vcount) in custom_ranges {
-                let slice = &snapshot.vertices[vstart as usize..(vstart + vcount) as usize];
-                let sub_vbuf = create_host_buffer_with_bytes(
-                    &self.device,
-                    &self.mem_props,
-                    bytemuck::cast_slice(slice),
-                    vk::BufferUsageFlags::ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_KHR
-                        | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS,
-                )?;
-                let (blas, scratch) =
-                    self.record_triangle_blas_build(self.cmd_buf, &sub_vbuf, vcount)?;
-                blas_addrs.push(blas.device_address);
-                temp_blases.push(blas);
-                temp_bufs.push(sub_vbuf);
-                temp_bufs.push(scratch);
-            }
-            if !temp_blases.is_empty() {
-                cmd_mem_barrier2(
-                    &self.device,
-                    self.cmd_buf,
-                    vk::PipelineStageFlags2::ACCELERATION_STRUCTURE_BUILD_KHR,
-                    vk::AccessFlags2::ACCELERATION_STRUCTURE_WRITE_KHR,
-                    vk::PipelineStageFlags2::ACCELERATION_STRUCTURE_BUILD_KHR,
-                    vk::AccessFlags2::ACCELERATION_STRUCTURE_READ_KHR,
-                );
+            if !use_clas {
+                for &(vstart, vcount) in &custom_ranges {
+                    let slice = &vert_slice[vstart as usize..(vstart + vcount) as usize];
+                    let sub_vbuf = create_host_buffer_with_bytes(
+                        &self.device,
+                        &self.mem_props,
+                        bytemuck::cast_slice(slice),
+                        vk::BufferUsageFlags::ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_KHR
+                            | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS,
+                    )?;
+                    let (blas, scratch) =
+                        self.record_triangle_blas_build(self.cmd_buf, &sub_vbuf, vcount)?;
+                    blas_addrs.push(blas.device_address);
+                    temp_blases.push(blas);
+                    temp_bufs.push(sub_vbuf);
+                    temp_bufs.push(scratch);
+                }
+                if !temp_blases.is_empty() {
+                    cmd_mem_barrier2(
+                        &self.device,
+                        self.cmd_buf,
+                        vk::PipelineStageFlags2::ACCELERATION_STRUCTURE_BUILD_KHR,
+                        vk::AccessFlags2::ACCELERATION_STRUCTURE_WRITE_KHR,
+                        vk::PipelineStageFlags2::ACCELERATION_STRUCTURE_BUILD_KHR,
+                        vk::AccessFlags2::ACCELERATION_STRUCTURE_READ_KHR,
+                    );
+                }
             }
 
             // Build per-frame hardware TLAS with exact row-major 3x4 transforms & 8-bit visibility masks.
@@ -1517,10 +2003,11 @@ mod native_vulkan {
             let inst_flags = (vk::GeometryInstanceFlagsKHR::TRIANGLE_FACING_CULL_DISABLE
                 | vk::GeometryInstanceFlagsKHR::FORCE_OPAQUE)
                 .as_raw() as u8;
-            let cap = snapshot.draws.len()
+            let cap = (snapshot.draws.len()
                 + snapshot.custom_draws.len()
                 + config.cutaway_roof_boxes.len()
-                + 1;
+                + 1)
+                * if use_clas { 2 } else { 1 };
             let mut vk_instances: Vec<vk::AccelerationStructureInstanceKHR> =
                 Vec::with_capacity(cap);
             let mut gpu_instances: Vec<RtInstanceData> = Vec::with_capacity(cap);
@@ -1530,7 +2017,7 @@ mod native_vulkan {
                                  base_color: [f32; 4],
                                  mr_mat: [f32; 4],
                                  mask: u8,
-                                 blas_idx: usize,
+                                 blas_addr: vk::DeviceAddress,
                                  meta: [u32; 4]| {
                 let idx_24 = vk_instances.len() as u32;
                 vk_instances.push(vk::AccelerationStructureInstanceKHR {
@@ -1542,7 +2029,7 @@ mod native_vulkan {
                         0, inst_flags,
                     ),
                     acceleration_structure_reference: vk::AccelerationStructureReferenceKHR {
-                        device_handle: blas_addrs[blas_idx],
+                        device_handle: blas_addr,
                     },
                 });
                 gpu_instances.push(RtInstanceData {
@@ -1553,53 +2040,117 @@ mod native_vulkan {
                 });
             };
 
-            for d in &snapshot.draws {
-                push_inst(
-                    d.uniforms.model,
-                    d.uniforms.base_color,
-                    d.uniforms.metallic_roughness_mat_id,
-                    std_mask,
-                    0,
-                    [0, UNIT_CUBE_VERTEX_COUNT, u32::from(std_mask), 0],
-                );
-                real_instance_count += 1;
-            }
-            for cd in &snapshot.custom_draws {
-                let vcount = (cd.vertex_count / 3) * 3;
-                if let Some(&bidx) = custom_blas_map.get(&(cd.vertex_start, vcount)) {
+            if use_clas {
+                let cube_chunks = &clas_mesh_chunks[0];
+                for d in &snapshot.draws {
+                    for &(voff, vcount, addr) in cube_chunks {
+                        push_inst(
+                            d.uniforms.model,
+                            d.uniforms.base_color,
+                            d.uniforms.metallic_roughness_mat_id,
+                            std_mask,
+                            addr,
+                            [voff, vcount, u32::from(std_mask), 0],
+                        );
+                    }
+                    real_instance_count += 1;
+                }
+                for cd in &snapshot.custom_draws {
+                    let vcount = (cd.vertex_count / 3) * 3;
+                    if let Some(&bidx) = custom_blas_map.get(&(cd.vertex_start, vcount)) {
+                        for &(voff, chunk_vc, addr) in &clas_mesh_chunks[bidx] {
+                            push_inst(
+                                cd.uniforms.model,
+                                cd.uniforms.base_color,
+                                cd.uniforms.metallic_roughness_mat_id,
+                                std_mask,
+                                addr,
+                                [cd.vertex_start + voff, chunk_vc, u32::from(std_mask), 1],
+                            );
+                        }
+                        real_instance_count += 1;
+                    }
+                }
+                for roof in &config.cutaway_roof_boxes {
+                    let mask = roof.visibility_mask.0;
+                    for &(voff, vcount, addr) in cube_chunks {
+                        push_inst(
+                            roof.model,
+                            roof.base_color,
+                            [0.0, 0.85, 0.5, 11.0],
+                            mask,
+                            addr,
+                            [voff, vcount, u32::from(mask), 2],
+                        );
+                    }
+                    real_instance_count += 1;
+                }
+                if real_instance_count == 0 {
+                    let (voff, vcount, addr) = cube_chunks[0];
                     push_inst(
-                        cd.uniforms.model,
-                        cd.uniforms.base_color,
-                        cd.uniforms.metallic_roughness_mat_id,
+                        Mat4::IDENTITY.to_cols_array_2d(),
+                        [0.0; 4],
+                        [0.0, 1.0, 0.0, 0.0],
+                        0,
+                        addr,
+                        [voff, vcount, 0, 0],
+                    );
+                }
+            } else {
+                for d in &snapshot.draws {
+                    push_inst(
+                        d.uniforms.model,
+                        d.uniforms.base_color,
+                        d.uniforms.metallic_roughness_mat_id,
                         std_mask,
-                        bidx,
-                        [cd.vertex_start, vcount, u32::from(std_mask), 1],
+                        blas_addrs[0],
+                        [0, UNIT_CUBE_VERTEX_COUNT, u32::from(std_mask), 0],
                     );
                     real_instance_count += 1;
                 }
+                for cd in &snapshot.custom_draws {
+                    let vcount = (cd.vertex_count / 3) * 3;
+                    if let Some(&bidx) = custom_blas_map.get(&(cd.vertex_start, vcount)) {
+                        push_inst(
+                            cd.uniforms.model,
+                            cd.uniforms.base_color,
+                            cd.uniforms.metallic_roughness_mat_id,
+                            std_mask,
+                            blas_addrs[bidx],
+                            [cd.vertex_start, vcount, u32::from(std_mask), 1],
+                        );
+                        real_instance_count += 1;
+                    }
+                }
+                for roof in &config.cutaway_roof_boxes {
+                    let mask = roof.visibility_mask.0;
+                    push_inst(
+                        roof.model,
+                        roof.base_color,
+                        [0.0, 0.85, 0.5, 11.0],
+                        mask,
+                        blas_addrs[0],
+                        [0, UNIT_CUBE_VERTEX_COUNT, u32::from(mask), 2],
+                    );
+                    real_instance_count += 1;
+                }
+                if real_instance_count == 0 {
+                    push_inst(
+                        Mat4::IDENTITY.to_cols_array_2d(),
+                        [0.0; 4],
+                        [0.0, 1.0, 0.0, 0.0],
+                        0,
+                        blas_addrs[0],
+                        [0, UNIT_CUBE_VERTEX_COUNT, 0, 0],
+                    );
+                }
             }
-            for roof in &config.cutaway_roof_boxes {
-                let mask = roof.visibility_mask.0;
-                push_inst(
-                    roof.model,
-                    roof.base_color,
-                    [0.0, 0.85, 0.5, 11.0],
-                    mask,
-                    0,
-                    [0, UNIT_CUBE_VERTEX_COUNT, u32::from(mask), 2],
-                );
-                real_instance_count += 1;
-            }
-            if real_instance_count == 0 {
-                push_inst(
-                    Mat4::IDENTITY.to_cols_array_2d(),
-                    [0.0; 4],
-                    [0.0, 1.0, 0.0, 0.0],
-                    0,
-                    0,
-                    [0, UNIT_CUBE_VERTEX_COUNT, 0, 0],
-                );
-            }
+            let reported_blas_count = if use_clas {
+                clas_mesh_chunks.len() as u32
+            } else {
+                blas_addrs.len() as u32
+            };
+            let reported_tlas_instances = vk_instances.len() as u32;
 
             // SAFETY: `vk::AccelerationStructureInstanceKHR` is a `#[repr(C)]` plain 64-byte struct.
             let vk_inst_bytes: &[u8] = unsafe {
@@ -1699,14 +2250,38 @@ mod native_vulkan {
                     &tlas_ranges,
                 );
             }
+            let tlas_dst_stage = if use_ser {
+                vk::PipelineStageFlags2::RAY_TRACING_SHADER_KHR
+            } else {
+                vk::PipelineStageFlags2::COMPUTE_SHADER
+            };
             cmd_mem_barrier2(
                 &self.device,
                 self.cmd_buf,
                 vk::PipelineStageFlags2::ACCELERATION_STRUCTURE_BUILD_KHR,
                 vk::AccessFlags2::ACCELERATION_STRUCTURE_WRITE_KHR,
-                vk::PipelineStageFlags2::COMPUTE_SHADER,
+                tlas_dst_stage,
                 vk::AccessFlags2::ACCELERATION_STRUCTURE_READ_KHR,
             );
+
+            // Upload optional meshlet descriptor buffer for `VK_EXT_mesh_shader` G-Buffer pass.
+            let mut meshlet_draw_count = 0_u32;
+            let meshlet_buf = if use_mesh {
+                let ranges: Vec<(u32, u32, u32)> = gpu_instances
+                    .iter()
+                    .map(|g| (g.mesh_meta[0], g.mesh_meta[1], g.mesh_meta[2]))
+                    .collect();
+                let descs = build_meshlet_draw_descs(&ranges);
+                meshlet_draw_count = descs.len() as u32;
+                Some(create_host_buffer_with_bytes(
+                    &self.device,
+                    &self.mem_props,
+                    bytemuck::cast_slice(&descs),
+                    vk::BufferUsageFlags::STORAGE_BUFFER,
+                )?)
+            } else {
+                None
+            };
 
             // Upload per-frame uniforms for RT, Temporal Denoiser, and ACES Tonemap passes.
             let vp_mat = Mat4::from_cols_array_2d(&snapshot.frame_uniforms.view_proj);
@@ -1822,49 +2397,111 @@ mod native_vulkan {
             // SAFETY: All buffers, TLAS, and image views outlive fence completion.
             unsafe { self.device.update_descriptor_sets(&rt_writes, &[]) };
 
-            // Transition all 9 RT output images to `GENERAL` for compute storage writes.
+            // Transition all 9 RT output images to `GENERAL` for Pass 1 writes.
+            let prev_rt_stage = vk::PipelineStageFlags2::COMPUTE_SHADER
+                | vk::PipelineStageFlags2::RAY_TRACING_SHADER_KHR;
+            let pass1_write_stage = if use_ser {
+                vk::PipelineStageFlags2::RAY_TRACING_SHADER_KHR
+            } else {
+                vk::PipelineStageFlags2::COMPUTE_SHADER
+            };
             let pre_rt_barriers = [
-                make_img_barrier(&mut targets.noisy_radiance, vk::ImageLayout::GENERAL, vk::PipelineStageFlags2::COMPUTE_SHADER, vk::AccessFlags2::SHADER_READ, vk::PipelineStageFlags2::COMPUTE_SHADER, vk::AccessFlags2::SHADER_STORAGE_WRITE),
-                make_img_barrier(&mut targets.depth, vk::ImageLayout::GENERAL, vk::PipelineStageFlags2::COMPUTE_SHADER, vk::AccessFlags2::SHADER_READ, vk::PipelineStageFlags2::COMPUTE_SHADER, vk::AccessFlags2::SHADER_STORAGE_WRITE),
-                make_img_barrier(&mut targets.motion, vk::ImageLayout::GENERAL, vk::PipelineStageFlags2::COMPUTE_SHADER, vk::AccessFlags2::SHADER_READ, vk::PipelineStageFlags2::COMPUTE_SHADER, vk::AccessFlags2::SHADER_STORAGE_WRITE),
-                make_img_barrier(&mut targets.diffuse_albedo, vk::ImageLayout::GENERAL, vk::PipelineStageFlags2::COMPUTE_SHADER, vk::AccessFlags2::SHADER_READ, vk::PipelineStageFlags2::COMPUTE_SHADER, vk::AccessFlags2::SHADER_STORAGE_WRITE),
-                make_img_barrier(&mut targets.specular_albedo, vk::ImageLayout::GENERAL, vk::PipelineStageFlags2::COMPUTE_SHADER, vk::AccessFlags2::SHADER_READ, vk::PipelineStageFlags2::COMPUTE_SHADER, vk::AccessFlags2::SHADER_STORAGE_WRITE),
-                make_img_barrier(&mut targets.normal, vk::ImageLayout::GENERAL, vk::PipelineStageFlags2::COMPUTE_SHADER, vk::AccessFlags2::SHADER_READ, vk::PipelineStageFlags2::COMPUTE_SHADER, vk::AccessFlags2::SHADER_STORAGE_WRITE),
-                make_img_barrier(&mut targets.roughness, vk::ImageLayout::GENERAL, vk::PipelineStageFlags2::COMPUTE_SHADER, vk::AccessFlags2::SHADER_READ, vk::PipelineStageFlags2::COMPUTE_SHADER, vk::AccessFlags2::SHADER_STORAGE_WRITE),
-                make_img_barrier(&mut targets.spec_hit_dist, vk::ImageLayout::GENERAL, vk::PipelineStageFlags2::COMPUTE_SHADER, vk::AccessFlags2::SHADER_READ, vk::PipelineStageFlags2::COMPUTE_SHADER, vk::AccessFlags2::SHADER_STORAGE_WRITE),
-                make_img_barrier(&mut targets.reactive, vk::ImageLayout::GENERAL, vk::PipelineStageFlags2::COMPUTE_SHADER, vk::AccessFlags2::SHADER_READ, vk::PipelineStageFlags2::COMPUTE_SHADER, vk::AccessFlags2::SHADER_STORAGE_WRITE),
+                make_img_barrier(&mut targets.noisy_radiance, vk::ImageLayout::GENERAL, prev_rt_stage, vk::AccessFlags2::SHADER_READ, pass1_write_stage, vk::AccessFlags2::SHADER_STORAGE_WRITE),
+                make_img_barrier(&mut targets.depth, vk::ImageLayout::GENERAL, prev_rt_stage, vk::AccessFlags2::SHADER_READ, pass1_write_stage, vk::AccessFlags2::SHADER_STORAGE_WRITE),
+                make_img_barrier(&mut targets.motion, vk::ImageLayout::GENERAL, prev_rt_stage, vk::AccessFlags2::SHADER_READ, pass1_write_stage, vk::AccessFlags2::SHADER_STORAGE_WRITE),
+                make_img_barrier(&mut targets.diffuse_albedo, vk::ImageLayout::GENERAL, prev_rt_stage, vk::AccessFlags2::SHADER_READ, pass1_write_stage, vk::AccessFlags2::SHADER_STORAGE_WRITE),
+                make_img_barrier(&mut targets.specular_albedo, vk::ImageLayout::GENERAL, prev_rt_stage, vk::AccessFlags2::SHADER_READ, pass1_write_stage, vk::AccessFlags2::SHADER_STORAGE_WRITE),
+                make_img_barrier(&mut targets.normal, vk::ImageLayout::GENERAL, prev_rt_stage, vk::AccessFlags2::SHADER_READ, pass1_write_stage, vk::AccessFlags2::SHADER_STORAGE_WRITE),
+                make_img_barrier(&mut targets.roughness, vk::ImageLayout::GENERAL, prev_rt_stage, vk::AccessFlags2::SHADER_READ, pass1_write_stage, vk::AccessFlags2::SHADER_STORAGE_WRITE),
+                make_img_barrier(&mut targets.spec_hit_dist, vk::ImageLayout::GENERAL, prev_rt_stage, vk::AccessFlags2::SHADER_READ, pass1_write_stage, vk::AccessFlags2::SHADER_STORAGE_WRITE),
+                make_img_barrier(&mut targets.reactive, vk::ImageLayout::GENERAL, prev_rt_stage, vk::AccessFlags2::SHADER_READ, pass1_write_stage, vk::AccessFlags2::SHADER_STORAGE_WRITE),
             ];
             cmd_img_barriers2(&self.device, self.cmd_buf, &pre_rt_barriers);
 
             let gx = width.div_ceil(8);
             let gy = height.div_ceil(8);
+            let rt_out_views = [
+                targets.noisy_radiance.view,
+                targets.depth.view,
+                targets.motion.view,
+                targets.diffuse_albedo.view,
+                targets.specular_albedo.view,
+                targets.normal.view,
+                targets.roughness.view,
+                targets.spec_hit_dist.view,
+                targets.reactive.view,
+            ];
 
-            // Pass 1: Dispatch `cs_hw_raytrace` on real hardware RT cores!
-            // SAFETY: Pipeline, descriptor set 0, and image layouts match `vulkan_hw_raytrace_rt.spv`.
-            unsafe {
-                self.device.cmd_bind_pipeline(
+            // Pass 1: Dispatch selected frontier pipeline mode!
+            let mut ser_reordered_passes = 0_u32;
+            if use_mesh {
+                let mp = self.mesh_pipelines.as_ref().expect("mesh hybrid pipelines cached");
+                let ml = self.mesh_loader.as_ref().expect("mesh_shader loader active");
+                let mt = self.mesh_targets.as_mut().expect("mesh G-Buffer targets cached");
+                let mbuf = meshlet_buf.as_ref().expect("meshlet buffer created");
+                mp.record_pass(
+                    &self.device,
+                    ml,
                     self.cmd_buf,
-                    vk::PipelineBindPoint::COMPUTE,
-                    pipes.rt_pipe,
+                    width,
+                    height,
+                    meshlet_draw_count,
+                    &frame_ubo_buf,
+                    tlas.handle,
+                    &vertex_buf,
+                    &gpu_inst_buf,
+                    mbuf,
+                    albedo_img.view,
+                    self.sampler,
+                    mt,
+                    &rt_out_views,
                 );
-                self.device.cmd_bind_descriptor_sets(
+            } else if use_ser {
+                let sp = self.ser_pipeline.as_ref().expect("SER HitObject pipeline cached");
+                let rpl = self.rt_pipe_loader.as_ref().expect("rt_pipeline loader active");
+                sp.record_dispatch(
+                    &self.device,
+                    rpl,
                     self.cmd_buf,
-                    vk::PipelineBindPoint::COMPUTE,
-                    pipes.rt_layout,
-                    0,
-                    &[pipes.rt_set],
-                    &[],
+                    width,
+                    height,
+                    &frame_ubo_buf,
+                    tlas.handle,
+                    &vertex_buf,
+                    &gpu_inst_buf,
+                    albedo_img.view,
+                    self.sampler,
+                    &rt_out_views,
                 );
-                self.device.cmd_dispatch(self.cmd_buf, gx, gy, 1);
+                ser_reordered_passes = 2;
+            } else {
+                // StandardRayQuery / NvClasRayQuery (`cs_hw_raytrace`)
+                // SAFETY: Pipeline, descriptor set 0, and image layouts match `vulkan_hw_raytrace_rt.spv`.
+                unsafe {
+                    self.device.cmd_bind_pipeline(
+                        self.cmd_buf,
+                        vk::PipelineBindPoint::COMPUTE,
+                        pipes.rt_pipe,
+                    );
+                    self.device.cmd_bind_descriptor_sets(
+                        self.cmd_buf,
+                        vk::PipelineBindPoint::COMPUTE,
+                        pipes.rt_layout,
+                        0,
+                        &[pipes.rt_set],
+                        &[],
+                    );
+                    self.device.cmd_dispatch(self.cmd_buf, gx, gy, 1);
+                }
             }
 
             // Pass 2: Temporal + 5x5 Edge-Stopping Compute Denoiser (`cs_vk_temporal_denoise`)
             let (final_hdr_view, denoiser_mode) = if config.enable_denoiser {
                 let mut pre_dn = vec![
-                    make_img_barrier(&mut targets.noisy_radiance, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL, vk::PipelineStageFlags2::COMPUTE_SHADER, vk::AccessFlags2::SHADER_STORAGE_WRITE, vk::PipelineStageFlags2::COMPUTE_SHADER, vk::AccessFlags2::SHADER_SAMPLED_READ),
-                    make_img_barrier(&mut targets.depth, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL, vk::PipelineStageFlags2::COMPUTE_SHADER, vk::AccessFlags2::SHADER_STORAGE_WRITE, vk::PipelineStageFlags2::COMPUTE_SHADER, vk::AccessFlags2::SHADER_SAMPLED_READ),
-                    make_img_barrier(&mut targets.motion, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL, vk::PipelineStageFlags2::COMPUTE_SHADER, vk::AccessFlags2::SHADER_STORAGE_WRITE, vk::PipelineStageFlags2::COMPUTE_SHADER, vk::AccessFlags2::SHADER_SAMPLED_READ),
-                    make_img_barrier(&mut targets.normal, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL, vk::PipelineStageFlags2::COMPUTE_SHADER, vk::AccessFlags2::SHADER_STORAGE_WRITE, vk::PipelineStageFlags2::COMPUTE_SHADER, vk::AccessFlags2::SHADER_SAMPLED_READ),
+                    make_img_barrier(&mut targets.noisy_radiance, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL, pass1_write_stage, vk::AccessFlags2::SHADER_STORAGE_WRITE, vk::PipelineStageFlags2::COMPUTE_SHADER, vk::AccessFlags2::SHADER_SAMPLED_READ),
+                    make_img_barrier(&mut targets.depth, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL, pass1_write_stage, vk::AccessFlags2::SHADER_STORAGE_WRITE, vk::PipelineStageFlags2::COMPUTE_SHADER, vk::AccessFlags2::SHADER_SAMPLED_READ),
+                    make_img_barrier(&mut targets.motion, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL, pass1_write_stage, vk::AccessFlags2::SHADER_STORAGE_WRITE, vk::PipelineStageFlags2::COMPUTE_SHADER, vk::AccessFlags2::SHADER_SAMPLED_READ),
+                    make_img_barrier(&mut targets.normal, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL, pass1_write_stage, vk::AccessFlags2::SHADER_STORAGE_WRITE, vk::PipelineStageFlags2::COMPUTE_SHADER, vk::AccessFlags2::SHADER_SAMPLED_READ),
                 ];
                 if targets.history[read_idx].layout != vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL {
                     pre_dn.push(make_img_barrier(
@@ -1931,7 +2568,7 @@ mod native_vulkan {
                 let post_rt = [make_img_barrier(
                     &mut targets.noisy_radiance,
                     vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
-                    vk::PipelineStageFlags2::COMPUTE_SHADER,
+                    pass1_write_stage,
                     vk::AccessFlags2::SHADER_STORAGE_WRITE,
                     vk::PipelineStageFlags2::COMPUTE_SHADER,
                     vk::AccessFlags2::SHADER_SAMPLED_READ,
@@ -2084,6 +2721,9 @@ mod native_vulkan {
             };
 
             // Always release per-frame GPU resources cleanly (even if submit returned an error).
+            if let Some(mbuf) = meshlet_buf {
+                mbuf.destroy(&self.device);
+            }
             tlas_scratch.destroy(&self.device);
             tlas.destroy(&self.device, &self.as_loader);
             tlas_inst_buf.destroy(&self.device);
@@ -2153,8 +2793,12 @@ mod native_vulkan {
                 frame,
                 noisy_frame,
                 denoiser_mode,
-                tlas_instance_count: real_instance_count,
-                blas_count: blas_addrs.len() as u32,
+                active_pipeline_mode: active_mode,
+                tlas_instance_count: reported_tlas_instances,
+                blas_count: reported_blas_count,
+                clas_cluster_count,
+                meshlet_draw_count,
+                ser_reordered_passes,
                 noisy_luma_variance,
                 denoised_luma_variance,
             })
@@ -2164,3 +2808,10 @@ mod native_vulkan {
 
 #[cfg(any(target_os = "windows", target_os = "linux"))]
 pub use native_vulkan::VulkanRayTracingBackend;
+#[cfg(any(target_os = "windows", target_os = "linux"))]
+#[allow(unused_imports)]
+pub(crate) use native_vulkan::{
+    align_up, cmd_img_barriers2, cmd_mem_barrier2, create_buffer, create_compute_pipeline,
+    create_depth_image_2d, create_host_buffer_with_bytes, create_image_2d, make_binding_stages,
+    make_img_barrier, make_img_barrier_aspect, spv_bytes_to_words, vk_err, GpuBuffer, GpuImage,
+};

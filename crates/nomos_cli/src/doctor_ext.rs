@@ -20,7 +20,10 @@ use nomos_rhi::{
     MetalFxDenoiserMode, MetalRayTracingBackend, MetalRtFrameConfig, SceneRenderSnapshot,
 };
 #[cfg(any(target_os = "windows", target_os = "linux"))]
-use nomos_rhi::{SceneRenderSnapshot, VulkanRayTracingBackend, VulkanRtFrameConfig};
+use nomos_rhi::{
+    CompiledVulkanFrontierShaders, SceneRenderSnapshot, VulkanRayTracingBackend,
+    VulkanRtFrameConfig,
+};
 use nomos_rhi::{
     build_meshlets_from_positions, distill_scene_to_webgpu_bundle, generate_subdivided_grid_mesh,
     GeometryVisibilityMask, GiBoxPrimitive, NeuralTextureCompressionPlugin, RayQueryGiSolver,
@@ -625,6 +628,13 @@ pub(crate) fn check_hardware_rt_and_denoiser() -> CheckOutcome {
                 detail: format!("Vulkan HW RT SPIR-V 1.6 validation failed: {err}"),
             };
         }
+        if let Err(err) = CompiledVulkanFrontierShaders::embedded_default() {
+            return CheckOutcome {
+                name: CHECK_NAME,
+                passed: false,
+                detail: format!("Vulkan Frontier SPIR-V 1.6 validation failed: {err}"),
+            };
+        }
 
         let rt_kb = (shaders.raytrace_spv.len() + 512) / 1024;
         let dn_kb = (shaders.denoise_spv.len() + 512) / 1024;
@@ -637,7 +647,7 @@ pub(crate) fn check_hardware_rt_and_denoiser() -> CheckOutcome {
                     name: CHECK_NAME,
                     passed: true,
                     detail: format!(
-                        "spirv3=ok ({rt_kb}KB+{dn_kb}KB+{tm_kb}KB), vk_rt_gpu=none (CPU runner)"
+                        "spirv9=ok ({rt_kb}KB+{dn_kb}KB+{tm_kb}KB+frontier6), vk_rt_gpu=none (CPU runner)"
                     ),
                 };
             }
@@ -654,6 +664,7 @@ pub(crate) fn check_hardware_rt_and_denoiser() -> CheckOutcome {
                 sun_softness_rad: 0.061,
                 gi_bounce_intensity: 1.0,
                 cutaway_roof_boxes: Vec::new(),
+                ..VulkanRtFrameConfig::default()
             };
             match rt.render_scene(&shaders, &snapshot, &cfg) {
                 Ok(out) => {
@@ -694,14 +705,19 @@ pub(crate) fn check_hardware_rt_and_denoiser() -> CheckOutcome {
             name: CHECK_NAME,
             passed,
             detail: format!(
-                "dev='{}' ({}), vk={}.{}.{}, clas={}, mesh={}, sl_dll={}, mode={:?}, tlas={}, blas={}, px={}, var={:.6}->{:.6} (-{:.1}%)",
+                "dev='{}' ({}), vk={}.{}.{}, mode={}, clas={} (c={}), mesh={} (m={}), ser={} (p={}), sl_dll={}, denoiser={:?}, tlas={}, blas={}, px={}, var={:.6}->{:.6} (-{:.1}%)",
                 caps.device_name,
                 caps.vendor.display_name(),
                 caps.api_version_major,
                 caps.api_version_minor,
                 caps.api_version_patch,
+                out.active_pipeline_mode.as_str(),
                 caps.supports_nv_clas,
+                out.clas_cluster_count,
                 caps.supports_mesh_shader,
+                out.meshlet_draw_count,
+                caps.supports_nv_ser,
+                out.ser_reordered_passes,
                 va.streamline_dll_loaded,
                 out.denoiser_mode,
                 out.tlas_instance_count,

@@ -36,7 +36,7 @@ use nomos_rhi::{
 };
 use nomos_rhi::{
     CompiledShaderPair, MetalRtCutawayRoof, RenderedFrame, RhiBackendTrack, SceneRenderSnapshot,
-    SlangCompiler, WindowSurfaceBackend,
+    SlangCompiler, VulkanRtPipelineMode, WindowSurfaceBackend,
 };
 use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher};
 use winit::application::ApplicationHandler;
@@ -100,6 +100,7 @@ pub struct PlayerConfig {
     pub smoke_rt: bool,
     pub headless_rt: bool,
     pub rt_enabled: bool,
+    pub rt_pipeline: VulkanRtPipelineMode,
     pub capture_dir: PathBuf,
 }
 
@@ -113,6 +114,7 @@ impl Default for PlayerConfig {
             smoke_rt: false,
             headless_rt: false,
             rt_enabled: false,
+            rt_pipeline: VulkanRtPipelineMode::AutoFrontier,
             capture_dir: PathBuf::from(DEFAULT_CAPTURE_DIR_REL),
         }
     }
@@ -183,6 +185,13 @@ pub fn parse_cli_args(args: &[String]) -> Result<Option<PlayerConfig>, String> {
                 cfg.rt_enabled = true;
                 i += 1;
             }
+            "--rt-pipeline" => {
+                let val = args.get(i + 1).ok_or_else(|| {
+                    "missing value after --rt-pipeline (auto|rayquery|clas|mesh-hybrid|mesh-clas|ser)".to_owned()
+                })?;
+                cfg.rt_pipeline = VulkanRtPipelineMode::parse_str(val)?;
+                i += 2;
+            }
             "--smoke-window" => {
                 cfg.smoke_window = true;
                 i += 1;
@@ -224,6 +233,7 @@ fn print_help() {
     println!("  --cartridge <qinghe|fps>  Select initial cartridge (default: qinghe)");
     println!("  --size <WxH>              Window & smoke capture resolution (default: 1280x720)");
     println!("  --rt                      Launch directly in Hardware Ray Tracing mode (Metal 4 / Vulkan 1.4)");
+    println!("  --rt-pipeline <mode>      Select Vulkan RT pipeline (auto|rayquery|clas|mesh-hybrid|mesh-clas|ser)");
     println!("  --smoke-window            Open native GPU window, run 4-phase verification,");
     println!("                            capture 4 PNGs + director_anchor.json, and exit 0");
     println!("  --smoke-rt                Run 8-frame Hardware RT + denoiser verification (Normal &");
@@ -636,6 +646,11 @@ struct PlayerApp {
     #[cfg(any(target_os = "windows", target_os = "linux"))]
     rt_init_error: Option<String>,
     rt_mode_active: bool,
+    #[cfg_attr(
+        not(any(target_os = "windows", target_os = "linux")),
+        allow(dead_code)
+    )]
+    rt_pipeline_mode: VulkanRtPipelineMode,
     #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
     rt_frame_index: u32,
     #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
@@ -769,6 +784,7 @@ impl PlayerApp {
         let active_cartridge = config.cartridge;
         let smoke = (config.smoke_window && !config.smoke_rt).then(SmokeWindowDriver::new);
         let smoke_rt = config.smoke_rt.then(SmokeRtDriver::new);
+        let rt_pipeline_mode = config.rt_pipeline;
 
         Ok(Self {
             config,
@@ -787,6 +803,7 @@ impl PlayerApp {
             #[cfg(any(target_os = "windows", target_os = "linux"))]
             rt_init_error,
             rt_mode_active,
+            rt_pipeline_mode,
             #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
             rt_frame_index: 0,
             #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
@@ -816,11 +833,14 @@ impl PlayerApp {
         }
         #[cfg(any(target_os = "windows", target_os = "linux"))]
         {
-            let vendor = self
-                .rt_backend
-                .as_ref()
-                .map_or(GpuVendorKind::Other(0), |b| b.capabilities().vendor);
-            Some(hud::vulkan_rt_hud_badge(vendor))
+            let (vendor, resolved) = match self.rt_backend.as_ref() {
+                Some(b) => {
+                    let caps = b.capabilities();
+                    (caps.vendor, self.rt_pipeline_mode.resolve_for_capabilities(caps))
+                }
+                None => (GpuVendorKind::Other(0), self.rt_pipeline_mode),
+            };
+            Some(hud::vulkan_rt_pipeline_hud_badge(vendor, resolved))
         }
         #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
         {
@@ -860,7 +880,9 @@ impl PlayerApp {
         #[cfg(any(target_os = "windows", target_os = "linux"))]
         {
             if let Some(rt) = self.rt_backend.as_ref() {
-                let badge = hud::vulkan_rt_hud_badge(rt.capabilities().vendor);
+                let caps = rt.capabilities();
+                let resolved = self.rt_pipeline_mode.resolve_for_capabilities(caps);
+                let badge = hud::vulkan_rt_pipeline_hud_badge(caps.vendor, resolved);
                 self.rt_mode_active = !self.rt_mode_active;
                 self.reset_rt_history();
                 let msg = if self.rt_mode_active {
@@ -879,6 +901,38 @@ impl PlayerApp {
         {
             self.rt_mode_active = false;
             self.clock.set_toast("HW RT UNSUPPORTED PLATFORM", 2.5);
+        }
+    }
+
+    fn cycle_vulkan_rt_pipeline(&mut self) {
+        #[cfg(any(target_os = "windows", target_os = "linux"))]
+        {
+            let Some(rt) = self.rt_backend.as_ref() else {
+                self.clock.set_toast("VULKAN HW RT UNAVAILABLE", 2.5);
+                return;
+            };
+            let caps = rt.capabilities();
+            let supported = caps.supported_pipeline_modes();
+            if supported.is_empty() {
+                return;
+            }
+            let current = self.rt_pipeline_mode.resolve_for_capabilities(caps);
+            let next_idx = supported
+                .iter()
+                .position(|&m| m == current)
+                .map_or(0, |i| (i + 1) % supported.len());
+            self.rt_pipeline_mode = supported[next_idx];
+            self.rt_mode_active = true;
+            self.reset_rt_history();
+            let badge = hud::vulkan_rt_pipeline_hud_badge(caps.vendor, self.rt_pipeline_mode);
+            let msg = format!("{badge} ({})", self.rt_pipeline_mode.as_str());
+            println!("[nomos-player] Switched Vulkan RT pipeline -> {msg}");
+            self.clock.set_toast(msg, 2.5);
+        }
+        #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+        {
+            let _ = self.rt_pipeline_mode;
+            self.clock.set_toast("VK1.4 PIPELINES: WINDOWS/LINUX", 2.5);
         }
     }
 
@@ -1165,6 +1219,7 @@ impl PlayerApp {
             reset_history: self.rt_history_reset_pending,
             enable_denoiser: true,
             capture_noisy_comparison: false,
+            pipeline_mode: self.rt_pipeline_mode,
             cutaway_roof_boxes: cutaways,
             ..VulkanRtFrameConfig::default()
         };
@@ -1838,7 +1893,13 @@ impl PlayerApp {
         let badge = self
             .rt_backend
             .as_ref()
-            .map_or("RT:VULKAN-RT", |b| hud::vulkan_rt_hud_badge(b.capabilities().vendor));
+            .map_or("RT:VULKAN-RT", |b| {
+                let caps = b.capabilities();
+                hud::vulkan_rt_pipeline_hud_badge(
+                    caps.vendor,
+                    self.rt_pipeline_mode.resolve_for_capabilities(caps),
+                )
+            });
 
         match phase {
             0 => {
@@ -1905,6 +1966,7 @@ impl PlayerApp {
                 reset_history: frame_idx == 0,
                 enable_denoiser: true,
                 capture_noisy_comparison: frame_idx + 1 == SMOKE_RT_ACCUM_FRAMES,
+                pipeline_mode: self.rt_pipeline_mode,
                 cutaway_roof_boxes: cutaway_roofs.clone(),
                 ..VulkanRtFrameConfig::default()
             };
@@ -2017,7 +2079,7 @@ impl PlayerApp {
         };
 
         println!(
-            "[smoke-rt] phase {}/2 PASS :: {} | {}x{} | device={} | vendor={} (pci=0x{:04X}) | Vulkan={}.{}.{} (1.4={}) | CLAS={} MeshShader={} CooperativeMatrix={} | StreamlineDLL={} (slInit={} DLSS_RR={} DLSS_SR={} DLSS_FG={} NRD={} FSR4={} path={}) | denoiser={:?} | TLAS={} BLAS={} cutaways={} | luma_var={:.6}->{:.6} (reduction={:.1}%) | non_bg_px={} (rt={}) | {}",
+            "[smoke-rt] phase {}/2 PASS :: {} | {}x{} | device={} | vendor={} (pci=0x{:04X}) | Vulkan={}.{}.{} (1.4={}) | mode={} | CLAS={} (c={}) MeshShader={} (m={}) SER={} (p={}) CooperativeMatrix={} | StreamlineDLL={} (slInit={} DLSS_RR={} DLSS_SR={} DLSS_FG={} NRD={} FSR4={} path={}) | denoiser={:?} | TLAS={} BLAS={} cutaways={} | luma_var={:.6}->{:.6} (reduction={:.1}%) | non_bg_px={} (rt={}) | {}",
             phase + 1,
             out_path.display(),
             composited.width,
@@ -2029,8 +2091,13 @@ impl PlayerApp {
             caps.api_version_minor,
             caps.api_version_patch,
             caps.supports_vulkan_1_4,
+            rt_out.active_pipeline_mode.as_str(),
             caps.supports_nv_clas,
+            rt_out.clas_cluster_count,
             caps.supports_mesh_shader,
+            rt_out.meshlet_draw_count,
+            caps.supports_nv_ser,
+            rt_out.ser_reordered_passes,
             caps.supports_cooperative_matrix,
             va.streamline_dll_loaded,
             va.sl_init_symbol_found,
@@ -2300,6 +2367,9 @@ impl ApplicationHandler for PlayerApp {
                     }
                     KeyCode::KeyT => {
                         self.toggle_rt_mode();
+                    }
+                    KeyCode::KeyY => {
+                        self.cycle_vulkan_rt_pipeline();
                     }
                     KeyCode::Tab => {
                         if self.active_cartridge == CartridgeKind::Fps {
@@ -2862,6 +2932,46 @@ mod tests {
         assert!(headless_rt_cfg.smoke_rt);
         assert!(headless_rt_cfg.headless_rt);
         assert!(headless_rt_cfg.rt_enabled);
+        assert_eq!(
+            headless_rt_cfg.rt_pipeline,
+            VulkanRtPipelineMode::AutoFrontier
+        );
+        let pipe_cfg = parse_cli_args(&[
+            "--rt".to_owned(),
+            "--rt-pipeline".to_owned(),
+            "mesh-clas".to_owned(),
+        ])
+        .unwrap()
+        .unwrap();
+        assert_eq!(pipe_cfg.rt_pipeline, VulkanRtPipelineMode::MeshShaderClasHybrid);
+        assert_eq!(
+            hud::vulkan_rt_pipeline_hud_badge(
+                nomos_rhi::GpuVendorKind::Nvidia,
+                VulkanRtPipelineMode::NvClasRayQuery
+            ),
+            "RT:VK1.4-CLAS"
+        );
+        assert_eq!(
+            hud::vulkan_rt_pipeline_hud_badge(
+                nomos_rhi::GpuVendorKind::Nvidia,
+                VulkanRtPipelineMode::MeshShaderHybrid
+            ),
+            "RT:VK1.4-MESH"
+        );
+        assert_eq!(
+            hud::vulkan_rt_pipeline_hud_badge(
+                nomos_rhi::GpuVendorKind::Nvidia,
+                VulkanRtPipelineMode::MeshShaderClasHybrid
+            ),
+            "RT:VK1.4-M+C"
+        );
+        assert_eq!(
+            hud::vulkan_rt_pipeline_hud_badge(
+                nomos_rhi::GpuVendorKind::Nvidia,
+                VulkanRtPipelineMode::NvSerHitObject
+            ),
+            "RT:VK1.4-SER"
+        );
         assert_eq!(
             headless_rt_cfg.capture_dir,
             PathBuf::from("target/custom_headless_rt")

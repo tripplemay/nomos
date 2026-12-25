@@ -11,6 +11,8 @@
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
+use nomos_rhi::VulkanRtPipelineMode;
+
 use crate::parse_size_arg;
 
 pub(crate) const DEFAULT_RT_PROBE_SCENE_DIR: &str =
@@ -45,6 +47,22 @@ pub(crate) fn resolve_vulkan_hw_rt_shader_path() -> PathBuf {
     }
 }
 
+/// Pipeline selector accepted by `nomos rt-probe --pipeline`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RtProbePipelineArg {
+    Single(VulkanRtPipelineMode),
+    CompareAll,
+}
+
+impl RtProbePipelineArg {
+    fn parse(s: &str) -> Result<Self, String> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "compare-all" | "all" | "compare" => Ok(Self::CompareAll),
+            other => VulkanRtPipelineMode::parse_str(other).map(Self::Single),
+        }
+    }
+}
+
 /// Parsed CLI options for `nomos rt-probe`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct RtProbeOptions {
@@ -53,6 +71,7 @@ pub(crate) struct RtProbeOptions {
     pub width: u32,
     pub height: u32,
     pub frames: u32,
+    pub pipeline: RtProbePipelineArg,
     pub allow_no_gpu: bool,
 }
 
@@ -64,6 +83,7 @@ impl Default for RtProbeOptions {
             width: DEFAULT_RT_PROBE_WIDTH,
             height: DEFAULT_RT_PROBE_HEIGHT,
             frames: DEFAULT_RT_PROBE_FRAMES,
+            pipeline: RtProbePipelineArg::Single(VulkanRtPipelineMode::AutoFrontier),
             allow_no_gpu: false,
         }
     }
@@ -110,13 +130,20 @@ pub(crate) fn parse_rt_probe_args(args: &[String]) -> Result<RtProbeOptions, Str
                 opts.frames = n;
                 idx += 2;
             }
+            "--pipeline" => {
+                let val = args
+                    .get(idx + 1)
+                    .ok_or_else(|| "Missing value for --pipeline".to_owned())?;
+                opts.pipeline = RtProbePipelineArg::parse(val)?;
+                idx += 2;
+            }
             "--allow-no-gpu" => {
                 opts.allow_no_gpu = true;
                 idx += 1;
             }
             other => {
                 return Err(format!(
-                    "Unknown option '{other}' for `nomos rt-probe`.\nUsage: nomos rt-probe [--scene <dir>] [--out <dir>] [--size <WxH>] [--frames <N>] [--allow-no-gpu]"
+                    "Unknown option '{other}' for `nomos rt-probe`.\nUsage: nomos rt-probe [--scene <dir>] [--out <dir>] [--size <WxH>] [--frames <N>] [--pipeline <auto|rayquery|clas|mesh-hybrid|mesh-clas|ser|compare-all>] [--allow-no-gpu]"
                 ));
             }
         }
@@ -665,10 +692,12 @@ mod vulkan_probe {
     use std::path::Path;
     use std::process::ExitCode;
 
+    use nomos_mcp::{Rgba8, RgbaCanvas};
     use nomos_rhi::{
-        GeometryVisibilityMask, MetalRtCutawayRoof, RenderedFrame, RhiBackendTrack,
-        SceneRenderSnapshot, ShaderCompilerOrigin, SlangCompiler, VulkanRayTracingBackend,
-        VulkanRtFrameConfig,
+        CompiledVulkanFrontierShaders, GeometryVisibilityMask, MetalRtCutawayRoof, RenderedFrame,
+        RhiBackendTrack, SceneRenderSnapshot, ShaderCompilerOrigin, SlangCompiler,
+        VulkanRayTracingBackend, VulkanRtFrameConfig, VulkanRtPipelineMode,
+        VulkanRtRenderedFrame,
     };
     use nomos_world_ir::resolve_scene_directory;
 
@@ -676,7 +705,280 @@ mod vulkan_probe {
         build_enclosed_room_cutaway_probe, compose_cutaway_comparison_frame,
         mean_patch_luma_and_rgb,
     };
-    use super::{resolve_vulkan_hw_rt_shader_path, RtProbeOptions};
+    use super::{resolve_vulkan_hw_rt_shader_path, RtProbeOptions, RtProbePipelineArg};
+
+    struct ModeBenchmarkRow {
+        mode: VulkanRtPipelineMode,
+        frame: RenderedFrame,
+        avg_frame_ms: f64,
+        variance_reduction_pct: f32,
+        mad_vs_ref_u8: f32,
+        cutaway_ratio_pct: f32,
+        clas_clusters: u32,
+        meshlet_draws: u32,
+        ser_passes: u32,
+        zero_leak_ok: bool,
+        parity_ok: bool,
+    }
+
+    fn compose_frontier_compare_grid(rows: &[ModeBenchmarkRow]) -> RenderedFrame {
+        let count = rows.len().max(1);
+        let cols = count.min(3);
+        let grid_rows = count.div_ceil(cols);
+        let pw = rows[0].frame.width;
+        let ph = rows[0].frame.height;
+        let cw = pw * (cols as u32);
+        let ch = ph * (grid_rows as u32);
+        let mut canvas = RgbaCanvas::new(cw, ch, Rgba8::rgb(10, 14, 22));
+        let bar_bg = Rgba8::rgba(10, 16, 26, 224);
+        let cyan = Rgba8::rgb(72, 188, 238);
+        let emerald = Rgba8::rgb(72, 224, 152);
+        let amber = Rgba8::rgb(248, 178, 56);
+        let row_bytes = (pw * 4) as usize;
+
+        for (idx, row) in rows.iter().enumerate() {
+            let gx = (idx % cols) as u32;
+            let gy = (idx / cols) as u32;
+            let ox = gx * pw;
+            let oy = gy * ph;
+            for y in 0..ph {
+                let src = (y as usize) * row_bytes;
+                let dst = (((oy + y) * cw + ox) * 4) as usize;
+                canvas.pixels[dst..dst + row_bytes]
+                    .copy_from_slice(&row.frame.rgba8[src..src + row_bytes]);
+            }
+            canvas.stroke_rect(ox as i32, oy as i32, pw as i32, ph as i32, 1, cyan);
+            canvas.fill_rect(ox as i32, oy as i32, pw as i32, 22, bar_bg);
+            let title = format!(
+                "{} | {:.1}ms | MAD={:.2}/255",
+                row.mode.as_str().to_ascii_uppercase(),
+                row.avg_frame_ms,
+                row.mad_vs_ref_u8
+            );
+            canvas.draw_text(
+                ox as i32 + 6,
+                oy as i32 + 7,
+                &title,
+                1,
+                if row.parity_ok { emerald } else { amber },
+            );
+            canvas.fill_rect(ox as i32, (oy + ph) as i32 - 20, pw as i32, 20, bar_bg);
+            let footer = format!(
+                "VAR {:+.1}% | CUT {:.2}% | CLAS={} MESH={} SER={}",
+                row.variance_reduction_pct,
+                row.cutaway_ratio_pct,
+                row.clas_clusters,
+                row.meshlet_draws,
+                row.ser_passes
+            );
+            canvas.draw_text(
+                ox as i32 + 6,
+                (oy + ph) as i32 - 14,
+                &footer,
+                1,
+                if row.zero_leak_ok { emerald } else { amber },
+            );
+        }
+
+        RenderedFrame::from_rgba8(
+            RhiBackendTrack::WindowsVulkan14,
+            cw,
+            ch,
+            canvas.pixels,
+            rows[0].frame.render_graph_blake3,
+        )
+    }
+
+    #[allow(clippy::disallowed_methods)]
+    fn run_compare_all(
+        rt: &mut VulkanRayTracingBackend,
+        shader: &nomos_rhi::CompiledVulkanHwRtShaders,
+        snapshot: &SceneRenderSnapshot,
+        opts: &RtProbeOptions,
+    ) -> ExitCode {
+        let caps = rt.capabilities().clone();
+        let modes = caps.supported_pipeline_modes();
+        let panel_w = (opts.width / 2).max(160);
+        let panel_h = opts.height.max(180);
+        let (room_snap, cutaway_roof) = build_enclosed_room_cutaway_probe(panel_w, panel_h);
+        let room_frames = opts.frames.clamp(4, 8);
+        let x0 = (panel_w * 42) / 100;
+        let x1 = (panel_w * 58) / 100;
+        let y0 = (panel_h * 44) / 100;
+        let y1 = (panel_h * 60) / 100;
+
+        println!("================================================================");
+        println!(" Nomos RT-Probe — Frontier Pipeline Compare-All Benchmark");
+        println!("================================================================");
+        println!("  Vulkan Device     : {} ({})", caps.device_name, caps.vendor.display_name());
+        println!(
+            "  Supported Modes   : {}",
+            modes.iter().map(|m| m.as_str()).collect::<Vec<_>>().join(", ")
+        );
+        println!(
+            "  Frontier Flags    : CLAS={} (max {}v/{}t) | Mesh={} (max {}v/{}p) | SER={} (hint={}) | OMM={} | MotionBlur={} | LSS={}",
+            caps.supports_nv_clas,
+            caps.clas_max_vertices_per_cluster,
+            caps.clas_max_triangles_per_cluster,
+            caps.supports_mesh_shader,
+            caps.mesh_max_output_vertices,
+            caps.mesh_max_output_primitives,
+            caps.supports_nv_ser,
+            caps.nv_ser_reordering_hint,
+            caps.supports_opacity_micromap,
+            caps.supports_rt_motion_blur,
+            caps.supports_linear_swept_spheres
+        );
+        println!("----------------------------------------------------------------");
+
+        let mut rows: Vec<ModeBenchmarkRow> = Vec::with_capacity(modes.len());
+        let mut ref_frame: Option<RenderedFrame> = None;
+
+        for mode in modes {
+            rt.reset_temporal_history();
+            let t0 = std::time::Instant::now();
+            let mut last_out: Option<VulkanRtRenderedFrame> = None;
+            for frame_idx in 0..opts.frames {
+                let cfg = VulkanRtFrameConfig {
+                    frame_index: frame_idx,
+                    reset_history: frame_idx == 0,
+                    enable_denoiser: true,
+                    capture_noisy_comparison: frame_idx + 1 == opts.frames,
+                    sun_softness_rad: 0.061,
+                    gi_bounce_intensity: 1.0,
+                    pipeline_mode: mode,
+                    cutaway_roof_boxes: Vec::new(),
+                };
+                match rt.render_scene(shader, snapshot, &cfg) {
+                    Ok(out) => {
+                        if frame_idx + 1 == opts.frames {
+                            last_out = Some(out);
+                        }
+                    }
+                    Err(err) => {
+                        eprintln!("[nomos rt-probe] Mode '{}' failed on frame {frame_idx}: {err}", mode.as_str());
+                        return ExitCode::FAILURE;
+                    }
+                }
+            }
+            let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            let avg_frame_ms = elapsed_ms / f64::from(opts.frames.max(1));
+            let Some(out) = last_out else {
+                eprintln!("[nomos rt-probe] Mode '{}' produced no frame.", mode.as_str());
+                return ExitCode::FAILURE;
+            };
+            let var_red = if out.noisy_luma_variance > 1e-9 {
+                (1.0 - (out.denoised_luma_variance / out.noisy_luma_variance)) * 100.0
+            } else {
+                0.0
+            };
+
+            let mad_vs_ref_u8 = if let Some(ref_f) = &ref_frame {
+                ref_f.mean_abs_rgb_diff(&out.frame) * 255.0
+            } else {
+                ref_frame = Some(out.frame.clone());
+                0.0
+            };
+
+            // Verify ROOF_CUTAWAY_NO_LEAK (0b10) zero light-leak on every pipeline mode.
+            let mut render_room = |roofs: Vec<MetalRtCutawayRoof>| -> Result<RenderedFrame, String> {
+                rt.reset_temporal_history();
+                let mut last = None;
+                for i in 0..room_frames {
+                    let cfg = VulkanRtFrameConfig {
+                        frame_index: i,
+                        reset_history: i == 0,
+                        enable_denoiser: true,
+                        capture_noisy_comparison: false,
+                        sun_softness_rad: 0.03,
+                        gi_bounce_intensity: 0.8,
+                        pipeline_mode: mode,
+                        cutaway_roof_boxes: roofs.clone(),
+                    };
+                    let r = rt
+                        .render_scene(shader, &room_snap, &cfg)
+                        .map_err(|e| format!("mode '{}' room frame {i}: {e}", mode.as_str()))?;
+                    last = Some(r.frame);
+                }
+                last.ok_or_else(|| "room render produced no frame".to_owned())
+            };
+            let cutaway_frame = match render_room(vec![cutaway_roof]) {
+                Ok(f) => f,
+                Err(err) => {
+                    eprintln!("[nomos rt-probe] {err}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let open_frame = match render_room(Vec::new()) {
+                Ok(f) => f,
+                Err(err) => {
+                    eprintln!("[nomos rt-probe] {err}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let (cutaway_luma, cutaway_rgb) = mean_patch_luma_and_rgb(&cutaway_frame, x0, y0, x1, y1);
+            let (open_luma, _) = mean_patch_luma_and_rgb(&open_frame, x0, y0, x1, y1);
+            let cutaway_ratio_pct = (cutaway_luma / open_luma.max(1e-6)) * 100.0;
+            let zero_leak_ok = cutaway_rgb[2] <= cutaway_rgb[0] + 0.05
+                && open_luma > 0.30
+                && cutaway_luma < open_luma * 0.20;
+            let parity_ok = mad_vs_ref_u8 < 8.0;
+
+            let mode_path = opts
+                .out_dir
+                .join(format!("rt_mode_{}.png", mode.as_str().replace('-', "_")));
+            if let Err(err) = out.frame.write_png(&mode_path) {
+                eprintln!("[nomos rt-probe] Failed writing '{}': {err}", mode_path.display());
+                return ExitCode::FAILURE;
+            }
+            println!(
+                "  [{:<11}] {:>6.2}ms/f | var {:>+6.1}% | MAD={:>4.2}/255 | cut={:>5.2}% | clas={} mesh={} ser={} | {}",
+                mode.as_str(),
+                avg_frame_ms,
+                var_red,
+                mad_vs_ref_u8,
+                cutaway_ratio_pct,
+                out.clas_cluster_count,
+                out.meshlet_draw_count,
+                out.ser_reordered_passes,
+                if zero_leak_ok && parity_ok { "PASS" } else { "FAIL" }
+            );
+            rows.push(ModeBenchmarkRow {
+                mode,
+                frame: out.frame,
+                avg_frame_ms,
+                variance_reduction_pct: var_red,
+                mad_vs_ref_u8,
+                cutaway_ratio_pct,
+                clas_clusters: out.clas_cluster_count,
+                meshlet_draws: out.meshlet_draw_count,
+                ser_passes: out.ser_reordered_passes,
+                zero_leak_ok,
+                parity_ok,
+            });
+        }
+
+        let compare_path = opts.out_dir.join("rt_frontier_compare.png");
+        let grid = compose_frontier_compare_grid(&rows);
+        if let Err(err) = grid.write_png(&compare_path) {
+            eprintln!("[nomos rt-probe] Failed writing '{}': {err}", compare_path.display());
+            return ExitCode::FAILURE;
+        }
+        let all_ok = rows.iter().all(|r| r.zero_leak_ok && r.parity_ok);
+        println!("----------------------------------------------------------------");
+        println!(
+            "  Compare Grid      : {} ({} B)",
+            compare_path.display(),
+            fs::metadata(&compare_path).map_or(0, |m| m.len())
+        );
+        if all_ok {
+            println!("  VERDICT: ALL {} VULKAN FRONTIER PIPELINE MODES VERIFIED PASS.", rows.len());
+            ExitCode::SUCCESS
+        } else {
+            eprintln!("  VERDICT: ONE OR MORE FRONTIER PIPELINE MODES FAILED PARITY/CUTAWAY CHECK.");
+            ExitCode::FAILURE
+        }
+    }
 
     pub(super) fn run_rt_probe_vulkan(opts: &RtProbeOptions) -> ExitCode {
         let lockfile = match resolve_scene_directory(&opts.scene_dir) {
@@ -708,6 +1010,10 @@ mod vulkan_probe {
                 return ExitCode::FAILURE;
             }
         };
+        if let Err(err) = CompiledVulkanFrontierShaders::embedded_default() {
+            eprintln!("[nomos rt-probe] Frontier SPIR-V 1.6 validation failed: {err}");
+            return ExitCode::FAILURE;
+        }
 
         let compiler_label = match &shader.compiler_origin {
             ShaderCompilerOrigin::SlangCli { version, .. } => format!("slangc ({version})"),
@@ -729,7 +1035,7 @@ mod vulkan_probe {
                     println!("  Scene ID          : {}", lockfile.scene_id);
                     println!("  Shader Compiler   : {compiler_label}");
                     println!(
-                        "  SPIR-V 1.6 Binaries : rt={}B ({rt_words}w), denoise={}B ({dn_words}w), tonemap={}B ({tm_words}w)",
+                        "  SPIR-V 1.6 Binaries : rt={}B ({rt_words}w), denoise={}B ({dn_words}w), tonemap={}B ({tm_words}w), frontier6=ok",
                         shader.raytrace_spv.len(),
                         shader.denoise_spv.len(),
                         shader.tonemap_spv.len()
@@ -737,7 +1043,7 @@ mod vulkan_probe {
                     println!("  Vulkan HW RT GPU  : none ({err})");
                     println!("----------------------------------------------------------------");
                     println!(
-                        "  VERDICT: --allow-no-gpu SET; ALL 3 SPIR-V 1.6 MODULES VERIFIED, GPU DISPATCH SKIPPED."
+                        "  VERDICT: --allow-no-gpu SET; ALL 9 SPIR-V 1.6 MODULES VERIFIED, GPU DISPATCH SKIPPED."
                     );
                     return ExitCode::SUCCESS;
                 }
@@ -761,6 +1067,13 @@ mod vulkan_probe {
 
         let snapshot = SceneRenderSnapshot::from_resolved_scene(&lockfile, opts.width, opts.height);
 
+        let requested_mode = match opts.pipeline {
+            RtProbePipelineArg::CompareAll => {
+                return run_compare_all(&mut rt, &shader, &snapshot, opts);
+            }
+            RtProbePipelineArg::Single(mode) => mode,
+        };
+
         // 1) Multi-frame temporally accumulated Vulkan 1.4 hardware RT + denoiser on resolved scene.
         rt.reset_temporal_history();
         let mut final_scene_out = None;
@@ -772,6 +1085,7 @@ mod vulkan_probe {
                 capture_noisy_comparison: frame_idx + 1 == opts.frames,
                 sun_softness_rad: 0.061,
                 gi_bounce_intensity: 1.0,
+                pipeline_mode: requested_mode,
                 cutaway_roof_boxes: Vec::new(),
             };
             match rt.render_scene(&shader, &snapshot, &cfg) {
@@ -815,6 +1129,7 @@ mod vulkan_probe {
                         capture_noisy_comparison: false,
                         sun_softness_rad: 0.03,
                         gi_bounce_intensity: 0.8,
+                        pipeline_mode: requested_mode,
                         cutaway_roof_boxes: roofs.clone(),
                     };
                     let out = rt
@@ -917,12 +1232,27 @@ mod vulkan_probe {
             caps.supports_acceleration_structure
         );
         println!(
-            "  VK_NV_cluster_acceleration_structure (CLAS) : {}",
-            caps.supports_nv_clas
+            "  VK_NV_cluster_acceleration_structure (CLAS) : {} (max {}v/{}t)",
+            caps.supports_nv_clas,
+            caps.clas_max_vertices_per_cluster,
+            caps.clas_max_triangles_per_cluster
         );
         println!(
-            "  VK_EXT_mesh_shader                : {}",
-            caps.supports_mesh_shader
+            "  VK_EXT_mesh_shader                : {} (max {}v/{}p, dyn_render={})",
+            caps.supports_mesh_shader,
+            caps.mesh_max_output_vertices,
+            caps.mesh_max_output_primitives,
+            caps.supports_dynamic_rendering
+        );
+        println!(
+            "  VK_NV_ray_tracing_invocation_reorder (SER)  : {} (hint={})",
+            caps.supports_nv_ser, caps.nv_ser_reordering_hint
+        );
+        println!(
+            "  VK_EXT_opacity_micromap / MotionBlur / LSS  : {} / {} / {}",
+            caps.supports_opacity_micromap,
+            caps.supports_rt_motion_blur,
+            caps.supports_linear_swept_spheres
         );
         println!(
             "  VK_KHR_cooperative_matrix         : {}",
@@ -983,8 +1313,17 @@ mod vulkan_probe {
             opts.width, opts.height, opts.frames
         );
         println!(
-            "  Hardware Accel Structures         : TLAS instances={}, BLAS count={}",
-            scene_out.tlas_instance_count, scene_out.blas_count
+            "  Active VulkanRtPipelineMode       : {} ({})",
+            scene_out.active_pipeline_mode.as_str(),
+            scene_out.active_pipeline_mode.display_name()
+        );
+        println!(
+            "  Hardware Accel Structures         : TLAS instances={}, BLAS count={}, CLAS clusters={}, Meshlet draws={}, SER passes={}",
+            scene_out.tlas_instance_count,
+            scene_out.blas_count,
+            scene_out.clas_cluster_count,
+            scene_out.meshlet_draw_count,
+            scene_out.ser_reordered_passes
         );
         println!(
             "  3x3 Luma Variance (Denoised)      : {:.6} -> {:.6} ({:+.1}% noise reduction)",
@@ -1075,6 +1414,21 @@ mod tests {
         assert_eq!((custom.width, custom.height), (800, 450));
         assert_eq!(custom.frames, 12);
         assert!(custom.allow_no_gpu);
+        assert_eq!(
+            def.pipeline,
+            RtProbePipelineArg::Single(VulkanRtPipelineMode::AutoFrontier)
+        );
+
+        let cmp = parse_rt_probe_args(&["--pipeline".to_owned(), "compare-all".to_owned()])
+            .expect("compare-all pipeline arg");
+        assert_eq!(cmp.pipeline, RtProbePipelineArg::CompareAll);
+        let ser = parse_rt_probe_args(&["--pipeline".to_owned(), "ser".to_owned()])
+            .expect("ser pipeline arg");
+        assert_eq!(
+            ser.pipeline,
+            RtProbePipelineArg::Single(VulkanRtPipelineMode::NvSerHitObject)
+        );
+        assert!(parse_rt_probe_args(&["--pipeline".to_owned(), "invalid-pipe".to_owned()]).is_err());
 
         assert!(parse_rt_probe_args(&["--frames".to_owned(), "0".to_owned()]).is_err());
         assert!(parse_rt_probe_args(&["--size".to_owned(), "64x64".to_owned()]).is_err());

@@ -27,6 +27,8 @@ pub mod shader;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod surface;
 pub mod vendor_upscaler;
+pub mod vulkan_clas;
+pub mod vulkan_frontier;
 pub mod vulkan_rt;
 
 use serde::{Deserialize, Serialize};
@@ -78,8 +80,8 @@ pub use scene_renderer::{
 };
 pub use shader::{
     validate_spirv_binary, CompiledComputeTriTrack, CompiledMetalHwRtShader, CompiledShaderPair,
-    CompiledVulkanHwRtShaders, ShaderCompileError, ShaderCompilerOrigin, SlangCompiler,
-    SPIRV_MAGIC,
+    CompiledVulkanFrontierShaders, CompiledVulkanHwRtShaders, ShaderCompileError,
+    ShaderCompilerOrigin, SlangCompiler, SPIRV_MAGIC,
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use surface::{SurfacePresentInfo, WindowSurfaceBackend};
@@ -91,6 +93,7 @@ pub use vendor_upscaler::{
     probe_vendor_accelerators_report, GpuVendorKind, StreamlineFeatureQuery,
     VendorAcceleratorReport, VulkanRtDenoiserMode,
 };
+pub use vulkan_frontier::GpuMeshletDrawDesc;
 #[cfg(any(target_os = "windows", target_os = "linux"))]
 pub use vulkan_rt::VulkanRayTracingBackend;
 pub use vulkan_rt::mat4_cols_to_vk_transform_3x4;
@@ -257,6 +260,151 @@ pub struct MetalRtRenderedFrame {
     pub denoised_luma_variance: f32,
 }
 
+/// Live-switchable Vulkan 1.4 hardware ray-tracing pipeline mode covering baseline `RayQuery`
+/// plus NVIDIA Ada Lovelace / Blackwell frontier extensions (`VK_NV_cluster_acceleration_structure`,
+/// `VK_EXT_mesh_shader` hybrid G-Buffer, and `VK_NV_ray_tracing_invocation_reorder` hardware SER).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum VulkanRtPipelineMode {
+    /// Automatically selects the richest supported frontier pipeline on the active GPU.
+    #[default]
+    AutoFrontier,
+    /// Baseline `VK_KHR_acceleration_structure` + inline `VK_KHR_ray_query` compute pipeline.
+    StandardRayQuery,
+    /// Hardware Triangle Cluster (`VK_NV_cluster_acceleration_structure`) + inline `VK_KHR_ray_query`.
+    NvClasRayQuery,
+    /// `VK_EXT_mesh_shader` + Dynamic Rendering G-Buffer + deferred inline `VK_KHR_ray_query`.
+    MeshShaderHybrid,
+    /// `VK_EXT_mesh_shader` G-Buffer + `VK_NV_cluster_acceleration_structure` deferred `RayQuery`.
+    MeshShaderClasHybrid,
+    /// Minimal static HitObject `VK_KHR_ray_tracing_pipeline` with `VK_NV_ray_tracing_invocation_reorder` (SER).
+    NvSerHitObject,
+}
+
+impl VulkanRtPipelineMode {
+    /// Ordered list of the 5 concrete GPU execution modes (excluding `AutoFrontier`).
+    pub const ALL_CONCRETE: [Self; 5] = [
+        Self::StandardRayQuery,
+        Self::NvClasRayQuery,
+        Self::MeshShaderHybrid,
+        Self::MeshShaderClasHybrid,
+        Self::NvSerHitObject,
+    ];
+
+    /// Canonical CLI identifier.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::AutoFrontier => "auto",
+            Self::StandardRayQuery => "rayquery",
+            Self::NvClasRayQuery => "clas",
+            Self::MeshShaderHybrid => "mesh-hybrid",
+            Self::MeshShaderClasHybrid => "mesh-clas",
+            Self::NvSerHitObject => "ser",
+        }
+    }
+
+    /// Human-readable pipeline name for CLI telemetry and logs.
+    pub const fn display_name(self) -> &'static str {
+        match self {
+            Self::AutoFrontier => "Auto Frontier",
+            Self::StandardRayQuery => "Standard RayQuery (BLAS/TLAS)",
+            Self::NvClasRayQuery => "NV CLAS RayQuery (Mega Geometry)",
+            Self::MeshShaderHybrid => "Mesh Shader Hybrid (Dynamic Rendering + Deferred RQ)",
+            Self::MeshShaderClasHybrid => "Mesh Shader + NV CLAS Hybrid",
+            Self::NvSerHitObject => "NV SER HitObject (Hardware Reorder)",
+        }
+    }
+
+    /// Compact HUD badge suffix for `nomos_player`.
+    pub const fn hud_badge_suffix(self) -> &'static str {
+        match self {
+            Self::AutoFrontier => "AUTO",
+            Self::StandardRayQuery => "RQ",
+            Self::NvClasRayQuery => "CLAS",
+            Self::MeshShaderHybrid => "MESH",
+            Self::MeshShaderClasHybrid => "M+C",
+            Self::NvSerHitObject => "SER",
+        }
+    }
+
+    /// Parses a CLI `--pipeline` / `--rt-pipeline` flag value.
+    pub fn parse_str(s: &str) -> Result<Self, String> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "auto" | "auto-frontier" => Ok(Self::AutoFrontier),
+            "rayquery" | "rq" | "standard" => Ok(Self::StandardRayQuery),
+            "clas" | "nv-clas" => Ok(Self::NvClasRayQuery),
+            "mesh" | "mesh-hybrid" => Ok(Self::MeshShaderHybrid),
+            "mesh-clas" | "mesh+clas" => Ok(Self::MeshShaderClasHybrid),
+            "ser" | "nv-ser" | "hitobject" => Ok(Self::NvSerHitObject),
+            other => Err(format!(
+                "unknown Vulkan RT pipeline mode '{other}' (expected: auto, rayquery, clas, mesh-hybrid, mesh-clas, ser)"
+            )),
+        }
+    }
+
+    /// Advances to the next concrete mode in deterministic cycle order.
+    pub const fn next_concrete(self) -> Self {
+        match self {
+            Self::AutoFrontier | Self::StandardRayQuery => Self::NvClasRayQuery,
+            Self::NvClasRayQuery => Self::MeshShaderHybrid,
+            Self::MeshShaderHybrid => Self::MeshShaderClasHybrid,
+            Self::MeshShaderClasHybrid => Self::NvSerHitObject,
+            Self::NvSerHitObject => Self::StandardRayQuery,
+        }
+    }
+
+    /// Returns true if the physical device supports every extension/feature needed for this mode.
+    pub const fn is_supported_by(self, caps: &VulkanRtCapabilities) -> bool {
+        let base_rt = caps.supports_ray_query && caps.supports_acceleration_structure;
+        let mesh_ok = caps.supports_mesh_shader && caps.supports_dynamic_rendering;
+        match self {
+            Self::AutoFrontier | Self::StandardRayQuery => base_rt,
+            Self::NvClasRayQuery => base_rt && caps.supports_nv_clas,
+            Self::MeshShaderHybrid => base_rt && mesh_ok,
+            Self::MeshShaderClasHybrid => base_rt && mesh_ok && caps.supports_nv_clas,
+            Self::NvSerHitObject => base_rt && caps.supports_nv_ser,
+        }
+    }
+
+    /// Resolves `AutoFrontier` (or an unsupported explicit request) to the best supported
+    /// concrete pipeline mode available on `caps`.
+    pub const fn resolve_for_capabilities(self, caps: &VulkanRtCapabilities) -> Self {
+        match self {
+            Self::AutoFrontier => {
+                if caps.supports_mesh_shader
+                    && caps.supports_dynamic_rendering
+                    && caps.supports_nv_clas
+                {
+                    Self::MeshShaderClasHybrid
+                } else if caps.supports_mesh_shader && caps.supports_dynamic_rendering {
+                    Self::MeshShaderHybrid
+                } else if caps.supports_nv_clas {
+                    Self::NvClasRayQuery
+                } else {
+                    Self::StandardRayQuery
+                }
+            }
+            Self::MeshShaderClasHybrid => {
+                if self.is_supported_by(caps) {
+                    Self::MeshShaderClasHybrid
+                } else if Self::MeshShaderHybrid.is_supported_by(caps) {
+                    Self::MeshShaderHybrid
+                } else if Self::NvClasRayQuery.is_supported_by(caps) {
+                    Self::NvClasRayQuery
+                } else {
+                    Self::StandardRayQuery
+                }
+            }
+            explicit => {
+                if explicit.is_supported_by(caps) {
+                    explicit
+                } else {
+                    Self::StandardRayQuery
+                }
+            }
+        }
+    }
+}
+
 /// Queried Vulkan 1.4 hardware ray-tracing, frontier extension, and vendor accelerator capabilities.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VulkanRtCapabilities {
@@ -275,7 +423,27 @@ pub struct VulkanRtCapabilities {
     pub supports_cooperative_matrix: bool,
     pub supports_descriptor_indexing: bool,
     pub supports_synchronization2: bool,
+    pub supports_nv_ser: bool,
+    pub nv_ser_reordering_hint: u32,
+    pub supports_opacity_micromap: bool,
+    pub supports_rt_motion_blur: bool,
+    pub supports_linear_swept_spheres: bool,
+    pub supports_dynamic_rendering: bool,
+    pub clas_max_vertices_per_cluster: u32,
+    pub clas_max_triangles_per_cluster: u32,
+    pub mesh_max_output_vertices: u32,
+    pub mesh_max_output_primitives: u32,
     pub vendor_accelerators: VendorAcceleratorReport,
+}
+
+impl VulkanRtCapabilities {
+    /// Returns all concrete pipeline modes supported by this Vulkan device in deterministic order.
+    pub fn supported_pipeline_modes(&self) -> Vec<VulkanRtPipelineMode> {
+        VulkanRtPipelineMode::ALL_CONCRETE
+            .into_iter()
+            .filter(|mode| mode.is_supported_by(self))
+            .collect()
+    }
 }
 
 /// Per-frame configuration for real Vulkan 1.4 hardware ray tracing + temporal compute denoising.
@@ -287,6 +455,7 @@ pub struct VulkanRtFrameConfig {
     pub capture_noisy_comparison: bool,
     pub sun_softness_rad: f32,
     pub gi_bounce_intensity: f32,
+    pub pipeline_mode: VulkanRtPipelineMode,
     pub cutaway_roof_boxes: Vec<MetalRtCutawayRoof>,
 }
 
@@ -299,6 +468,7 @@ impl Default for VulkanRtFrameConfig {
             capture_noisy_comparison: false,
             sun_softness_rad: 0.061,
             gi_bounce_intensity: 1.0,
+            pipeline_mode: VulkanRtPipelineMode::AutoFrontier,
             cutaway_roof_boxes: Vec::new(),
         }
     }
@@ -310,8 +480,12 @@ pub struct VulkanRtRenderedFrame {
     pub frame: RenderedFrame,
     pub noisy_frame: Option<RenderedFrame>,
     pub denoiser_mode: VulkanRtDenoiserMode,
+    pub active_pipeline_mode: VulkanRtPipelineMode,
     pub tlas_instance_count: u32,
     pub blas_count: u32,
+    pub clas_cluster_count: u32,
+    pub meshlet_draw_count: u32,
+    pub ser_reordered_passes: u32,
     pub noisy_luma_variance: f32,
     pub denoised_luma_variance: f32,
 }

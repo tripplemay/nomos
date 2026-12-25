@@ -45,6 +45,140 @@ fn slang_vulkan_hw_rt_compiles_all_three_spirv_modules_with_valid_magic() {
 }
 
 #[test]
+fn slang_vulkan_frontier_compiles_all_six_spirv_1_6_modules() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let slang_path = root.join("shaders/vulkan_hw_frontier.slang");
+
+    let bundle = SlangCompiler::compile_vulkan_frontier_with_fallback(&slang_path)
+        .expect("compile vulkan_hw_frontier.slang into 6 SPIR-V 1.6 modules");
+    let counts = bundle
+        .validate_all()
+        .expect("all 6 frontier SPIR-V binaries must validate");
+    for (idx, bytes) in [
+        &bundle.mesh_spv,
+        &bundle.frag_spv,
+        &bundle.deferred_rt_spv,
+        &bundle.ser_rgen_spv,
+        &bundle.ser_rmiss_spv,
+        &bundle.ser_rchit_spv,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let magic = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+        assert_eq!(magic, SPIRV_MAGIC, "frontier module {idx} magic mismatch");
+        let ver = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
+        assert_eq!(ver, 0x0001_0600, "frontier module {idx} expected SPIR-V 1.6");
+        assert!(counts[idx] >= 20, "frontier module {idx} too short: {}w", counts[idx]);
+    }
+    let embedded = CompiledVulkanFrontierShaders::embedded_default()
+        .expect("embedded frontier bundle must validate");
+    embedded.validate_all().expect("embedded frontier valid");
+}
+
+#[test]
+fn vulkan_clas_abi_sizes_and_bitfields_match_khronos_spec() {
+    use core::mem::size_of;
+    use nomos_rhi::vulkan_clas::*;
+
+    assert_eq!(size_of::<VkClusterAccelerationStructureBuildTriangleClusterInfoNV>(), 64);
+    assert_eq!(size_of::<VkClusterAccelerationStructureBuildClustersBottomLevelInfoNV>(), 16);
+    assert_eq!(size_of::<VkClusterAccelerationStructureInputInfoNV>(), 40);
+    assert_eq!(size_of::<VkClusterAccelerationStructureCommandsInfoNV>(), 160);
+    assert_eq!(
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CLUSTER_ACCELERATION_STRUCTURE_FEATURES_NV,
+        1_000_569_000
+    );
+    assert_eq!(
+        VK_STRUCTURE_TYPE_RAY_TRACING_PIPELINE_CLUSTER_ACCELERATION_STRUCTURE_CREATE_INFO_NV,
+        1_000_569_007
+    );
+
+    let packed = pack_clas_triangle_counts(12, 36, 0, VK_CLUSTER_AS_INDEX_FORMAT_16BIT_NV, 0);
+    assert_eq!(packed & 0x1FF, 12);
+    assert_eq!((packed >> 9) & 0x1FF, 36);
+    assert_eq!((packed >> 24) & 0x0F, VK_CLUSTER_AS_INDEX_FORMAT_16BIT_NV);
+
+    let geo = pack_clas_geometry_index_and_flags(
+        7,
+        VK_CLUSTER_AS_GEOMETRY_OPAQUE_BIT_NV | VK_CLUSTER_AS_GEOMETRY_CULL_DISABLE_BIT_NV,
+    );
+    assert_eq!(geo & 0x00FF_FFFF, 7);
+    assert_eq!(geo >> 29, 5);
+
+    let chunks = partition_triangles_into_clas_chunks(10, 150);
+    assert_eq!(chunks, vec![(10, 63), (73, 63), (136, 24)]);
+}
+
+#[test]
+fn vulkan_pipeline_mode_resolution_and_meshlet_partitioning() {
+    use nomos_rhi::vulkan_frontier::build_meshlet_draw_descs;
+
+    for mode in VulkanRtPipelineMode::ALL_CONCRETE {
+        assert_eq!(VulkanRtPipelineMode::parse_str(mode.as_str()).unwrap(), mode);
+    }
+    assert_eq!(
+        VulkanRtPipelineMode::parse_str("auto").unwrap(),
+        VulkanRtPipelineMode::AutoFrontier
+    );
+    assert!(VulkanRtPipelineMode::parse_str("bogus").is_err());
+
+    let empty_dir = PathBuf::from("/nonexistent_nomos_vendor_sdk_dir");
+    let va = probe_vendor_accelerators_report(GpuVendorKind::Nvidia, &[empty_dir]);
+    let mut caps = VulkanRtCapabilities {
+        device_name: "Mock L4".to_owned(),
+        pci_vendor_id: 0x10DE,
+        vendor: GpuVendorKind::Nvidia,
+        api_version_major: 1,
+        api_version_minor: 4,
+        api_version_patch: 312,
+        driver_name: "NVIDIA".to_owned(),
+        supports_vulkan_1_4: true,
+        supports_ray_query: true,
+        supports_acceleration_structure: true,
+        supports_nv_clas: false,
+        supports_mesh_shader: false,
+        supports_cooperative_matrix: false,
+        supports_descriptor_indexing: true,
+        supports_synchronization2: true,
+        supports_nv_ser: false,
+        nv_ser_reordering_hint: 0,
+        supports_opacity_micromap: false,
+        supports_rt_motion_blur: false,
+        supports_linear_swept_spheres: false,
+        supports_dynamic_rendering: false,
+        clas_max_vertices_per_cluster: 0,
+        clas_max_triangles_per_cluster: 0,
+        mesh_max_output_vertices: 0,
+        mesh_max_output_primitives: 0,
+        vendor_accelerators: va,
+    };
+    assert_eq!(
+        VulkanRtPipelineMode::AutoFrontier.resolve_for_capabilities(&caps),
+        VulkanRtPipelineMode::StandardRayQuery
+    );
+    caps.supports_nv_clas = true;
+    assert_eq!(
+        VulkanRtPipelineMode::AutoFrontier.resolve_for_capabilities(&caps),
+        VulkanRtPipelineMode::NvClasRayQuery
+    );
+    caps.supports_mesh_shader = true;
+    caps.supports_dynamic_rendering = true;
+    caps.supports_nv_ser = true;
+    assert_eq!(
+        VulkanRtPipelineMode::AutoFrontier.resolve_for_capabilities(&caps),
+        VulkanRtPipelineMode::MeshShaderClasHybrid
+    );
+    assert_eq!(caps.supported_pipeline_modes().len(), 5);
+
+    let meshlets = build_meshlet_draw_descs(&[(0, 150, 3), (200, 36, 2)]);
+    assert_eq!(meshlets.len(), 4);
+    assert_eq!(meshlets[0], GpuMeshletDrawDesc { instance_idx: 0, vertex_start: 0, tri_count: 21, visibility_mask: 3 });
+    assert_eq!(meshlets[2], GpuMeshletDrawDesc { instance_idx: 0, vertex_start: 126, tri_count: 8, visibility_mask: 3 });
+    assert_eq!(meshlets[3], GpuMeshletDrawDesc { instance_idx: 1, vertex_start: 200, tri_count: 12, visibility_mask: 2 });
+}
+
+#[test]
 fn vk_transform_3x4_row_major_conversion_matches_column_major_mat4() {
     let translation = Vec3::new(12.5, -3.25, 48.75);
     let rotation = Quat::from_xyzw(0.18257418, 0.36514837, 0.5477225, 0.73029673).normalize();
@@ -204,6 +338,7 @@ fn vulkan_hw_rt_and_roof_cutaway_zero_light_leak_when_gpu_available() {
             capture_noisy_comparison: frame_idx == 7,
             sun_softness_rad: 0.061,
             gi_bounce_intensity: 1.0,
+            pipeline_mode: VulkanRtPipelineMode::StandardRayQuery,
             cutaway_roof_boxes: Vec::new(),
         };
         let out = rt
@@ -281,6 +416,7 @@ fn vulkan_hw_rt_and_roof_cutaway_zero_light_leak_when_gpu_available() {
                 capture_noisy_comparison: false,
                 sun_softness_rad: 0.03,
                 gi_bounce_intensity: 0.8,
+                pipeline_mode: VulkanRtPipelineMode::StandardRayQuery,
                 cutaway_roof_boxes: roofs.clone(),
             };
             last = Some(rt.render_scene(&shaders, &room, &cfg).expect("render Vulkan room RT"));
@@ -335,7 +471,7 @@ fn vulkan_hw_rt_and_roof_cutaway_zero_light_leak_when_gpu_available() {
     }
 
     println!(
-        "[VULKAN_HW_RT] gpu='{}' ({:?}) vk={}.{}.{} vk14={} nv_clas={} mesh={} coop_mat={} sl_loaded={} noisy_var={:.6} denoised_var={:.6} reduction={:.1}% cutaway_ratio={:.2}% (opaque_luma={:.3})",
+        "[VULKAN_HW_RT] gpu='{}' ({:?}) vk={}.{}.{} vk14={} nv_clas={} mesh={} ser={} coop_mat={} sl_loaded={} noisy_var={:.6} denoised_var={:.6} reduction={:.1}% cutaway_ratio={:.2}% (opaque_luma={:.3})",
         caps.device_name,
         caps.vendor,
         caps.api_version_major,
@@ -344,6 +480,7 @@ fn vulkan_hw_rt_and_roof_cutaway_zero_light_leak_when_gpu_available() {
         caps.supports_vulkan_1_4,
         caps.supports_nv_clas,
         caps.supports_mesh_shader,
+        caps.supports_nv_ser,
         caps.supports_cooperative_matrix,
         caps.vendor_accelerators.streamline_dll_loaded,
         out.noisy_luma_variance,
@@ -352,4 +489,147 @@ fn vulkan_hw_rt_and_roof_cutaway_zero_light_leak_when_gpu_available() {
         (cutaway_luma / open_luma.max(1e-6)) * 100.0,
         opaque_luma,
     );
+}
+
+#[cfg(any(target_os = "windows", target_os = "linux"))]
+#[test]
+fn vulkan_frontier_all_supported_modes_match_reference_and_cutaway_when_gpu_available() {
+    use nomos_core::{WorldPos, MICROMETERS_PER_METER};
+
+    let mut rt = match VulkanRayTracingBackend::new_headless() {
+        Ok(b) => b,
+        Err(err) => {
+            println!("[VULKAN_FRONTIER] SKIP (no hardware RT Vulkan GPU available): {err}");
+            return;
+        }
+    };
+    let caps = rt.capabilities().clone();
+    let modes = caps.supported_pipeline_modes();
+    assert!(modes.contains(&VulkanRtPipelineMode::StandardRayQuery));
+
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let shaders = SlangCompiler::compile_vulkan_hw_rt_with_fallback(
+        &root.join("shaders/vulkan_hw_raytrace.slang"),
+    )
+    .expect("compile vulkan_hw_raytrace.slang");
+    let lockfile = nomos_world_ir::resolve_scene_directory(
+        &root.join("cartridges/tactical_stealth/scenes/m01_qinghe_relay"),
+    )
+    .expect("resolve Qinghe scene");
+    let snapshot = SceneRenderSnapshot::from_resolved_scene(&lockfile, 320, 180);
+
+    let room_cam = SceneCameraView {
+        origin: WorldPos::from_micrometers(0, 12 * MICROMETERS_PER_METER, 10_000),
+        target: WorldPos::ZERO,
+        fov_y_rad: 0.72,
+        z_near: 0.1,
+        z_far: 120.0,
+    };
+    let mut room = SceneRenderSnapshot::build_empty_with_camera(room_cam, 160, 160);
+    room.frame_uniforms.sun_dir_intensity = [0.10, 0.99, 0.10, 4.5];
+    room.frame_uniforms.sun_color = [1.0, 0.95, 0.85, 0.35];
+    let matte = [0.0, 0.90, 0.0, 1.0];
+    room.append_world_box(room_cam.origin, WorldPos::ZERO, 0, Vec3::new(8.0, 0.2, 8.0), Vec3::new(0.0, -0.1, 0.0), [0.85, 0.52, 0.28, 1.0], matte);
+    room.append_world_box(room_cam.origin, WorldPos::ZERO, 0, Vec3::new(8.4, 4.0, 0.4), Vec3::new(0.0, 2.0, -4.0), [0.48, 0.45, 0.42, 1.0], matte);
+    room.append_world_box(room_cam.origin, WorldPos::ZERO, 0, Vec3::new(8.4, 4.0, 0.4), Vec3::new(0.0, 2.0, 4.0), [0.48, 0.45, 0.42, 1.0], matte);
+    room.append_world_box(room_cam.origin, WorldPos::ZERO, 0, Vec3::new(0.4, 4.0, 8.4), Vec3::new(-4.0, 2.0, 0.0), [0.48, 0.45, 0.42, 1.0], matte);
+    room.append_world_box(room_cam.origin, WorldPos::ZERO, 0, Vec3::new(0.4, 4.0, 8.4), Vec3::new(4.0, 2.0, 0.0), [0.48, 0.45, 0.42, 1.0], matte);
+    let roof_model = (WorldPos::ZERO.camera_relative_transform_f32(room_cam.origin, 0, 0)
+        * Mat4::from_translation(Vec3::new(0.0, 4.15, 0.0))
+        * Mat4::from_scale(Vec3::new(8.8, 0.3, 8.8)))
+    .to_cols_array_2d();
+
+    let mut ref_frame: Option<RenderedFrame> = None;
+    for mode in modes {
+        rt.reset_temporal_history();
+        let mut last = None;
+        for i in 0..8_u32 {
+            let cfg = VulkanRtFrameConfig {
+                frame_index: i,
+                reset_history: i == 0,
+                enable_denoiser: true,
+                capture_noisy_comparison: i == 7,
+                pipeline_mode: mode,
+                ..VulkanRtFrameConfig::default()
+            };
+            last = Some(
+                rt.render_scene(&shaders, &snapshot, &cfg)
+                    .unwrap_or_else(|e| panic!("mode {mode:?} frame {i} failed: {e}")),
+            );
+        }
+        let out = last.expect("mode output");
+        assert_eq!(out.active_pipeline_mode, mode);
+        assert!(out.denoised_luma_variance <= out.noisy_luma_variance);
+        if matches!(
+            mode,
+            VulkanRtPipelineMode::NvClasRayQuery | VulkanRtPipelineMode::MeshShaderClasHybrid
+        ) {
+            assert!(out.clas_cluster_count >= 1, "{mode:?} expected clas_cluster_count >= 1");
+        }
+        if matches!(
+            mode,
+            VulkanRtPipelineMode::MeshShaderHybrid | VulkanRtPipelineMode::MeshShaderClasHybrid
+        ) {
+            assert!(out.meshlet_draw_count >= 1, "{mode:?} expected meshlet_draw_count >= 1");
+        }
+        if mode == VulkanRtPipelineMode::NvSerHitObject {
+            assert_eq!(out.ser_reordered_passes, 2, "{mode:?} expected 2 SER reorder passes");
+        }
+
+        let mad_u8 = if let Some(ref_f) = &ref_frame {
+            ref_f.mean_abs_rgb_diff(&out.frame) * 255.0
+        } else {
+            ref_frame = Some(out.frame.clone());
+            0.0
+        };
+        assert!(
+            mad_u8 < 8.0,
+            "mode {mode:?} MAD vs StandardRayQuery too high: {mad_u8:.2}/255"
+        );
+
+        let mut render_room = |roofs: Vec<MetalRtCutawayRoof>| -> RenderedFrame {
+            rt.reset_temporal_history();
+            let mut r_last = None;
+            for i in 0..4_u32 {
+                let cfg = VulkanRtFrameConfig {
+                    frame_index: i,
+                    reset_history: i == 0,
+                    enable_denoiser: true,
+                    capture_noisy_comparison: false,
+                    sun_softness_rad: 0.03,
+                    gi_bounce_intensity: 0.8,
+                    pipeline_mode: mode,
+                    cutaway_roof_boxes: roofs.clone(),
+                };
+                r_last = Some(
+                    rt.render_scene(&shaders, &room, &cfg)
+                        .expect("frontier cutaway frame")
+                        .frame,
+                );
+            }
+            r_last.expect("room frame")
+        };
+        let cut_f = render_room(vec![MetalRtCutawayRoof {
+            model: roof_model,
+            base_color: [0.12, 0.28, 0.92, 1.0],
+            visibility_mask: GeometryVisibilityMask::ROOF_CUTAWAY_NO_LEAK,
+        }]);
+        let open_f = render_room(Vec::new());
+        let (cut_luma, cut_rgb) = mean_patch_luma_and_rgb(&cut_f, 64, 64, 96, 96);
+        let (open_luma, _) = mean_patch_luma_and_rgb(&open_f, 64, 64, 96, 96);
+        assert!(cut_rgb[2] <= cut_rgb[0] + 0.05, "{mode:?} blue roof leaked into primary view");
+        assert!(
+            cut_luma < open_luma * 0.20,
+            "{mode:?} cutaway floor ({cut_luma:.4}) >= 20% of open roof ({open_luma:.4})"
+        );
+        println!(
+            "[VULKAN_FRONTIER] mode={} PASS | MAD={:.2}/255 | cut={:.2}% | clas={} mesh={} ser={}",
+            mode.as_str(),
+            mad_u8,
+            (cut_luma / open_luma.max(1e-6)) * 100.0,
+            out.clas_cluster_count,
+            out.meshlet_draw_count,
+            out.ser_reordered_passes
+        );
+    }
 }
