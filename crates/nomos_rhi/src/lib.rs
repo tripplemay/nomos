@@ -57,7 +57,7 @@ pub use gltf_loader::{
     load_glb_from_bytes, CasAssetRegistry, LoadedGltfAsset, LoadedGltfSubmesh,
 };
 #[cfg(not(target_arch = "wasm32"))]
-pub use gltf_loader::load_glb_from_path;
+pub use gltf_loader::{inspect_glb_qc, load_glb_from_path, GlbQcSummary};
 pub use graph::{
     CompiledRenderGraph, GlobalBarrierScope, PassId, RenderGraphBuilder, RenderGraphError,
     RenderPassDecl, ResourceAccess, ResourceId, ResourceKind,

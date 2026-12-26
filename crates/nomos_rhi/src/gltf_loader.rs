@@ -32,6 +32,75 @@ pub struct LoadedGltfSubmesh {
     pub cutaway_roof: bool,
 }
 
+/// Deterministic geometry QC summary produced by [`inspect_glb_qc`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct GlbQcSummary {
+    pub prefab_uri: String,
+    pub submesh_count: usize,
+    pub triangle_count: usize,
+    pub cutaway_roof_submeshes: usize,
+    pub nan_vertex_count: usize,
+    pub degenerate_triangle_count: usize,
+    pub invalid_normal_count: usize,
+    pub bounds_min_m: [f32; 3],
+    pub bounds_max_m: [f32; 3],
+    pub source_blake3: [u8; 32],
+    pub passed: bool,
+}
+
+/// Validates an imported [`LoadedGltfAsset`] for real-time raster & hardware RT readiness.
+pub fn inspect_glb_qc(asset: &LoadedGltfAsset) -> GlbQcSummary {
+    let mut nan_vertex_count = 0_usize;
+    let mut degenerate_triangle_count = 0_usize;
+    let mut invalid_normal_count = 0_usize;
+    let mut cutaway_roof_submeshes = 0_usize;
+
+    for sm in &asset.submeshes {
+        if sm.cutaway_roof {
+            cutaway_roof_submeshes += 1;
+        }
+        for v in &sm.vertices {
+            if !v.pos_u.iter().all(|c| c.is_finite()) || !v.norm_v.iter().all(|c| c.is_finite()) {
+                nan_vertex_count += 1;
+            }
+            let n_len_sq = v.norm_v[0] * v.norm_v[0]
+                + v.norm_v[1] * v.norm_v[1]
+                + v.norm_v[2] * v.norm_v[2];
+            if !(0.80..=1.25).contains(&n_len_sq) {
+                invalid_normal_count += 1;
+            }
+        }
+        for tri in sm.vertices.as_chunks::<3>().0 {
+            let p0 = Vec3::new(tri[0].pos_u[0], tri[0].pos_u[1], tri[0].pos_u[2]);
+            let p1 = Vec3::new(tri[1].pos_u[0], tri[1].pos_u[1], tri[1].pos_u[2]);
+            let p2 = Vec3::new(tri[2].pos_u[0], tri[2].pos_u[1], tri[2].pos_u[2]);
+            let area2 = (p1 - p0).cross(p2 - p0).length();
+            if !area2.is_finite() || area2 < 1e-8 {
+                degenerate_triangle_count += 1;
+            }
+        }
+    }
+
+    let passed = asset.triangle_count > 0
+        && nan_vertex_count == 0
+        && degenerate_triangle_count == 0
+        && invalid_normal_count == 0;
+
+    GlbQcSummary {
+        prefab_uri: asset.prefab_uri.clone(),
+        submesh_count: asset.submeshes.len(),
+        triangle_count: asset.triangle_count,
+        cutaway_roof_submeshes,
+        nan_vertex_count,
+        degenerate_triangle_count,
+        invalid_normal_count,
+        bounds_min_m: asset.bounds_min_m,
+        bounds_max_m: asset.bounds_max_m,
+        source_blake3: asset.source_blake3,
+        passed,
+    }
+}
+
 /// Complete imported glTF 2.0 (`.glb`) asset bound to a `cas://` prefab URI.
 #[derive(Clone, Debug, PartialEq)]
 pub struct LoadedGltfAsset {
@@ -278,12 +347,22 @@ fn walk_node(
             let pbr = mat.pbr_metallic_roughness();
             let bc = pbr.base_color_factor();
             let em = mat.emissive_factor();
-            let base_color = [
-                (bc[0] + em[0]).clamp(0.0, 4.0),
-                (bc[1] + em[1]).clamp(0.0, 4.0),
-                (bc[2] + em[2]).clamp(0.0, 4.0),
-                bc[3].clamp(0.0, 1.0),
-            ];
+            let has_emissive = em[0] > 0.0 || em[1] > 0.0 || em[2] > 0.0;
+            let base_color = if has_emissive {
+                [
+                    (bc[0] + em[0] * 2.2).clamp(0.0, 4.0),
+                    (bc[1] + em[1] * 2.2).clamp(0.0, 4.0),
+                    (bc[2] + em[2] * 2.2).clamp(0.0, 4.0),
+                    bc[3].clamp(0.0, 1.0),
+                ]
+            } else {
+                [
+                    bc[0].clamp(0.0, 1.0),
+                    bc[1].clamp(0.0, 1.0),
+                    bc[2].clamp(0.0, 1.0),
+                    bc[3].clamp(0.0, 1.0),
+                ]
+            };
             let hint_key = if !mat_name.is_empty() {
                 mat_name
             } else if !node_name.is_empty() {

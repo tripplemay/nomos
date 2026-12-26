@@ -412,6 +412,9 @@ impl QingheMode {
             let Some(tf) = self.session.sim.get_component::<SimTransform>(sentry_ent) else {
                 continue;
             };
+            if self.roof_cutaway_active && tf.position.0.y >= 2_700_000 {
+                continue;
+            }
             let alive = self
                 .session
                 .sim
@@ -535,20 +538,22 @@ impl QingheMode {
             )
         };
 
-        // 1. Scout directional visor + suppressed rifle silhouette indicator
+        // 1. Scout directional visor + suppressed rifle silhouette indicator (skipped when .glb loaded)
         let scout_tf = self.session.scout_transform();
         let scout_state = self.session.scout_state();
         let crouched = scout_state.crouched == 1;
-        let rifle_y = if crouched { 0.78_f32 } else { 1.24_f32 };
-        snap.append_world_box(
-            cam.origin,
-            scout_tf.position,
-            scout_tf.yaw_micro_rad,
-            Vec3::new(0.10, 0.10, 0.85),
-            Vec3::new(0.22, rifle_y, -0.45),
-            [0.34, 0.92, 0.90, 1.0],
-            [0.72, 0.30, 0.45, SongMaterialId::JinIronLamellar as u32 as f32],
-        );
+        if self.cas_assets.get("cas://qinghe_1122/operative_scout_v1").is_none() {
+            let rifle_y = if crouched { 0.78_f32 } else { 1.24_f32 };
+            snap.append_world_box(
+                cam.origin,
+                scout_tf.position,
+                scout_tf.yaw_micro_rad,
+                Vec3::new(0.10, 0.10, 0.85),
+                Vec3::new(0.22, rifle_y, -0.45),
+                [0.34, 0.92, 0.90, 1.0],
+                [0.72, 0.30, 0.45, SongMaterialId::JinIronLamellar as u32 as f32],
+            );
+        }
 
         // 2. Real-time wall-clipped 3D sentry vision cone fans (custom meshes at y = 0.08 m)
         for (idx, &sentry_ent) in self.session.sentry_entities.iter().enumerate() {
@@ -561,6 +566,9 @@ impl QingheMode {
             let Some(tf) = self.session.sim.get_component::<SimTransform>(sentry_ent) else {
                 continue;
             };
+            if self.roof_cutaway_active && tf.position.0.y >= 2_700_000 {
+                continue;
+            }
             let Some(vis) = self
                 .session
                 .sim
@@ -621,17 +629,19 @@ impl QingheMode {
                 },
             );
 
-            // Warm oiled-paper sentry hand-lantern + dynamic patrol pool.
+            // Warm oiled-paper sentry hand-lantern box (whitebox only) + dynamic patrol light pool.
             let _ = idx;
-            snap.append_world_box(
-                cam.origin,
-                tf.position,
-                tf.yaw_micro_rad,
-                Vec3::new(0.20, 0.28, 0.20),
-                Vec3::new(0.0, 1.35, -0.45),
-                [2.45 * flicker, 1.35 * flicker, 0.38 * flicker, 1.0],
-                [0.02, 0.32, 0.80, SongMaterialId::OiledLanternPaper as u32 as f32],
-            );
+            if self.cas_assets.get("cas://qinghe_1122/jin_heavy_sentry_v1").is_none() {
+                snap.append_world_box(
+                    cam.origin,
+                    tf.position,
+                    tf.yaw_micro_rad,
+                    Vec3::new(0.20, 0.28, 0.20),
+                    Vec3::new(0.0, 1.35, -0.45),
+                    [2.45 * flicker, 1.35 * flicker, 0.38 * flicker, 1.0],
+                    [0.02, 0.32, 0.80, SongMaterialId::OiledLanternPaper as u32 as f32],
+                );
+            }
             let hand_light_pos = local_to_world_pos(tf.position, tf.yaw_micro_rad, Vec3::new(0.0, 1.45, -0.55));
             snap.push_point_light(hand_light_pos, cam.origin, 7.5, lantern_col, 7.2 * flicker);
         }
@@ -877,15 +887,17 @@ impl QingheMode {
                 if uri.contains("gatehouse") || uri.contains("granary_hall") {
                     for lx in [-2.8_f32, 2.8_f32] {
                         let off = Vec3::new(lx, 2.45, -sz * 0.5 - 0.42);
-                        snap.append_world_box(
-                            cam.origin,
-                            rec.world_pos,
-                            rec.yaw_micro_rad,
-                            Vec3::new(0.32, 0.44, 0.32),
-                            off,
-                            [3.2 * flicker, 1.62 * flicker, 0.44 * flicker, 1.0],
-                            [0.02, 0.34, 0.80, SongMaterialId::OiledLanternPaper as u32 as f32],
-                        );
+                        if !has_glb {
+                            snap.append_world_box(
+                                cam.origin,
+                                rec.world_pos,
+                                rec.yaw_micro_rad,
+                                Vec3::new(0.32, 0.44, 0.32),
+                                off,
+                                [3.2 * flicker, 1.62 * flicker, 0.44 * flicker, 1.0],
+                                [0.02, 0.34, 0.80, SongMaterialId::OiledLanternPaper as u32 as f32],
+                            );
+                        }
                         let lpos = local_to_world_pos(rec.world_pos, rec.yaw_micro_rad, off);
                         snap.push_point_light(lpos, cam.origin, 13.5, lantern_col, 16.5 * flicker);
                     }
@@ -895,19 +907,21 @@ impl QingheMode {
                     && matches!(rec.merged_fields.get("torch_lit"), Some(IrValue::Bool(true)))
                 {
                     let boff = Vec3::new(-sx * 0.35, sy + 0.18, 0.0);
-                    if !self.roof_cutaway_active && !has_glb {
-                        snap.append_world_box(
-                            cam.origin,
-                            rec.world_pos,
-                            rec.yaw_micro_rad,
-                            Vec3::new(0.52, 0.36, 0.52),
-                            boff,
-                            [2.8 * flicker, 1.18 * flicker, 0.24 * flicker, 1.0],
-                            [0.08, 0.55, 0.72, SongMaterialId::CharredBrazierEmber as u32 as f32],
-                        );
+                    if !self.roof_cutaway_active {
+                        if !has_glb {
+                            snap.append_world_box(
+                                cam.origin,
+                                rec.world_pos,
+                                rec.yaw_micro_rad,
+                                Vec3::new(0.52, 0.36, 0.52),
+                                boff,
+                                [2.8 * flicker, 1.18 * flicker, 0.24 * flicker, 1.0],
+                                [0.08, 0.55, 0.72, SongMaterialId::CharredBrazierEmber as u32 as f32],
+                            );
+                        }
+                        let bpos = local_to_world_pos(rec.world_pos, rec.yaw_micro_rad, Vec3::new(-sx * 0.35, sy + 0.45, 0.0));
+                        snap.push_point_light(bpos, cam.origin, 14.5, lantern_col, 18.0 * flicker);
                     }
-                    let bpos = local_to_world_pos(rec.world_pos, rec.yaw_micro_rad, Vec3::new(-sx * 0.35, sy + 0.45, 0.0));
-                    snap.push_point_light(bpos, cam.origin, 14.5, lantern_col, 18.0 * flicker);
                 }
             } else if uri.contains("granary_roof") && !self.roof_cutaway_active && !has_glb {
                 snap.append_world_box(
@@ -921,6 +935,7 @@ impl QingheMode {
                 );
             } else if uri.contains("oil_lantern")
                 && matches!(rec.merged_fields.get("lit"), Some(IrValue::Bool(true)))
+                && !(self.roof_cutaway_active && rec.world_pos.0.y >= 2_700_000)
             {
                 let glow_pulse = 0.85_f32
                     + 0.15_f32 * DetMath::sin_f32((self.visual_frame_counter as f32) * 0.18);

@@ -429,8 +429,58 @@ pub(crate) fn run_qc(args: &[String]) -> ExitCode {
     }
     println!("  Report BLAKE3   : {}", report.report_blake3);
 
-    if report.passed {
-        println!("  VERDICT: STUDIO QC 3/3 STAGES PASSED.");
+    // Real-asset QC sweep over assets/meshes/qinghe_1122/*.glb & assets/materials/song_night/*.png.
+    let mut real_assets_ok = true;
+    let meshes_dir = PathBuf::from("assets/meshes/qinghe_1122");
+    if meshes_dir.is_dir() {
+        match nomos_rhi::CasAssetRegistry::load_directory(&meshes_dir, "cas://qinghe_1122") {
+            Ok(reg) => {
+                println!("----------------------------------------------------------------");
+                println!("  Real GLB Assets ({} found in {})", reg.len(), meshes_dir.display());
+                for (uri, asset) in reg.iter() {
+                    let qc = nomos_rhi::inspect_glb_qc(asset);
+                    let budget_ok = qc.triangle_count > 0 && qc.triangle_count <= 8_000;
+                    let ok = qc.passed && budget_ok;
+                    if !ok {
+                        real_assets_ok = false;
+                    }
+                    let b3: String = qc.source_blake3[..6].iter().map(|b| format!("{b:02x}")).collect();
+                    println!(
+                        "    [{}] {:<44} tris={:>4} sub={} roof={} nan={} deg={} nrm_bad={} blake3={}..",
+                        if ok { "PASS" } else { "FAIL" },
+                        uri,
+                        qc.triangle_count,
+                        qc.submesh_count,
+                        qc.cutaway_roof_submeshes,
+                        qc.nan_vertex_count,
+                        qc.degenerate_triangle_count,
+                        qc.invalid_normal_count,
+                        b3
+                    );
+                }
+            }
+            Err(err) => {
+                eprintln!("  [FAIL] CasAssetRegistry::load_directory error: {err}");
+                real_assets_ok = false;
+            }
+        }
+    }
+    let mats_dir = PathBuf::from("assets/materials/song_night");
+    if mats_dir.is_dir() {
+        let bank = nomos_rhi::PbrMaterialBank::load_from_dir_or_default(&mats_dir);
+        let b3: String = bank.content_blake3[..6].iter().map(|b| format!("{b:02x}")).collect();
+        println!(
+            "  Material Bank Override ({}) : {}x{}x{} layers | blake3={}..",
+            mats_dir.display(),
+            bank.tex_size,
+            bank.tex_size,
+            bank.layer_count,
+            b3
+        );
+    }
+
+    if report.passed && real_assets_ok {
+        println!("  VERDICT: STUDIO QC 3/3 STAGES + REAL ASSETS PASSED.");
         ExitCode::SUCCESS
     } else {
         eprintln!("  VERDICT: STUDIO QC FAILED.");

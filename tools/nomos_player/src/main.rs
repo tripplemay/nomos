@@ -3551,8 +3551,9 @@ mod tests {
         assert!(!extract_scene_occluders(&lock).is_empty());
         let q = QingheMode::new(resolve_workspace_path(DEFAULT_SCENE_REL));
         let (snap, _) = q.build_snapshot(640, 360);
-        assert!(snap.draws.len() > 10);
-        assert!(snap.custom_draws.len() >= 6); // 3 sentries x (fan + rim)
+        // Whitebox cubes are replaced by real .glb custom_draws when assets/meshes/qinghe_1122 is populated.
+        assert!(snap.draws.len() + snap.custom_draws.len() > 10);
+        assert!(snap.custom_draws.len() >= 6); // 3 sentries x (grid + rim) + optional GLB submeshes
     }
 
     #[test]

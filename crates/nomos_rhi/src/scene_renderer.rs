@@ -620,11 +620,22 @@ impl SceneRenderSnapshot {
             [0.02, 0.42, -0.92, SongMaterialId::WetBlueFlagstone as u32 as f32],
         );
         let diamond_rot = WorldPos::ZERO.camera_relative_transform_f32(WorldPos::ZERO, 785_398, 615_480);
+        // Deduplicate shared .glb submesh vertex slices so BLAS builds scale cleanly across instances.
+        let mut glb_ranges: std::collections::BTreeMap<(String, usize), (u32, u32)> =
+            std::collections::BTreeMap::new();
 
         for rec in &lockfile.entities {
+            let glb_asset = assets.and_then(|reg| reg.get(&rec.prefab.0));
+            let has_glb = glb_asset.is_some();
+            let is_cutaway_entity = matches!(rec.merged_fields.get("cutaway_layer"), Some(IrValue::Int(l)) if *l > 0)
+                || rec.id.to_ascii_lowercase().contains("roof");
+            let glb_has_lower_and_roof = glb_asset.is_some_and(|a| {
+                a.submeshes.iter().any(|s| !s.cutaway_roof)
+                    && a.submeshes.iter().any(|s| s.cutaway_roof)
+            });
+            let is_elevated_upper_actor = rec.world_pos.0.y >= 2_700_000;
             if roof_cutaway_active
-                && (matches!(rec.merged_fields.get("cutaway_layer"), Some(IrValue::Int(l)) if *l > 0)
-                    || rec.id.to_ascii_lowercase().contains("roof"))
+                && ((is_cutaway_entity && !glb_has_lower_and_roof) || is_elevated_upper_actor)
             {
                 continue;
             }
@@ -645,27 +656,57 @@ impl SceneRenderSnapshot {
                 max_y_m
             };
 
-            let base_tf = rec.world_pos.camera_relative_transform_f32(camera.origin, rec.yaw_micro_rad, 0);
+            let uri = rec.prefab.0.as_str();
+            let is_downed_sentry = uri.contains("sentry") && rec.bounds_um.max_um[1] <= 500_000;
+            let is_crouched_scout = uri.contains("scout") && rec.bounds_um.max_um[1] < 1_500_000;
+            let base_tf = if has_glb && is_downed_sentry {
+                rec.world_pos.camera_relative_transform_f32(camera.origin, rec.yaw_micro_rad, 1_570_796)
+                    * Mat4::from_translation(Vec3::new(0.0, 0.22, 0.0))
+            } else if has_glb && is_crouched_scout {
+                rec.world_pos.camera_relative_transform_f32(camera.origin, rec.yaw_micro_rad, 0)
+                    * Mat4::from_scale(Vec3::new(1.02, 0.68, 1.02))
+            } else if has_glb && uri == "cas://qinghe_1122/song_relay_gatehouse_v1" && sx < 9.5 {
+                rec.world_pos.camera_relative_transform_f32(camera.origin, rec.yaw_micro_rad, 0)
+                    * Mat4::from_scale(Vec3::new((sx / 10.0).clamp(0.75, 1.0), (sy / 6.0).clamp(0.85, 1.0), 1.0))
+            } else {
+                rec.world_pos.camera_relative_transform_f32(camera.origin, rec.yaw_micro_rad, 0)
+            };
             let is_selected = selected_entity_id == Some(rec.id.as_str());
 
-            if let Some(asset) = assets.and_then(|reg| reg.get(&rec.prefab.0)) {
-                for sm in &asset.submeshes {
+            if let Some(asset) = glb_asset {
+                for (sm_idx, sm) in asset.submeshes.iter().enumerate() {
                     if roof_cutaway_active && sm.cutaway_roof {
+                        continue;
+                    }
+                    let (vstart, vcount) = *glb_ranges
+                        .entry((rec.prefab.0.clone(), sm_idx))
+                        .or_insert_with(|| {
+                            let start = snapshot.vertices.len() as u32;
+                            snapshot.vertices.extend_from_slice(&sm.vertices);
+                            (start, sm.vertices.len() as u32)
+                        });
+                    if vcount == 0 {
                         continue;
                     }
                     let (base_color, mr_mat) = if is_selected {
                         ([1.65, 1.30, 0.28, 1.0], [0.25, 0.28, 0.0, SongMaterialId::TacticalOverlayClean as u32 as f32])
+                    } else if is_downed_sentry {
+                        (
+                            [sm.base_color[0].min(0.45), sm.base_color[1].min(0.45), sm.base_color[2].min(0.45), sm.base_color[3]],
+                            [sm.metallic, sm.roughness, sm.tex_weight, sm.material_id as f32],
+                        )
                     } else {
                         (sm.base_color, [sm.metallic, sm.roughness, sm.tex_weight, sm.material_id as f32])
                     };
-                    snapshot.append_custom_mesh(
-                        &sm.vertices,
-                        DrawUniforms {
+                    snapshot.custom_draws.push(CustomDrawItem {
+                        uniforms: DrawUniforms {
                             model: base_tf.to_cols_array_2d(),
                             base_color,
                             metallic_roughness_mat_id: mr_mat,
                         },
-                    );
+                        vertex_start: vstart,
+                        vertex_count: vcount,
+                    });
                 }
             } else {
                 let model = base_tf * Mat4::from_translation(Vec3::new(cx, cy, cz)) * Mat4::from_scale(Vec3::new(sx, sy, sz));
@@ -679,7 +720,7 @@ impl SceneRenderSnapshot {
                 });
             }
 
-            if sliced {
+            if sliced && !has_glb {
                 let rim = base_tf * Mat4::from_translation(Vec3::new(cx, effective_max_y + 0.04, cz)) * Mat4::from_scale(Vec3::new(sx + 0.06, 0.08, sz + 0.06));
                 snapshot.draws.push(SceneDrawItem {
                     uniforms: DrawUniforms {
