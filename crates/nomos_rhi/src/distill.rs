@@ -12,9 +12,9 @@
 //! Hard invariant: total emitted bundle byte footprint MUST satisfy `<= 25 MiB`
 //! (`WEBGPU_MAX_BUNDLE_BYTES`).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use glam::{Mat4, Vec3};
 use nomos_world_ir::{IrValue, ResolvedSceneLockfile};
@@ -51,6 +51,16 @@ pub struct WebGpuDistillConfig {
     pub samples_per_probe: u32,
     /// Square texture atlas resolution in pixels (power of two, e.g. `64`).
     pub atlas_dimension: u32,
+    /// Optional directory containing `*.glb` prefab meshes to pack into `meshes.bin` + `meshes.json`.
+    #[serde(default)]
+    pub mesh_assets_dir: Option<PathBuf>,
+    /// Optional `cas://` URI prefix used when registering `mesh_assets_dir` (defaults to `cas://qinghe_1122`).
+    #[serde(default)]
+    pub mesh_uri_prefix: Option<String>,
+    /// Optional directory containing `*_albedo.png` / `*_normal.png` / `*_orm.png` overrides to pack
+    /// into a 16-layer `256x256` WebGPU material strip (`materials_*.png` + `materials.json`).
+    #[serde(default)]
+    pub material_bank_dir: Option<PathBuf>,
 }
 
 impl Default for WebGpuDistillConfig {
@@ -60,6 +70,9 @@ impl Default for WebGpuDistillConfig {
             probe_spacing_m: 6.0,
             samples_per_probe: 8,
             atlas_dimension: 64,
+            mesh_assets_dir: None,
+            mesh_uri_prefix: None,
+            material_bank_dir: None,
         }
     }
 }
@@ -476,6 +489,12 @@ pub fn distill_scene_to_webgpu_bundle(
     payloads.insert("pbr_basic.wgsl".to_owned(), EMBEDDED_PBR_WGSL.as_bytes().to_vec());
     payloads.insert("nomos_webgpu.js".to_owned(), EMBEDDED_WEBGPU_JS.as_bytes().to_vec());
 
+    // 4b. Optional Phase B .glb prefab vertex pack + 16-layer 256px OpenPBR material strips.
+    #[cfg(not(target_arch = "wasm32"))]
+    pack_optional_phase_b_webgpu_assets(lockfile, config, &mut payloads)?;
+    #[cfg(target_arch = "wasm32")]
+    let _ = (&config.mesh_assets_dir, &config.mesh_uri_prefix, &config.material_bank_dir);
+
     // 5. Optional WASM guest copy.
     let mut wasm_guest_name: Option<String> = None;
     if let Some(wasm_src) = wasm_guest_path {
@@ -562,4 +581,124 @@ pub fn distill_scene_to_webgpu_bundle(
         wasm_guest_included: wasm_guest_name.is_some(),
         bundle_blake3: bundle_hasher.finalize().to_hex().to_string(),
     })
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn encode_rgba_strip_png(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>, RhiError> {
+    let mut buf = Vec::new();
+    {
+        let mut encoder = png::Encoder::new(&mut buf, width, height);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        encoder.set_compression(png::Compression::default());
+        encoder.set_filter(png::Filter::Paeth);
+        let mut writer = encoder
+            .write_header()
+            .map_err(|e| RhiError::Io(format!("PNG header error: {e}")))?;
+        writer
+            .write_image_data(rgba)
+            .map_err(|e| RhiError::Io(format!("PNG encode error: {e}")))?;
+    }
+    Ok(buf)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn pack_optional_phase_b_webgpu_assets(
+    lockfile: &ResolvedSceneLockfile,
+    config: &WebGpuDistillConfig,
+    payloads: &mut BTreeMap<String, Vec<u8>>,
+) -> Result<(), RhiError> {
+    if let Some(dir) = config.mesh_assets_dir.as_deref() {
+        if dir.is_dir() {
+            let prefix = config
+                .mesh_uri_prefix
+                .as_deref()
+                .unwrap_or("cas://qinghe_1122");
+            let reg = crate::gltf_loader::CasAssetRegistry::load_directory(dir, prefix)?;
+            let mut needed: BTreeSet<String> = lockfile
+                .entities
+                .iter()
+                .map(|rec| rec.prefab.0.clone())
+                .collect();
+            let patrol_uri = format!("{}/jin_heavy_sentry_v1", prefix.trim_end_matches('/'));
+            if reg.get(&patrol_uri).is_some() {
+                needed.insert(patrol_uri);
+            }
+
+            let mut meshes_bin: Vec<u8> = Vec::new();
+            let mut next_vert = crate::scene_renderer::UNIT_CUBE_VERTEX_COUNT;
+            let mut prefab_entries: Vec<String> = Vec::new();
+            for uri in needed {
+                let Some(asset) = reg.get(&uri) else {
+                    continue;
+                };
+                let mut sm_entries = Vec::new();
+                for sm in &asset.submeshes {
+                    if sm.vertices.is_empty() {
+                        continue;
+                    }
+                    let vstart = next_vert;
+                    let vcount = sm.vertices.len() as u32;
+                    meshes_bin.extend_from_slice(bytemuck::cast_slice(&sm.vertices));
+                    next_vert += vcount;
+                    sm_entries.push(format!(
+                        "      {{\"vertex_start\": {vstart}, \"vertex_count\": {vcount}, \"base_color\": [{:.6}, {:.6}, {:.6}, {:.6}], \"metallic\": {:.6}, \"roughness\": {:.6}, \"tex_weight\": {:.6}, \"material_id\": {}, \"cutaway_roof\": {}}}",
+                        sm.base_color[0],
+                        sm.base_color[1],
+                        sm.base_color[2],
+                        sm.base_color[3],
+                        sm.metallic,
+                        sm.roughness,
+                        sm.tex_weight,
+                        sm.material_id,
+                        sm.cutaway_roof
+                    ));
+                }
+                if !sm_entries.is_empty() {
+                    prefab_entries.push(format!(
+                        "    \"{}\": [\n{}\n    ]",
+                        json_escape(&uri),
+                        sm_entries.join(",\n")
+                    ));
+                }
+            }
+
+            let total_static_vertices = next_vert - crate::scene_renderer::UNIT_CUBE_VERTEX_COUNT;
+            if total_static_vertices > 0 {
+                let meshes_json = format!(
+                    "{{\n  \"vertex_offset_base\": {},\n  \"total_static_vertices\": {total_static_vertices},\n  \"prefabs\": {{\n{}\n  }}\n}}\n",
+                    crate::scene_renderer::UNIT_CUBE_VERTEX_COUNT,
+                    prefab_entries.join(",\n")
+                );
+                payloads.insert("meshes.bin".to_owned(), meshes_bin);
+                payloads.insert("meshes.json".to_owned(), meshes_json.into_bytes());
+            }
+        }
+    }
+
+    if let Some(mat_dir) = config.material_bank_dir.as_deref() {
+        if mat_dir.is_dir() {
+            let bank = crate::material_bank::PbrMaterialBank::load_from_dir_or_default(mat_dir);
+            let chain = bank.build_mip_chains();
+            let lvl = chain
+                .levels
+                .iter()
+                .find(|l| l.size <= 256)
+                .unwrap_or(&chain.levels[0]);
+            let strip_h = lvl.size * bank.layer_count;
+            let alb_png = encode_rgba_strip_png(lvl.size, strip_h, &lvl.albedo_rgba8)?;
+            let nrm_png = encode_rgba_strip_png(lvl.size, strip_h, &lvl.normal_rgba8)?;
+            let orm_png = encode_rgba_strip_png(lvl.size, strip_h, &lvl.orm_rgba8)?;
+            let mats_json = format!(
+                "{{\"size\": {}, \"layers\": {}}}\n",
+                lvl.size, bank.layer_count
+            );
+            payloads.insert("materials_albedo.png".to_owned(), alb_png);
+            payloads.insert("materials_normal.png".to_owned(), nrm_png);
+            payloads.insert("materials_orm.png".to_owned(), orm_png);
+            payloads.insert("materials.json".to_owned(), mats_json.into_bytes());
+        }
+    }
+
+    Ok(())
 }

@@ -261,7 +261,21 @@ pub(crate) fn run_cook(args: &[String]) -> ExitCode {
         None
     };
 
-    let cfg = WebGpuDistillConfig::default();
+    let mut cfg = WebGpuDistillConfig::default();
+    let repo_root = if Path::new("assets/meshes/qinghe_1122").is_dir() {
+        PathBuf::from(".")
+    } else {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
+    };
+    let mesh_dir = repo_root.join("assets/meshes/qinghe_1122");
+    if mesh_dir.is_dir() {
+        cfg.mesh_assets_dir = Some(mesh_dir);
+        cfg.mesh_uri_prefix = Some("cas://qinghe_1122".to_owned());
+    }
+    let mat_dir = repo_root.join("assets/materials/song_night");
+    if mat_dir.is_dir() {
+        cfg.material_bank_dir = Some(mat_dir);
+    }
     let distill_res = distill_scene_to_webgpu_bundle(
         &lockfile,
         &opts.out_dir,

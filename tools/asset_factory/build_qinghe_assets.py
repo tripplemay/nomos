@@ -551,6 +551,8 @@ def build_jin_heavy_sentry() -> None:
     bm_add_box(bm_armor, (-0.28, 0.22, 1.25), (0.11, 0.40, 0.11))
     bm_add_box(bm_armor, (-0.28, 0.38, 1.24), (0.08, 0.12, 0.09))
     bm_add_box(bm_armor, (0.28, 0.10, 1.18), (0.11, 0.26, 0.11))
+    # Armored gorget / neck collar connecting chest (1.44m) into helmet (1.54m)
+    bm_add_prism(bm_armor, (0.0, 0.0, 1.50), 0.115, 0.105, 0.16, segs=8)
     # Conical iron helmet (兜鍪) with neck guard
     bm_add_prism(bm_armor, (0.0, 0.0, 1.62), 0.16, 0.14, 0.16, segs=10)
     bm_add_prism(bm_armor, (0.0, 0.0, 1.72), 0.17, 0.04, 0.12, segs=10)

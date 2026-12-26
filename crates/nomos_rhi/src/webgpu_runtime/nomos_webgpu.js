@@ -9,10 +9,13 @@ const MAX_PITCH_URAD = 1_483_530;
 const CHARGING_HANDLE_MAX_UM = 78_000;
 const EXPECTED_PARITY_HEX = "46a045403b2a01321a963cdd8059826a5298e790245510e7d40b8f83cdc6c708";
 const CLEAR_COLOR = { r: 0.055, g: 0.075, b: 0.125, a: 1.0 };
+const NIGHT_CLEAR_COLOR = { r: 0.008, g: 0.014, b: 0.028, a: 1.0 };
 const SENTRY_IDS = ["jin_gate_sentry", "watchtower_archer", "jin_courtyard_patrol"];
-const MAX_DRAWS = 256;
-const MAX_VERTICES = 4096;
+const MAX_DRAWS = 512;
+const MAX_DYNAMIC_VERTICES = 4096;
+const MAX_POINT_LIGHTS = 16;
 const UNIT_CUBE_VERTS = 36;
+const MAT_TACTICAL_CLEAN = 15.0;
 const VISION_CONE_SECTORS = 16;
 const VISION_CONE_Y_UM = 80_000n;
 const OBJECTIVE_POS_UM = [0n, 0n, -18_000_000n];
@@ -541,8 +544,20 @@ function classifyEntityMaterial(ent) {
   return [[0.62, 0.62, 0.62, 1.0], [0.1, 0.6, 0.5, 0.0]];
 }
 
-function isEntityHiddenByCutaway(ent, cutawayActive) {
+function isEntityHiddenByCutaway(ent, cutawayActive, prefabMeshes = null) {
   if (!cutawayActive) return false;
+  // Hide elevated upper-story actors/props sitting on sliced upper stories (e.g. watchtower archer 6.5m, watchtower lantern 3.45m).
+  if (ent.worldPosUm && ent.worldPosUm[1] >= 2_700_000n) return true;
+  const subs = prefabMeshes && ent.prefab ? prefabMeshes[ent.prefab] : null;
+  if (subs && subs.some((s) => !s.cutaway_roof) && subs.some((s) => s.cutaway_roof)) {
+    return false; // Keep lower story submeshes; skip only s.cutaway_roof submeshes.
+  }
+  const bminY = ent.bounds_um ? ent.bounds_um.min_um[1] : 0;
+  const bmaxY = ent.bounds_um ? ent.bounds_um.max_um[1] : 0;
+  // Never hide ground-anchored multi-story buildings (e.g. relay_gatehouse 0..6m); slice them to 2.6m instead!
+  if (bminY < 2_550_000 && bmaxY > 2_800_000 && !(ent.id || "").toLowerCase().includes("roof")) {
+    return false;
+  }
   return (ent.cutaway_layer || 0) > 0 || (ent.id || "").toLowerCase().includes("roof");
 }
 
@@ -681,9 +696,14 @@ class NomosWebGpuRuntime {
     this.frameStaging = new Float32Array(172); // 688 bytes
     this.frameStagingU32 = new Uint32Array(this.frameStaging.buffer);
     this.drawStaging = null;
-    this.customVertsStaging = new Float32Array((MAX_VERTICES - UNIT_CUBE_VERTS) * 8);
+    this.customVertsStaging = new Float32Array(MAX_DYNAMIC_VERTICES * 8);
     this.drawQueue = [];
     this.customVertCursor = 0;
+    this.prefabMeshes = {};
+    this.staticVertCount = 0;
+    this.dynamicVertBase = UNIT_CUBE_VERTS;
+    this.materialLayers = 1;
+    this.pointLights = [];
 
     // Distilled assets & WASM
     this.manifest = null;
@@ -852,6 +872,53 @@ class NomosWebGpuRuntime {
     this.meshletsInfo = decodeMeshletsBin(meshletsBuf);
     const atlas = decodeKtx2Atlas(atlasBuf);
 
+    // Optional Phase B distilled .glb vertex pack + 16-layer 256px OpenPBR texture strips.
+    const hasFile = (name) => (manifest.files || []).some((f) => f.file === name);
+    let meshesBuf = null;
+    if (hasFile("meshes.json") && hasFile("meshes.bin")) {
+      const [meshesJson, rawMeshes] = await Promise.all([
+        fetch("./meshes.json").then((r) => r.json()),
+        fetch("./meshes.bin").then((r) => r.arrayBuffer()),
+      ]);
+      this.prefabMeshes = meshesJson.prefabs || {};
+      this.staticVertCount = meshesJson.total_static_vertices || 0;
+      this.dynamicVertBase = UNIT_CUBE_VERTS + this.staticVertCount;
+      meshesBuf = rawMeshes;
+    }
+
+    let materialBank = null;
+    if (hasFile("materials.json") && hasFile("materials_albedo.png") && hasFile("materials_normal.png") && hasFile("materials_orm.png")) {
+      const [matsMeta, albBlob, nrmBlob, ormBlob] = await Promise.all([
+        fetch("./materials.json").then((r) => r.json()),
+        fetch("./materials_albedo.png").then((r) => r.blob()),
+        fetch("./materials_normal.png").then((r) => r.blob()),
+        fetch("./materials_orm.png").then((r) => r.blob()),
+      ]);
+      const sz = matsMeta.size | 0;
+      const layers = matsMeta.layers | 0;
+      const stripH = sz * layers;
+      const decodeStrip = async (blob) => {
+        const bitmap = await createImageBitmap(blob, {
+          premultiplyAlpha: "none",
+          colorSpaceConversion: "none",
+        });
+        const c = document.createElement("canvas");
+        c.width = sz;
+        c.height = stripH;
+        const g = c.getContext("2d", { willReadFrequently: true });
+        g.drawImage(bitmap, 0, 0, sz, stripH);
+        const raw = g.getImageData(0, 0, sz, stripH).data;
+        if (typeof bitmap.close === "function") bitmap.close();
+        return new Uint8Array(raw.buffer.slice(raw.byteOffset, raw.byteOffset + raw.byteLength));
+      };
+      const [albedoRgba, normalRgba, ormRgba] = await Promise.all([
+        decodeStrip(albBlob),
+        decodeStrip(nrmBlob),
+        decodeStrip(ormBlob),
+      ]);
+      materialBank = { size: sz, layers, albedoRgba, normalRgba, ormRgba };
+    }
+
     const ac = sceneJson.anchor_cell || [0, 0, 0];
     this.anchorOriginUm = [
       BigInt(ac[0]) * CELL_SIZE_UM,
@@ -885,7 +952,7 @@ class NomosWebGpuRuntime {
       }
     }
 
-    await this.initGpuPipeline(wgslCode, atlas);
+    await this.initGpuPipeline(wgslCode, atlas, meshesBuf, materialBank);
     this.resizeCanvas();
     this.webgpuActive = true;
 
@@ -898,7 +965,7 @@ class NomosWebGpuRuntime {
     requestAnimationFrame((ts) => this.loop(ts));
   }
 
-  async initGpuPipeline(wgslCode, atlas) {
+  async initGpuPipeline(wgslCode, atlas, meshesBuf = null, materialBank = null) {
     const device = this.device;
     this.drawStride = Math.max(256, device.limits.minUniformBufferOffsetAlignment || 256);
     this.drawStaging = new Float32Array((MAX_DRAWS * this.drawStride) / 4);
@@ -952,71 +1019,131 @@ class NomosWebGpuRuntime {
     });
     this.vertexBuf = device.createBuffer({
       label: "g_vertices",
-      size: MAX_VERTICES * 32,
+      size: (this.dynamicVertBase + MAX_DYNAMIC_VERTICES) * 32,
       usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
     });
     device.queue.writeBuffer(this.vertexBuf, 0, buildUnitCubeVerticesF32());
+    if (meshesBuf && meshesBuf.byteLength > 0) {
+      device.queue.writeBuffer(this.vertexBuf, UNIT_CUBE_VERTS * 32, meshesBuf);
+    }
 
-    const mipLevelCount = Math.floor(Math.log2(Math.max(atlas.width, atlas.height, 1))) + 1;
-    const albedoTex = device.createTexture({
-      label: "g_albedo_array_ktx2",
-      size: { width: atlas.width, height: atlas.height, depthOrArrayLayers: 1 },
-      mipLevelCount,
-      format: "rgba8unorm",
-      usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
-    });
-    let curW = atlas.width;
-    let curH = atlas.height;
-    let curRgba = atlas.rgba;
-    for (let mip = 0; mip < mipLevelCount; mip++) {
-      device.queue.writeTexture(
-        { texture: albedoTex, mipLevel: mip },
-        curRgba,
-        { bytesPerRow: curW * 4, rowsPerImage: curH },
-        { width: curW, height: curH, depthOrArrayLayers: 1 }
-      );
-      if (mip + 1 < mipLevelCount) {
-        const nextW = Math.max(1, curW >> 1);
-        const nextH = Math.max(1, curH >> 1);
-        const nextRgba = new Uint8Array(nextW * nextH * 4);
-        for (let y = 0; y < nextH; y++) {
-          const sy0 = Math.min(y * 2, curH - 1);
-          const sy1 = Math.min(y * 2 + 1, curH - 1);
-          for (let x = 0; x < nextW; x++) {
-            const sx0 = Math.min(x * 2, curW - 1);
-            const sx1 = Math.min(x * 2 + 1, curW - 1);
-            const i00 = (sy0 * curW + sx0) * 4;
-            const i10 = (sy0 * curW + sx1) * 4;
-            const i01 = (sy1 * curW + sx0) * 4;
-            const i11 = (sy1 * curW + sx1) * 4;
-            const dst = (y * nextW + x) * 4;
+    const downsampleMip = (srcRgba, srcW, srcH, isNormal) => {
+      const nextW = Math.max(1, srcW >> 1);
+      const nextH = Math.max(1, srcH >> 1);
+      const dst = new Uint8Array(nextW * nextH * 4);
+      for (let y = 0; y < nextH; y++) {
+        const sy0 = Math.min(y * 2, srcH - 1);
+        const sy1 = Math.min(y * 2 + 1, srcH - 1);
+        for (let x = 0; x < nextW; x++) {
+          const sx0 = Math.min(x * 2, srcW - 1);
+          const sx1 = Math.min(x * 2 + 1, srcW - 1);
+          const i00 = (sy0 * srcW + sx0) * 4;
+          const i10 = (sy0 * srcW + sx1) * 4;
+          const i01 = (sy1 * srcW + sx0) * 4;
+          const i11 = (sy1 * srcW + sx1) * 4;
+          const out = (y * nextW + x) * 4;
+          if (isNormal) {
+            const nx = ((srcRgba[i00] + srcRgba[i10] + srcRgba[i01] + srcRgba[i11]) * 0.25) / 127.5 - 1.0;
+            const ny = ((srcRgba[i00 + 1] + srcRgba[i10 + 1] + srcRgba[i01 + 1] + srcRgba[i11 + 1]) * 0.25) / 127.5 - 1.0;
+            const nz = ((srcRgba[i00 + 2] + srcRgba[i10 + 2] + srcRgba[i01 + 2] + srcRgba[i11 + 2]) * 0.25) / 127.5 - 1.0;
+            const inv = 1.0 / Math.max(Math.hypot(nx, ny, nz), 1e-6);
+            dst[out] = clamp(Math.round((nx * inv * 0.5 + 0.5) * 255), 0, 255);
+            dst[out + 1] = clamp(Math.round((ny * inv * 0.5 + 0.5) * 255), 0, 255);
+            dst[out + 2] = clamp(Math.round((nz * inv * 0.5 + 0.5) * 255), 0, 255);
+            dst[out + 3] = 255;
+          } else {
             for (let c = 0; c < 4; c++) {
-              nextRgba[dst + c] = (curRgba[i00 + c] + curRgba[i10 + c] + curRgba[i01 + c] + curRgba[i11 + c] + 2) >> 2;
+              dst[out + c] = (srcRgba[i00 + c] + srcRgba[i10 + c] + srcRgba[i01 + c] + srcRgba[i11 + c] + 2) >> 2;
             }
           }
         }
-        curW = nextW;
-        curH = nextH;
-        curRgba = nextRgba;
       }
-    }
-    const makeFlat1x1 = (label, rgba) => {
-      const t = device.createTexture({
-        label,
-        size: { width: 1, height: 1, depthOrArrayLayers: 1 },
+      return { w: nextW, h: nextH, rgba: dst };
+    };
+
+    let albedoTex, normalTex, ormTex;
+    if (materialBank && materialBank.layers > 0 && materialBank.size > 0) {
+      const { size, layers, albedoRgba, normalRgba, ormRgba } = materialBank;
+      const mipCount = Math.floor(Math.log2(Math.max(size, 1))) + 1;
+      const uploadStrip = (label, stripData, isNormal) => {
+        const tex = device.createTexture({
+          label,
+          size: { width: size, height: size, depthOrArrayLayers: layers },
+          mipLevelCount: mipCount,
+          format: "rgba8unorm",
+          usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
+        });
+        const layerBytes = size * size * 4;
+        for (let layer = 0; layer < layers; layer++) {
+          let curW = size;
+          let curH = size;
+          let curRgba = stripData.subarray(layer * layerBytes, (layer + 1) * layerBytes);
+          for (let mip = 0; mip < mipCount; mip++) {
+            device.queue.writeTexture(
+              { texture: tex, mipLevel: mip, origin: { x: 0, y: 0, z: layer } },
+              curRgba,
+              { bytesPerRow: curW * 4, rowsPerImage: curH },
+              { width: curW, height: curH, depthOrArrayLayers: 1 }
+            );
+            if (mip + 1 < mipCount) {
+              const next = downsampleMip(curRgba, curW, curH, isNormal);
+              curW = next.w;
+              curH = next.h;
+              curRgba = next.rgba;
+            }
+          }
+        }
+        return tex;
+      };
+      albedoTex = uploadStrip("g_albedo_array_16", albedoRgba, false);
+      normalTex = uploadStrip("g_normal_array_16", normalRgba, true);
+      ormTex = uploadStrip("g_orm_array_16", ormRgba, false);
+      this.materialLayers = layers;
+    } else {
+      const mipLevelCount = Math.floor(Math.log2(Math.max(atlas.width, atlas.height, 1))) + 1;
+      albedoTex = device.createTexture({
+        label: "g_albedo_array_ktx2",
+        size: { width: atlas.width, height: atlas.height, depthOrArrayLayers: 1 },
+        mipLevelCount,
         format: "rgba8unorm",
         usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
       });
-      device.queue.writeTexture(
-        { texture: t },
-        new Uint8Array(rgba),
-        { bytesPerRow: 4, rowsPerImage: 1 },
-        { width: 1, height: 1, depthOrArrayLayers: 1 }
-      );
-      return t;
-    };
-    const normalTex = makeFlat1x1("g_normal_array_flat", [128, 128, 255, 255]);
-    const ormTex = makeFlat1x1("g_orm_array_neutral", [255, 175, 0, 0]);
+      let curW = atlas.width;
+      let curH = atlas.height;
+      let curRgba = atlas.rgba;
+      for (let mip = 0; mip < mipLevelCount; mip++) {
+        device.queue.writeTexture(
+          { texture: albedoTex, mipLevel: mip },
+          curRgba,
+          { bytesPerRow: curW * 4, rowsPerImage: curH },
+          { width: curW, height: curH, depthOrArrayLayers: 1 }
+        );
+        if (mip + 1 < mipLevelCount) {
+          const next = downsampleMip(curRgba, curW, curH, false);
+          curW = next.w;
+          curH = next.h;
+          curRgba = next.rgba;
+        }
+      }
+      const makeFlat1x1 = (label, rgba) => {
+        const t = device.createTexture({
+          label,
+          size: { width: 1, height: 1, depthOrArrayLayers: 1 },
+          format: "rgba8unorm",
+          usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
+        });
+        device.queue.writeTexture(
+          { texture: t },
+          new Uint8Array(rgba),
+          { bytesPerRow: 4, rowsPerImage: 1 },
+          { width: 1, height: 1, depthOrArrayLayers: 1 }
+        );
+        return t;
+      };
+      normalTex = makeFlat1x1("g_normal_array_flat", [128, 128, 255, 255]);
+      ormTex = makeFlat1x1("g_orm_array_neutral", [255, 175, 0, 0]);
+      this.materialLayers = 1;
+    }
     const linearSampler = device.createSampler({
       label: "g_linear_sampler",
       magFilter: "linear",
@@ -1262,6 +1389,28 @@ class NomosWebGpuRuntime {
   beginFrameDraws() {
     this.drawQueue.length = 0;
     this.customVertCursor = 0;
+    this.pointLights.length = 0;
+  }
+
+  pushPointLight(worldPosUm, camOriginUm, radiusM, colorRgb, intensity) {
+    if (this.pointLights.length >= MAX_POINT_LIGHTS || radiusM <= 0.05 || intensity <= 0.0) return;
+    const rel = camRelMeters(worldPosUm, camOriginUm);
+    this.pointLights.push({
+      posRadius: [rel[0], rel[1], rel[2], radiusM],
+      colorIntensity: [colorRgb[0], colorRgb[1], colorRgb[2], intensity],
+    });
+  }
+
+  localToWorldPosUm(originUm, yawUrad, ox, oy, oz) {
+    const yr = yawUrad * 1e-6;
+    const s = Math.sin(yr), c = Math.cos(yr);
+    const wx = ox * c + oz * s;
+    const wz = -ox * s + oz * c;
+    return [
+      originUm[0] + BigInt(Math.round(wx * 1_000_000)),
+      originUm[1] + BigInt(Math.round(oy * 1_000_000)),
+      originUm[2] + BigInt(Math.round(wz * 1_000_000)),
+    ];
   }
 
   pushDraw(model, baseColor, mrMat, vertexStart = 0, vertexCount = UNIT_CUBE_VERTS) {
@@ -1287,8 +1436,7 @@ class NomosWebGpuRuntime {
   }
 
   pushCustomUpTri(a, b, c) {
-    const maxCustom = MAX_VERTICES - UNIT_CUBE_VERTS;
-    if (this.customVertCursor + 3 > maxCustom) return;
+    if (this.customVertCursor + 3 > MAX_DYNAMIC_VERTICES) return;
     const nx = (b[1] - a[1]) * (c[2] - a[2]) - (b[2] - a[2]) * (c[1] - a[1]);
     const ny = (b[2] - a[2]) * (c[0] - a[0]) - (b[0] - a[0]) * (c[2] - a[2]);
     void nx;
@@ -1324,14 +1472,23 @@ class NomosWebGpuRuntime {
   }
 
   buildQingheDraws(cam) {
-    // 1. Ground plane (42 x 0.2 x 42 m)
-    this.pushWorldBox(cam.origin, [0n, -100_000n, -10_000_000n], 0, 42, 0.2, 42, 0, 0, 0, [0.24, 0.25, 0.23, 1.0], [0.0, 0.95, 0.55, 0.0]);
+    const useNightBank = this.materialLayers >= 16;
+    const tacticalMatId = useNightBank ? MAT_TACTICAL_CLEAN : 9.0;
+    const flicker = 0.90 + 0.10 * Math.sin(this.frameCount * 0.21 + 0.7);
+    const lanternCol = [1.0, 0.50, 0.14];
+
+    // 1. Ground plane (42 x 0.2 x 42 m wet blue flagstones in Phase B night mode)
+    if (useNightBank) {
+      this.pushWorldBox(cam.origin, [0n, -100_000n, -10_000_000n], 0, 42, 0.2, 42, 0, 0, 0, [0.92, 0.95, 1.0, 1.0], [0.02, 0.42, -0.92, 0.0]);
+    } else {
+      this.pushWorldBox(cam.origin, [0n, -100_000n, -10_000_000n], 0, 42, 0.2, 42, 0, 0, 0, [0.24, 0.25, 0.23, 1.0], [0.0, 0.95, 0.55, 0.0]);
+    }
     const diamondRot = cameraRelativeTransform([0n, 0n, 0n], [0n, 0n, 0n], 785_398, 615_480);
     const selId = this.selectedEntity ? this.selectedEntity.id : null;
 
-    // 2. Scene entities (with Roof Cutaway & luminous gold 3D-SoM selection)
+    // 2. Scene entities (Phase B .glb multi-material submeshes + smart cutaway + gold 3D-SoM selection)
     for (const ent of this.liveEntities) {
-      if (isEntityHiddenByCutaway(ent, this.cutawayActive)) continue;
+      if (isEntityHiddenByCutaway(ent, this.cutawayActive, this.prefabMeshes)) continue;
       const bmin = ent.bounds_um.min_um;
       const bmax = ent.bounds_um.max_um;
       const sx = Math.max(bmax[0] - bmin[0], 100_000) * 1e-6;
@@ -1350,36 +1507,87 @@ class NomosWebGpuRuntime {
         cy = (minY + 2.6) * 0.5;
       }
 
-      const baseTf = cameraRelativeTransform(ent.worldPosUm, cam.origin, ent.yaw_micro_rad || 0, 0);
-      const model = mat4Mul(mat4Mul(baseTf, mat4Translation(cx, cy, cz)), mat4Scale(sx, sy, sz));
-      let [baseColor, mr] = classifyEntityMaterial(ent);
+      const uri = ent.prefab || "";
+      const subs = this.prefabMeshes[uri] || null;
+      const hasGlb = Boolean(subs && subs.length > 0);
+      const isDownedSentry = uri.includes("sentry") && bmax[1] <= 500_000;
+      const isCrouchedScout = uri.includes("scout") && bmax[1] < 1_500_000;
       const isSelected = selId === ent.id;
-      if (isSelected) {
-        baseColor = [1.65, 1.30, 0.28, 1.0];
-        mr = [0.25, 0.28, 0.10, mr[3]];
-      }
-      this.pushDraw(model, baseColor, mr);
 
-      if (sliced) {
+      let baseTf;
+      if (hasGlb && isDownedSentry) {
+        baseTf = mat4Mul(cameraRelativeTransform(ent.worldPosUm, cam.origin, ent.yaw_micro_rad || 0, 1_570_796), mat4Translation(0, 0.22, 0));
+      } else if (hasGlb && isCrouchedScout) {
+        baseTf = mat4Mul(cameraRelativeTransform(ent.worldPosUm, cam.origin, ent.yaw_micro_rad || 0, 0), mat4Scale(1.02, 0.68, 1.02));
+      } else if (hasGlb && uri === "cas://qinghe_1122/song_relay_gatehouse_v1" && sx < 9.5) {
+        baseTf = mat4Mul(cameraRelativeTransform(ent.worldPosUm, cam.origin, ent.yaw_micro_rad || 0, 0), mat4Scale(clamp(sx / 10.0, 0.75, 1.0), clamp(sy / 6.0, 0.85, 1.0), 1.0));
+      } else {
+        baseTf = cameraRelativeTransform(ent.worldPosUm, cam.origin, ent.yaw_micro_rad || 0, 0);
+      }
+
+      if (hasGlb) {
+        for (const sm of subs) {
+          if (this.cutawayActive && sm.cutaway_roof) continue;
+          let bc = sm.base_color;
+          let mr = [sm.metallic, sm.roughness, sm.tex_weight, sm.material_id];
+          if (isSelected) {
+            bc = [1.65, 1.30, 0.28, 1.0];
+            mr = [0.25, 0.28, 0.0, tacticalMatId];
+          } else if (isDownedSentry) {
+            bc = [Math.min(bc[0], 0.45), Math.min(bc[1], 0.45), Math.min(bc[2], 0.45), bc[3]];
+          }
+          this.pushDraw(baseTf, bc, mr, sm.vertex_start, sm.vertex_count);
+        }
+      } else {
+        const model = mat4Mul(mat4Mul(baseTf, mat4Translation(cx, cy, cz)), mat4Scale(sx, sy, sz));
+        let [baseColor, mr] = classifyEntityMaterial(ent);
+        if (isSelected) {
+          baseColor = [1.65, 1.30, 0.28, 1.0];
+          mr = [0.25, 0.28, 0.10, mr[3]];
+        }
+        this.pushDraw(model, baseColor, mr);
+      }
+
+      if (sliced && !hasGlb) {
         const rim = mat4Mul(mat4Mul(baseTf, mat4Translation(cx, effectiveMaxY + 0.04, cz)), mat4Scale(sx + 0.06, 0.08, sz + 0.06));
-        this.pushDraw(rim, [1.35, 0.78, 0.30, 1.0], [0.05, 0.45, 0.0, 9.0]);
+        this.pushDraw(rim, [0.96, 0.62, 0.24, 1.0], [0.05, 0.45, 0.0, tacticalMatId]);
       }
       if (isSelected) {
         const marker = mat4Mul(mat4Mul(mat4Mul(baseTf, mat4Translation(cx, effectiveMaxY + 0.85, cz)), diamondRot), mat4Scale(0.65, 0.65, 0.65));
-        this.pushDraw(marker, [2.10, 1.65, 0.32, 1.0], [0.15, 0.22, 0.0, 8.0]);
+        this.pushDraw(marker, [2.10, 1.65, 0.32, 1.0], [0.15, 0.22, 0.0, tacticalMatId]);
+      }
+
+      // Dynamic 2400K architectural point lights (matching qinghe_mode.rs).
+      if (useNightBank) {
+        if (uri.includes("gatehouse") || uri.includes("granary_hall")) {
+          for (const lx of [-2.8, 2.8]) {
+            const lpos = this.localToWorldPosUm(ent.worldPosUm, ent.yaw_micro_rad || 0, lx, 2.45, -sz * 0.5 - 0.42);
+            this.pushPointLight(lpos, cam.origin, 13.5, lanternCol, 16.5 * flicker);
+          }
+        } else if (uri.includes("watchtower") && ent.torch_lit && !this.cutawayActive) {
+          const bpos = this.localToWorldPosUm(ent.worldPosUm, ent.yaw_micro_rad || 0, -sx * 0.35, sy + 0.45, 0.0);
+          this.pushPointLight(bpos, cam.origin, 14.5, lanternCol, 18.0 * flicker);
+        } else if (uri.includes("oil_lantern") && ent.lit && !(this.cutawayActive && ent.worldPosUm[1] >= 2_700_000n)) {
+          const glowPulse = 0.85 + 0.15 * Math.sin(this.frameCount * 0.18);
+          this.pushPointLight(ent.worldPosUm, cam.origin, 13.0, lanternCol, 15.5 * glowPulse);
+        }
       }
     }
 
-    // 3. Scout visor + suppressed rifle silhouette
-    const rifleY = this.crouched ? 0.78 : 1.24;
-    this.pushWorldBox(cam.origin, this.scoutPosUm, this.scoutYawUrad, 0.10, 0.10, 0.85, 0.22, rifleY, -0.45, [0.24, 0.88, 0.84, 1.0], [0.65, 0.30, 0.0, 7.0]);
+    // 3. Scout visor + suppressed rifle silhouette (whitebox fallback only when .glb absent)
+    if (!this.prefabMeshes["cas://qinghe_1122/operative_scout_v1"]) {
+      const rifleY = this.crouched ? 0.78 : 1.24;
+      this.pushWorldBox(cam.origin, this.scoutPosUm, this.scoutYawUrad, 0.10, 0.10, 0.85, 0.22, rifleY, -0.45, [0.24, 0.88, 0.84, 1.0], [0.65, 0.30, 0.0, 7.0]);
+    }
 
-    // 4. Wall-clipped 3D sentry vision cones (real nomos_m01_ray_clip_range_um!)
+    // 4. Wall-clipped 3D sentry vision cones (non-occluding tactical grid + outer rim, hidden for elevated archers during cutaway)
     const identity = mat4Identity();
+    const hasSentryGlb = Boolean(this.prefabMeshes["cas://qinghe_1122/jin_heavy_sentry_v1"]);
     for (const s of this.sentries) {
       if (!s.alive) continue;
-      const fill = s.alertCode === 0 ? [0.14, 0.82, 0.38, 1.0] : s.alertCode === 1 ? [1.25, 0.76, 0.12, 1.0] : [1.45, 0.16, 0.14, 1.0];
-      const edge = s.alertCode === 0 ? [0.32, 1.35, 0.64, 1.0] : s.alertCode === 1 ? [1.75, 1.15, 0.24, 1.0] : [2.10, 0.36, 0.28, 1.0];
+      if (this.cutawayActive && s.posUm[1] >= 2_700_000n) continue;
+      const fill = s.alertCode === 0 ? [0.14, 0.68, 0.34, 1.0] : s.alertCode === 1 ? [0.95, 0.62, 0.10, 1.0] : [0.95, 0.18, 0.14, 1.0];
+      const edge = s.alertCode === 0 ? [0.28, 1.38, 0.66, 1.0] : s.alertCode === 1 ? [1.78, 1.16, 0.24, 1.0] : [2.15, 0.36, 0.28, 1.0];
       const coneY = VISION_CONE_Y_UM + BigInt(s.idx) * 18_000n + (s.alertCode === 1 ? 60_000n : s.alertCode === 2 ? 120_000n : 0n);
       const originRel = camRelMeters([s.posUm[0], coneY, s.posUm[2]], cam.origin);
       const endpoints = [];
@@ -1397,22 +1605,51 @@ class NomosWebGpuRuntime {
         endpoints.push(camRelMeters(endWorld, cam.origin));
       }
 
-      const fanStart = UNIT_CUBE_VERTS + this.customVertCursor;
-      for (let i = 0; i < VISION_CONE_SECTORS; i++) {
-        this.pushCustomUpTri(originRel, endpoints[i], endpoints[i + 1]);
+      if (useNightBank) {
+        const gridStart = this.dynamicVertBase + this.customVertCursor;
+        for (const sc of [0.38, 0.72]) {
+          for (let i = 0; i < VISION_CONE_SECTORS; i++) {
+            const p0 = [
+              originRel[0] + (endpoints[i][0] - originRel[0]) * sc,
+              originRel[1] + (endpoints[i][1] - originRel[1]) * sc,
+              originRel[2] + (endpoints[i][2] - originRel[2]) * sc,
+            ];
+            const p1 = [
+              originRel[0] + (endpoints[i + 1][0] - originRel[0]) * sc,
+              originRel[1] + (endpoints[i + 1][1] - originRel[1]) * sc,
+              originRel[2] + (endpoints[i + 1][2] - originRel[2]) * sc,
+            ];
+            this.pushEdgeRibbon(p0, p1, 0.035);
+          }
+        }
+        for (const spoke of [VISION_CONE_SECTORS >> 2, VISION_CONE_SECTORS >> 1, (VISION_CONE_SECTORS * 3) >> 2]) {
+          if (endpoints[spoke]) this.pushEdgeRibbon(originRel, endpoints[spoke], 0.035);
+        }
+        const gridCount = this.dynamicVertBase + this.customVertCursor - gridStart;
+        if (gridCount > 0) this.pushDraw(identity, fill, [0.0, 0.62, 0.0, tacticalMatId], gridStart, gridCount);
+      } else {
+        const fanStart = this.dynamicVertBase + this.customVertCursor;
+        for (let i = 0; i < VISION_CONE_SECTORS; i++) {
+          this.pushCustomUpTri(originRel, endpoints[i], endpoints[i + 1]);
+        }
+        const fanCount = this.dynamicVertBase + this.customVertCursor - fanStart;
+        if (fanCount > 0) this.pushDraw(identity, fill, [0.0, 0.78, 0.0, 11.0], fanStart, fanCount);
       }
-      const fanCount = UNIT_CUBE_VERTS + this.customVertCursor - fanStart;
-      if (fanCount > 0) this.pushDraw(identity, fill, [0.0, 0.78, 0.0, 11.0], fanStart, fanCount);
 
-      const rimStart = UNIT_CUBE_VERTS + this.customVertCursor;
-      for (let i = 0; i < VISION_CONE_SECTORS; i++) this.pushEdgeRibbon(endpoints[i], endpoints[i + 1], 0.06);
-      this.pushEdgeRibbon(originRel, endpoints[0], 0.06);
-      this.pushEdgeRibbon(originRel, endpoints[endpoints.length - 1], 0.06);
-      const rimCount = UNIT_CUBE_VERTS + this.customVertCursor - rimStart;
-      if (rimCount > 0) this.pushDraw(identity, edge, [0.0, 0.45, 0.0, 12.0], rimStart, rimCount);
+      const rimStart = this.dynamicVertBase + this.customVertCursor;
+      for (let i = 0; i < VISION_CONE_SECTORS; i++) this.pushEdgeRibbon(endpoints[i], endpoints[i + 1], 0.08);
+      this.pushEdgeRibbon(originRel, endpoints[0], 0.08);
+      this.pushEdgeRibbon(originRel, endpoints[endpoints.length - 1], 0.08);
+      const rimCount = this.dynamicVertBase + this.customVertCursor - rimStart;
+      if (rimCount > 0) this.pushDraw(identity, edge, [0.0, 0.35, 0.0, useNightBank ? tacticalMatId : 12.0], rimStart, rimCount);
 
-      // Sentry chest facing lantern
-      this.pushWorldBox(cam.origin, s.posUm, s.yawUrad, 0.18, 0.18, 0.36, 0.0, 1.35, -0.35, edge, [0.2, 0.4, 0.0, 6.0]);
+      if (!hasSentryGlb) {
+        this.pushWorldBox(cam.origin, s.posUm, s.yawUrad, 0.18, 0.18, 0.36, 0.0, 1.35, -0.35, edge, [0.2, 0.4, 0.0, 6.0]);
+      }
+      if (useNightBank) {
+        const handLight = this.localToWorldPosUm(s.posUm, s.yawUrad, 0.0, 1.45, -0.55);
+        this.pushPointLight(handLight, cam.origin, 7.5, lanternCol, 7.2 * flicker);
+      }
     }
 
     // 5. Pulsing objective beacon at relay_gatehouse (0, 0, -18 m)
@@ -1420,11 +1657,16 @@ class NomosWebGpuRuntime {
     const pillarCol = this.objectiveComplete
       ? [1.65, 1.45, 0.32, 1.0]
       : [0.14 + pulse * 0.12, 1.05 + pulse * 0.55, 0.92 + pulse * 0.48, 1.0];
-    const pillarH = 3.2 + pulse * 0.7;
+    const pillarH = 2.35 + pulse * 0.45;
     const pillarR = 0.24 + pulse * 0.08;
-    this.pushWorldBox(cam.origin, OBJECTIVE_POS_UM, 0, pillarR, pillarH, pillarR, 0, pillarH * 0.5, 0, pillarCol, [0.05, 0.25, 0.0, 13.0]);
+    const beaconMat = useNightBank ? tacticalMatId : 13.0;
+    this.pushWorldBox(cam.origin, OBJECTIVE_POS_UM, 0, pillarR, pillarH, pillarR, 0, pillarH * 0.5, 0, pillarCol, [0.05, 0.25, 0.0, beaconMat]);
+    if (useNightBank) {
+      const objLight = this.localToWorldPosUm(OBJECTIVE_POS_UM, 0, 0.0, 1.8, 0.0);
+      this.pushPointLight(objLight, cam.origin, 5.0, this.objectiveComplete ? [1.0, 0.85, 0.28] : [0.18, 0.92, 0.86], 1.8);
+    }
     for (const [ox, oz, sx, sz] of [[0, -1.2, 2.4, 0.12], [0, 1.2, 2.4, 0.12], [-1.2, 0, 0.12, 2.4], [1.2, 0, 0.12, 2.4]]) {
-      this.pushWorldBox(cam.origin, OBJECTIVE_POS_UM, 0, sx, 0.06, sz, ox, 0.05, oz, pillarCol, [0.05, 0.35, 0.0, 13.0]);
+      this.pushWorldBox(cam.origin, OBJECTIVE_POS_UM, 0, sx, 0.06, sz, ox, 0.05, oz, pillarCol, [0.05, 0.35, 0.0, beaconMat]);
     }
 
     // 6. Active suppressed rifle tracer beam
@@ -1439,7 +1681,7 @@ class NomosWebGpuRuntime {
           (tr.start[2] + tr.end[2]) / 2n,
         ];
         const yaw = Math.round(Math.atan2(-d[0], -d[2]) * 1e6);
-        this.pushWorldBox(cam.origin, mid, yaw, 0.07, 0.07, len, 0, 0, 0, [2.40, 2.10, 0.65, 1.0], [0.0, 0.2, 0.0, 14.0]);
+        this.pushWorldBox(cam.origin, mid, yaw, 0.07, 0.07, len, 0, 0, 0, [2.40, 2.10, 0.65, 1.0], [0.0, 0.2, 0.0, useNightBank ? tacticalMatId : 14.0]);
       }
       if (tr.frames > 1) tr.frames -= 1;
       else this.activeTracer = null;
@@ -1552,53 +1794,103 @@ class NomosWebGpuRuntime {
       this.visibleMeshlets = this.meshletsInfo.meshletCount;
     }
 
-    // Populate g_frame (688 bytes: view_proj, sun, camera, fog, sky, lights).
-    const sunDir = normalize3(0.55, 0.72, 0.42);
-    this.frameStaging.fill(0);
-    this.frameStaging.set(viewProj, 0);
-    this.frameStaging[16] = sunDir[0];
-    this.frameStaging[17] = sunDir[1];
-    this.frameStaging[18] = sunDir[2];
-    this.frameStaging[19] = 3.2;
-    this.frameStaging[20] = 1.0;
-    this.frameStaging[21] = 0.89;
-    this.frameStaging[22] = 0.74;
-    this.frameStaging[23] = 0.95 * this.probesInfo.ambientGain;
-    this.frameStaging[24] = 0;
-    this.frameStaging[25] = 0;
-    this.frameStaging[26] = 0;
-    this.frameStaging[27] = 1;
-    // fog_color_density (0 = off)
-    this.frameStaging[28] = 0.065;
-    this.frameStaging[29] = 0.085;
-    this.frameStaging[30] = 0.135;
-    this.frameStaging[31] = 0.0;
-    // sky_zenith_exposure
-    this.frameStaging[32] = 0.24;
-    this.frameStaging[33] = 0.31;
-    this.frameStaging[34] = 0.45;
-    this.frameStaging[35] = 1.0;
-    // sky_horizon_wetness
-    this.frameStaging[36] = 0.065;
-    this.frameStaging[37] = 0.085;
-    this.frameStaging[38] = 0.135;
-    this.frameStaging[39] = 0.0;
-    // light_counts_flags (u32): point_lights=0, material_layers=1
-    this.frameStagingU32[40] = 0;
-    this.frameStagingU32[41] = 1;
-    this.frameStagingU32[42] = 0;
-    this.frameStagingU32[43] = 0;
-
+    // Stage draws & dynamic point lights FIRST so g_frame receives the exact current-frame lights.
     this.beginFrameDraws();
     if (this.mode === "qinghe") this.buildQingheDraws(cam);
     else this.buildFpsCarbineDraws(cam);
+
+    const useColdNight = this.mode === "qinghe" && this.materialLayers >= 16;
+    // Populate g_frame (688 bytes: view_proj, sun, camera, fog, sky, lights, 16 point lights).
+    this.frameStaging.fill(0);
+    this.frameStaging.set(viewProj, 0);
+    if (useColdNight) {
+      const moonDir = normalize3(-0.46, 0.56, 0.68);
+      this.frameStaging[16] = moonDir[0];
+      this.frameStaging[17] = moonDir[1];
+      this.frameStaging[18] = moonDir[2];
+      this.frameStaging[19] = 0.88;
+      this.frameStaging[20] = 0.38;
+      this.frameStaging[21] = 0.56;
+      this.frameStaging[22] = 0.98;
+      this.frameStaging[23] = 0.24;
+      this.frameStaging[24] = 0;
+      this.frameStaging[25] = 0;
+      this.frameStaging[26] = 0;
+      this.frameStaging[27] = 1;
+      // fog_color_density
+      this.frameStaging[28] = 0.008;
+      this.frameStaging[29] = 0.014;
+      this.frameStaging[30] = 0.028;
+      this.frameStaging[31] = 0.016;
+      // sky_zenith_exposure
+      this.frameStaging[32] = 0.004;
+      this.frameStaging[33] = 0.009;
+      this.frameStaging[34] = 0.024;
+      this.frameStaging[35] = 1.18;
+      // sky_horizon_wetness
+      this.frameStaging[36] = 0.012;
+      this.frameStaging[37] = 0.020;
+      this.frameStaging[38] = 0.040;
+      this.frameStaging[39] = 0.78;
+      // light_counts_flags (u32)
+      this.frameStagingU32[40] = this.pointLights.length;
+      this.frameStagingU32[41] = this.materialLayers;
+      this.frameStagingU32[42] = 0b111;
+      this.frameStagingU32[43] = this.frameCount >>> 0;
+      for (let i = 0; i < this.pointLights.length; i++) {
+        const pl = this.pointLights[i];
+        const base = 44 + i * 8;
+        this.frameStaging[base] = pl.posRadius[0];
+        this.frameStaging[base + 1] = pl.posRadius[1];
+        this.frameStaging[base + 2] = pl.posRadius[2];
+        this.frameStaging[base + 3] = pl.posRadius[3];
+        this.frameStaging[base + 4] = pl.colorIntensity[0];
+        this.frameStaging[base + 5] = pl.colorIntensity[1];
+        this.frameStaging[base + 6] = pl.colorIntensity[2];
+        this.frameStaging[base + 7] = pl.colorIntensity[3];
+      }
+    } else {
+      const sunDir = normalize3(0.55, 0.72, 0.42);
+      this.frameStaging[16] = sunDir[0];
+      this.frameStaging[17] = sunDir[1];
+      this.frameStaging[18] = sunDir[2];
+      this.frameStaging[19] = 3.2;
+      this.frameStaging[20] = 1.0;
+      this.frameStaging[21] = 0.89;
+      this.frameStaging[22] = 0.74;
+      this.frameStaging[23] = 0.95 * this.probesInfo.ambientGain;
+      this.frameStaging[24] = 0;
+      this.frameStaging[25] = 0;
+      this.frameStaging[26] = 0;
+      this.frameStaging[27] = 1;
+      // fog_color_density (0 = off)
+      this.frameStaging[28] = 0.065;
+      this.frameStaging[29] = 0.085;
+      this.frameStaging[30] = 0.135;
+      this.frameStaging[31] = 0.0;
+      // sky_zenith_exposure
+      this.frameStaging[32] = 0.24;
+      this.frameStaging[33] = 0.31;
+      this.frameStaging[34] = 0.45;
+      this.frameStaging[35] = 1.0;
+      // sky_horizon_wetness
+      this.frameStaging[36] = 0.065;
+      this.frameStaging[37] = 0.085;
+      this.frameStaging[38] = 0.135;
+      this.frameStaging[39] = 0.0;
+      // light_counts_flags (u32): point_lights=0, material_layers
+      this.frameStagingU32[40] = 0;
+      this.frameStagingU32[41] = this.materialLayers;
+      this.frameStagingU32[42] = 0;
+      this.frameStagingU32[43] = 0;
+    }
 
     this.device.queue.writeBuffer(this.frameBuf, 0, this.frameStaging, 0, 172);
     if (this.drawQueue.length > 0) {
       this.device.queue.writeBuffer(this.drawBuf, 0, this.drawStaging, 0, (this.drawQueue.length * this.drawStride) / 4);
     }
     if (this.customVertCursor > 0) {
-      this.device.queue.writeBuffer(this.vertexBuf, UNIT_CUBE_VERTS * 32, this.customVertsStaging, 0, this.customVertCursor * 8);
+      this.device.queue.writeBuffer(this.vertexBuf, this.dynamicVertBase * 32, this.customVertsStaging, 0, this.customVertCursor * 8);
     }
 
     let colorView;
@@ -1614,7 +1906,7 @@ class NomosWebGpuRuntime {
       label: "nomos_pbr_pass",
       colorAttachments: [{
         view: colorView,
-        clearValue: CLEAR_COLOR,
+        clearValue: useColdNight ? NIGHT_CLEAR_COLOR : CLEAR_COLOR,
         loadOp: "clear",
         storeOp: "store",
       }],
@@ -1675,7 +1967,7 @@ class NomosWebGpuRuntime {
     let best = null;
     for (let idx = 0; idx < this.liveEntities.length; idx++) {
       const ent = this.liveEntities[idx];
-      if (isEntityHiddenByCutaway(ent, this.cutawayActive)) continue;
+      if (isEntityHiddenByCutaway(ent, this.cutawayActive, this.prefabMeshes)) continue;
       const aabb = entityWorldAabbUm(ent, this.cutawayActive);
       const minRel = camRelMeters(aabb.minUm, this.lastCamView.origin);
       const maxRel = camRelMeters(aabb.maxUm, this.lastCamView.origin);
