@@ -569,7 +569,14 @@ impl MetalRayTracingBackend {
         for cd in &snapshot.custom_draws {
             let vcount = (cd.vertex_count / 3) * 3;
             if let Some(&bidx) = custom_blas_map.get(&(cd.vertex_start, vcount)) {
-                push_inst(cd.uniforms.model, cd.uniforms.base_color, cd.uniforms.metallic_roughness_mat_id, std_mask, bidx, [cd.vertex_start, vcount, std_mask, 1]);
+                let mr = cd.uniforms.metallic_roughness_mat_id;
+                let is_tactical_overlay = (mr[3] - 11.0).abs() < 0.5 && mr[2] == 0.0;
+                let mask = if is_tactical_overlay {
+                    u32::from(GeometryVisibilityMask::PRIMARY_VISIBLE.0)
+                } else {
+                    std_mask
+                };
+                push_inst(cd.uniforms.model, cd.uniforms.base_color, mr, mask, bidx, [cd.vertex_start, vcount, mask, 1]);
                 real_instance_count += 1;
             }
         }

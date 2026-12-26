@@ -651,7 +651,7 @@ impl QingheMode {
                 1.0,
             ]
         };
-        let pillar_h = 3.2_f32 + pulse * 0.7_f32;
+        let pillar_h = 2.35_f32 + pulse * 0.45_f32;
         let pillar_r = 0.24_f32 + pulse * 0.08_f32;
         snap.append_world_box(
             cam.origin,
@@ -1061,7 +1061,7 @@ impl QingheMode {
             rt_badge_label,
             qinghe: Some(QingheHudInfo {
                 ammo_current: ammo.current_rounds,
-                ammo_cap: ammo.initial_supply_cap,
+                ammo_cap: ammo.initial_supply_cap.max(M01_INITIAL_MODERN_ROUNDS),
                 crouched: state.crouched == 1,
                 alert_state: AlertState::from_code(state.alert_state_code),
                 roof_cutaway: self.roof_cutaway_active,

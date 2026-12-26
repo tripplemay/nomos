@@ -231,15 +231,15 @@ fn vs_main(@builtin(vertex_index) vid_0 : u32) -> VertexOut_0
 
 fn apply_cotangent_normal_0( world_pos_1 : vec3<f32>,  uv_4 : vec2<f32>,  base_n_0 : vec3<f32>,  tn_0 : vec3<f32>) -> vec3<f32>
 {
+    var dp1_0 : vec3<f32> = dpdx(world_pos_1);
+    var dp2_0 : vec3<f32> = dpdy(world_pos_1);
+    var duv1_0 : vec2<f32> = dpdx(uv_4);
+    var duv2_0 : vec2<f32> = dpdy(uv_4);
     var _S11 : vec2<f32> = tn_0.xy;
     if(((dot(_S11, _S11)) < 9.9999997473787516e-06f))
     {
         return base_n_0;
     }
-    var dp1_0 : vec3<f32> = dpdx(world_pos_1);
-    var dp2_0 : vec3<f32> = dpdy(world_pos_1);
-    var duv1_0 : vec2<f32> = dpdx(uv_4);
-    var duv2_0 : vec2<f32> = dpdy(uv_4);
     var _S12 : f32 = duv2_0.y;
     var _S13 : f32 = duv1_0.y;
     var det_1 : f32 = duv1_0.x * _S12 - _S13 * duv2_0.x;

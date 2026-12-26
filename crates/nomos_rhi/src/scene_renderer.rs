@@ -684,7 +684,7 @@ impl SceneRenderSnapshot {
                 snapshot.draws.push(SceneDrawItem {
                     uniforms: DrawUniforms {
                         model: rim.to_cols_array_2d(),
-                        base_color: [1.35, 0.78, 0.30, 1.0],
+                        base_color: [0.96, 0.62, 0.24, 1.0],
                         metallic_roughness_mat_id: [0.05, 0.45, 0.0, SongMaterialId::TacticalOverlayClean as u32 as f32],
                     },
                 });

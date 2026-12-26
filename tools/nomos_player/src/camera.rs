@@ -92,12 +92,18 @@ impl QingheCameraController {
                 self.tactical_boom_um = 28 * MICROMETERS_PER_METER;
             }
             CameraRigMode::OverTheShoulder => {
-                self.yaw_micro_rad = scout_yaw_micro_rad;
+                if self.mode != CameraRigMode::FirstPerson {
+                    self.yaw_micro_rad = scout_yaw_micro_rad;
+                }
                 self.pitch_micro_rad = -180_000;
                 self.ots_arm_um = 4_800_000;
             }
             CameraRigMode::FirstPerson => {
-                self.yaw_micro_rad = scout_yaw_micro_rad;
+                // Preserve live camera yaw when toggling OTS <-> First-Person so strafing never
+                // snaps the player's gaze away from the courtyard target.
+                if self.mode != CameraRigMode::OverTheShoulder {
+                    self.yaw_micro_rad = scout_yaw_micro_rad;
+                }
                 self.pitch_micro_rad = -60_000;
             }
             CameraRigMode::FreeFlight => {

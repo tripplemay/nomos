@@ -905,12 +905,12 @@ class NomosWebGpuRuntime {
 
     const shaderModule = device.createShaderModule({ label: "nomos_pbr_basic_wgsl", code: wgslCode });
     if (typeof shaderModule.getCompilationInfo === "function") {
-      try {
-        const info = await shaderModule.getCompilationInfo();
-        for (const msg of info.messages) {
-          if (msg.type === "error") console.error("[WGSL ERROR]", msg.message);
-        }
-      } catch (_) {}
+      const info = await shaderModule.getCompilationInfo();
+      const errs = info.messages.filter((m) => m.type === "error");
+      for (const msg of errs) console.error("[WGSL ERROR]", msg.message);
+      if (errs.length > 0) {
+        throw new Error(`WGSL compilation failed: ${errs[0].message}`);
+      }
     }
 
     const bgl = device.createBindGroupLayout({

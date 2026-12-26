@@ -604,16 +604,16 @@ fn synthesize_layer(mat: SongMaterialId, size: u32) -> (Vec<u8>, Vec<u8>, Vec<u8
                     (patinated, h, ao, rough, 0.04, 0.0)
                 }
                 SongMaterialId::RammedEarthLime => {
-                    normal_strength = 4.2;
-                    let strata = 0.5 + 0.5 * DetMath::sin_f32((v * 9.0 + f_med * 0.85) * TAU);
-                    let grit = f_fine * 0.55 + f_micro * 0.45;
-                    let stain = smoothstep(0.58, 0.82, fbm_tileable(u, v, 3, 309));
-                    let col = mix3([0.46, 0.40, 0.32], [0.60, 0.54, 0.44], strata * 0.4 + grit * 0.6);
-                    let col = mix3(col, [0.28, 0.25, 0.21], stain * 0.45);
-                    let h = 0.45 + strata * 0.20 + grit * 0.28 - stain * 0.12;
-                    let ao = 0.78 + grit * 0.22;
-                    let rough = (0.80 + grit * 0.16 - stain * 0.10).clamp(0.60, 0.98);
-                    (col, h, ao, rough, 0.0, stain * 0.18)
+                    normal_strength = 2.0;
+                    let strata = 0.5 + 0.5 * DetMath::sin_f32((v * 3.0 + f_med * 0.55) * TAU);
+                    let grit = f_fine * 0.65 + f_micro * 0.35;
+                    let stain = smoothstep(0.62, 0.88, fbm_tileable(u, v, 3, 309));
+                    let col = mix3([0.55, 0.48, 0.37], [0.68, 0.60, 0.47], strata * 0.18 + grit * 0.82);
+                    let col = mix3(col, [0.36, 0.32, 0.25], stain * 0.28);
+                    let h = 0.50 + strata * 0.045 + grit * 0.22 - stain * 0.06;
+                    let ao = 0.86 + grit * 0.14;
+                    let rough = (0.84 + grit * 0.12 - stain * 0.06).clamp(0.68, 0.98);
+                    (col, h, ao, rough, 0.0, stain * 0.08)
                 }
                 SongMaterialId::WovenCrateWood => {
                     normal_strength = 3.9;
@@ -642,7 +642,7 @@ fn synthesize_layer(mat: SongMaterialId, size: u32) -> (Vec<u8>, Vec<u8>, Vec<u8
                     (col, h, ao, rough, 0.0, 0.0)
                 }
                 SongMaterialId::JinIronLamellar => {
-                    normal_strength = 4.8;
+                    normal_strength = 2.6;
                     let rows = 6.0_f32;
                     let cols = 8.0_f32;
                     let ry = v * rows;
@@ -651,29 +651,27 @@ fn synthesize_layer(mat: SongMaterialId, size: u32) -> (Vec<u8>, Vec<u8>, Vec<u8
                     let ci = floor_f32(rx) as i32;
                     let fx = rx - (ci as f32);
                     let fy = ry - (ri as f32);
-                    let seam_x = 1.0 - smoothstep(0.04, 0.11, fx.min(1.0 - fx));
-                    let seam_y = 1.0 - smoothstep(0.05, 0.14, fy);
-                    let seam = seam_x.max(seam_y);
-                    let lace = smoothstep(0.07, 0.02, ((fx - 0.5).abs() + (fy - 0.30).abs()) * 1.4);
-                    let hammer = f_micro * 0.4 + f_fine * 0.6;
-                    let iron = mix3([0.22, 0.24, 0.28], [0.42, 0.45, 0.50], hammer);
-                    let col = mix3(iron, [0.42, 0.12, 0.09], lace * 0.85);
-                    let col = mix3(col, [0.06, 0.07, 0.08], seam * 0.8);
-                    let h = (1.0 - seam * 0.6) * (0.55 + fy * 0.32 + hammer * 0.10) + lace * 0.12;
-                    let ao = (1.0 - seam * 0.62) * (0.86 + 0.14 * fy);
-                    let rough = (0.28 + (1.0 - hammer) * 0.26 + lace * 0.48).clamp(0.18, 0.86);
-                    let metal = (0.86 * (1.0 - lace * 0.9) * (1.0 - seam * 0.35)).clamp(0.0, 0.95);
+                    let seam_x = 1.0 - smoothstep(0.03, 0.09, fx.min(1.0 - fx));
+                    let seam_y = 1.0 - smoothstep(0.04, 0.12, fy);
+                    let seam = seam_x.max(seam_y) * 0.65;
+                    let lace = smoothstep(0.08, 0.02, ((fx - 0.5).abs() + (fy - 0.30).abs()) * 1.4);
+                    let hammer = f_micro * 0.45 + f_fine * 0.55;
+                    let iron = mix3([0.24, 0.26, 0.30], [0.36, 0.39, 0.44], hammer);
+                    let col = mix3(iron, [0.46, 0.14, 0.10], lace * 0.72);
+                    let col = mix3(col, [0.10, 0.11, 0.13], seam * 0.65);
+                    let h = (1.0 - seam * 0.35) * (0.55 + fy * 0.20 + hammer * 0.08) + lace * 0.08;
+                    let ao = (1.0 - seam * 0.38) * (0.90 + 0.10 * fy);
+                    let rough = (0.42 + (1.0 - hammer) * 0.22 + lace * 0.36).clamp(0.32, 0.88);
+                    let metal = (0.72 * (1.0 - lace * 0.85) * (1.0 - seam * 0.35)).clamp(0.0, 0.82);
                     (col, h, ao, rough, metal, 0.0)
                 }
                 SongMaterialId::SongNightCloak => {
-                    normal_strength = 1.6;
-                    let twill = 0.5 + 0.5 * DetMath::sin_f32(((u + v) * 12.0) * TAU);
-                    let cross = 0.5 + 0.5 * DetMath::sin_f32(((u - v) * 12.0) * TAU);
-                    let weave = twill * 0.55 + cross * 0.45;
-                    let col = mix3([0.14, 0.22, 0.26], [0.20, 0.30, 0.34], weave * 0.45 + f_med * 0.55);
-                    let h = 0.42 + weave * 0.20 + f_fine * 0.18;
-                    let ao = 0.78 + weave * 0.22;
-                    let rough = (0.74 + (1.0 - weave) * 0.18).clamp(0.60, 0.95);
+                    normal_strength = 1.0;
+                    let weave = f_med * 0.55 + f_fine * 0.30 + f_micro * 0.15;
+                    let col = mix3([0.16, 0.26, 0.30], [0.22, 0.34, 0.38], weave);
+                    let h = 0.48 + weave * 0.08;
+                    let ao = 0.88 + weave * 0.12;
+                    let rough = (0.78 + (1.0 - weave) * 0.14).clamp(0.68, 0.95);
                     (col, h, ao, rough, 0.0, 0.0)
                 }
                 SongMaterialId::SongSlateRoofTile => {

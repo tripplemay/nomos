@@ -133,10 +133,12 @@ pub fn render_hud_canvas(state: &HudState) -> RgbaCanvas {
     );
 
     let mut x = 8 + badge_w;
-    let core_stats = format!(
-        "T:{} FPS:{} {}",
-        state.tick, state.fps, state.camera_rig_label
-    );
+    let rig_display = if state.camera_rig_label == "FPS" {
+        "1ST-P"
+    } else {
+        state.camera_rig_label
+    };
+    let core_stats = format!("T:{} FPS:{} {}", state.tick, state.fps, rig_display);
     canvas.draw_text(x, 8, &core_stats, 1, text_hi);
     x += RgbaCanvas::measure_text(&core_stats, 1).0 + 6;
 
@@ -273,9 +275,9 @@ pub fn render_hud_canvas(state: &HudState) -> RgbaCanvas {
         let cx = ((nx.clamp(0.05, 0.95)) * (HUD_WIDTH as f32)) as i32;
         let cy = ((ny.clamp(0.08, 0.90)) * (HUD_HEIGHT as f32)) as i32;
         let ret_col = if state.paused {
-            Rgba8::rgba(255, 206, 68, 210)
+            Rgba8::rgba(255, 206, 68, 230)
         } else {
-            Rgba8::rgba(110, 240, 255, 175)
+            Rgba8::rgba(148, 248, 255, 235)
         };
         canvas.draw_line(cx - 6, cy, cx - 2, cy, ret_col);
         canvas.draw_line(cx + 2, cy, cx + 6, cy, ret_col);

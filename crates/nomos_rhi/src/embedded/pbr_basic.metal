@@ -355,32 +355,30 @@ float3 transform_normal_cofactor_0(matrix<float,int(4),int(4)>  m_0, float3 n_0)
 #line 220
 float3 apply_cotangent_normal_0(float3 world_pos_0, float2 uv_3, float3 base_n_0, float3 tn_0)
 {
-
-#line 221
-    float2 _S12 = tn_0.xy;
-
-#line 221
-    if((dot(_S12, _S12)) < 9.9999997473787516e-06f)
-    {
-
-#line 222
-        return base_n_0;
-    }
     float3 dp1_0 = dfdx(world_pos_0);
     float3 dp2_0 = dfdy(world_pos_0);
     float2 duv1_0 = dfdx(uv_3);
     float2 duv2_0 = dfdy(uv_3);
+    float2 _S12 = tn_0.xy;
+
+#line 226
+    if((dot(_S12, _S12)) < 9.9999997473787516e-06f)
+    {
+
+#line 227
+        return base_n_0;
+    }
     float _S13 = duv2_0.y;
 
-#line 228
+#line 229
     float _S14 = duv1_0.y;
 
-#line 228
+#line 229
     float det_1 = duv1_0.x * _S13 - _S14 * duv2_0.x;
     if((abs(det_1)) < 9.99999993922529029e-09f)
     {
 
-#line 230
+#line 231
         return base_n_0;
     }
 
@@ -390,31 +388,31 @@ float3 apply_cotangent_normal_0(float3 world_pos_0, float2 uv_3, float3 base_n_0
     if(t_len_0 < 9.99999997475242708e-07f)
     {
 
-#line 237
+#line 238
         return base_n_0;
     }
     float3 t_2 = t_1 / float3(t_len_0) ;
     float3 _S15 = cross(base_n_0, t_2);
 
-#line 240
+#line 241
     float _S16;
 
-#line 240
+#line 241
     if(det_1 >= 0.0f)
     {
 
-#line 240
+#line 241
         _S16 = 1.0f;
 
-#line 240
+#line 241
     }
     else
     {
 
-#line 240
+#line 241
         _S16 = -1.0f;
 
-#line 240
+#line 241
     }
     return normalize(t_2 * float3(tn_0.x)  + _S15 * float3(_S16)  * float3(tn_0.y)  + base_n_0 * float3(max(tn_0.z, 0.10000000149011612f)) );
 }
@@ -448,25 +446,25 @@ float3 fresnel_schlick_0(float cos_theta_0, float3 f0_0)
 }
 
 
-#line 244
+#line 245
 float3 eval_ggx_light_0(float3 n_1, float3 v_0, float3 l_0, float3 albedo_1, float metallic_1, float roughness_3, float3 radiance_0)
 {
 
-#line 253
+#line 254
     float _S17 = max(dot(n_1, l_0), 0.0f);
     if(_S17 <= 0.0f)
     {
 
-#line 255
+#line 256
         return float3(0.0f, 0.0f, 0.0f);
     }
     float3 h_0 = normalize(v_0 + l_0);
     float _S18 = max(dot(n_1, v_0), 9.9999997473787516e-05f);
 
-#line 266
+#line 267
     float3 f_0 = fresnel_schlick_0(max(dot(h_0, v_0), 0.0f), mix(float3(0.039999999105930328f, 0.039999999105930328f, 0.039999999105930328f), albedo_1, float3(metallic_1) ));
 
-#line 271
+#line 272
     return ((float3(1.0f)  - f_0) * float3((1.0f - metallic_1))  * albedo_1 * float3(0.31830987334251404f)  + float3((distribution_ggx_0(max(dot(n_1, h_0), 0.0f), roughness_3) * (geometry_schlick_ggx_0(_S18, roughness_3) * geometry_schlick_ggx_0(_S17, roughness_3))))  * f_0 / float3(max(4.0f * _S18 * _S17, 9.9999997473787516e-05f)) ) * radiance_0 * float3(_S17) ;
 }
 
@@ -481,23 +479,23 @@ float3 fresnel_schlick_roughness_0(float cos_theta_1, float3 f0_1, float roughne
 }
 
 
-#line 274
+#line 275
 float3 aces_filmic_tonemap_0(float3 x_0)
 {
 
-#line 280
+#line 281
     return clamp(x_0 * (float3(2.5099999904632568f)  * x_0 + float3(0.029999999329447746f) ) / (x_0 * (float3(2.4300000667572021f)  * x_0 + float3(0.5899999737739563f) ) + float3(0.14000000059604645f) ), float3(0.0f) , float3(1.0f) );
 }
 
 
-#line 280
+#line 281
 struct pixelOutput_0
 {
     float4 output_0 [[color(0)]];
 };
 
 
-#line 280
+#line 281
 struct pixelInput_0
 {
     float3 world_pos_1 [[user(TEXCOORD)]];
@@ -506,81 +504,81 @@ struct pixelInput_0
 };
 
 
-#line 284
+#line 285
 [[fragment]] pixelOutput_0 fs_main(pixelInput_0 _S20 [[stage_in]], float4 clip_pos_0 [[position]], const VertexData_natural_0 device* g_vertices_1 [[buffer(2)]], DrawUniforms_natural_0 constant* g_draw_1 [[buffer(1)]], FrameUniforms_natural_0 constant* g_frame_1 [[buffer(0)]], texture2d_array<float, access::sample> g_albedo_array_1 [[texture(0)]], sampler g_linear_sampler_1 [[sampler(0)]], texture2d_array<float, access::sample> g_normal_array_1 [[texture(1)]], texture2d_array<float, access::sample> g_orm_array_1 [[texture(2)]])
 {
 
-#line 284
+#line 285
     thread KernelContext_0 kernelContext_3;
 
-#line 284
+#line 285
     (&kernelContext_3)->g_vertices_0 = g_vertices_1;
 
-#line 284
+#line 285
     (&kernelContext_3)->g_draw_0 = g_draw_1;
 
-#line 284
+#line 285
     (&kernelContext_3)->g_frame_0 = g_frame_1;
 
-#line 284
+#line 285
     (&kernelContext_3)->g_albedo_array_0 = g_albedo_array_1;
 
-#line 284
+#line 285
     (&kernelContext_3)->g_linear_sampler_0 = g_linear_sampler_1;
 
-#line 284
+#line 285
     (&kernelContext_3)->g_normal_array_0 = g_normal_array_1;
 
-#line 284
+#line 285
     (&kernelContext_3)->g_orm_array_0 = g_orm_array_1;
 
-#line 284
+#line 285
     MaterialSample_0 _S21 = evaluate_material_0(_S20.uv_4, g_draw_1->base_color_0, g_draw_1->metallic_roughness_mat_id_0, &kernelContext_3);
 
-#line 290
+#line 291
     thread MaterialSample_0 mat_0 = _S21;
 
-#line 298
+#line 299
     float3 n_2 = apply_cotangent_normal_0(_S20.world_pos_1, _S20.uv_4, normalize(_S20.world_normal_0), (&mat_0)->tangent_normal_0);
 
     float _S22 = _S20.uv_4.x;
 
-#line 300
+#line 301
     float _S23 = _S20.uv_4.y;
 
 
     float puddle_1 = saturate((&mat_0)->puddle_0 * saturate((&kernelContext_3)->g_frame_0->sky_horizon_wetness_0.w) * (0.44999998807907104f + 0.94999998807907104f * smoothstep(0.2800000011920929f, 0.72000002861022949f, 0.5f + 0.5f * sin(_S22 * 1.1499999761581421f + sin(_S23 * 0.93000000715255737f) * 1.2999999523162842f) * cos(_S23 * 1.2699999809265137f - cos(_S22 * 0.88999998569488525f) * 1.1000000238418579f)))) * smoothstep(0.55000001192092896f, 0.85000002384185791f, n_2.y);
 
-#line 303
+#line 304
     float3 n_3;
     if(puddle_1 > 0.0099999997764825821f)
     {
 
-#line 305
+#line 306
         (&mat_0)->albedo_0 = (&mat_0)->albedo_0 * float3(mix(1.0f, 0.51999998092651367f, puddle_1)) ;
         (&mat_0)->roughness_0 = mix((&mat_0)->roughness_0, 0.064999997615814209f, puddle_1);
 
-#line 306
+#line 307
         n_3 = normalize(mix(n_2, float3(0.0f, 1.0f, 0.0f), float3((puddle_1 * 0.81999999284744263f)) ));
 
-#line 304
+#line 305
     }
     else
     {
 
-#line 304
+#line 305
         n_3 = n_2;
 
-#line 304
+#line 305
     }
 
-#line 311
+#line 312
     float3 dndu_0 = dfdx(n_3);
     float3 dndv_0 = dfdy(n_3);
 
     float _S24 = sqrt(clamp((&mat_0)->roughness_0 * (&mat_0)->roughness_0 + clamp(0.25f * (dot(dndu_0, dndu_0) + dot(dndv_0, dndv_0)), 0.0f, 0.18000000715255737f), 0.0020250000525265932f, 1.0f));
 
-#line 314
+#line 315
     (&mat_0)->roughness_0 = _S24;
 
     float3 v_1 = normalize((&kernelContext_3)->g_frame_0->camera_pos_rel_0.xyz - _S20.world_pos_1);
@@ -591,26 +589,26 @@ struct pixelInput_0
 
     uint _S26 = min((&kernelContext_3)->g_frame_0->light_counts_flags_0.x, 16U);
 
-#line 322
+#line 323
     uint i_0 = 0U;
 
-#line 322
+#line 323
     float3 direct_0 = _S25;
     for(;;)
     {
 
-#line 323
+#line 324
         if(i_0 < _S26)
         {
         }
         else
         {
 
-#line 323
+#line 324
             break;
         }
 
-#line 323
+#line 324
         PointLightGpu_0 _S27 = (&kernelContext_3)->g_frame_0->point_lights_0[i_0];
 
         float3 to_l_0 = (&kernelContext_3)->g_frame_0->point_lights_0[i_0].pos_radius_0.xyz - _S20.world_pos_1;
@@ -619,86 +617,86 @@ struct pixelInput_0
         if(dist_sq_0 < (_S28 * _S28))
         {
 
-#line 329
+#line 330
             float dist_0 = sqrt(max(dist_sq_0, 9.99999997475242708e-07f));
             float ratio_0 = dist_0 / _S28;
 
             float win_0 = saturate(1.0f - ratio_0 * ratio_0 * ratio_0 * ratio_0);
 
-#line 332
+#line 333
             direct_0 = direct_0 + eval_ggx_light_0(n_3, v_1, to_l_0 / float3(dist_0) , (&mat_0)->albedo_0, (&mat_0)->metallic_0, (&mat_0)->roughness_0, _S27.color_intensity_0.xyz * float3((_S27.color_intensity_0.w * (win_0 * win_0 / (dist_sq_0 + 0.34999999403953552f)))) );
 
-#line 328
+#line 329
         }
 
-#line 323
+#line 324
         i_0 = i_0 + 1U;
 
-#line 323
+#line 324
     }
 
-#line 349
+#line 350
     float3 f_env_0 = fresnel_schlick_roughness_0(max(dot(n_3, v_1), 9.9999997473787516e-05f), mix(float3(0.039999999105930328f, 0.039999999105930328f, 0.039999999105930328f), (&mat_0)->albedo_0, float3((&mat_0)->metallic_0) ), (&mat_0)->roughness_0);
     float3 kd_env_0 = (float3(1.0f)  - f_env_0) * float3((1.0f - (&mat_0)->metallic_0)) ;
 
     float sky_mix_0 = 0.5f * n_3.y + 0.5f;
 
-#line 352
+#line 353
     float3 sky_col_0;
 
     if(((&kernelContext_3)->g_frame_0->fog_color_density_0.w) > 0.0f)
     {
 
-#line 354
+#line 355
         sky_col_0 = mix((&kernelContext_3)->g_frame_0->sky_horizon_wetness_0.xyz, (&kernelContext_3)->g_frame_0->sky_zenith_exposure_0.xyz, float3(0.64999997615814209f) );
 
-#line 354
+#line 355
     }
     else
     {
 
-#line 354
+#line 355
         sky_col_0 = float3(0.23999999463558197f, 0.31000000238418579f, 0.44999998807907104f);
 
-#line 354
+#line 355
     }
 
     float3 ground_col_0 = float3(0.059999998658895493f, 0.054999999701976776f, 0.05000000074505806f);
 
-#line 365
+#line 366
     float3 linear_rgb_0 = (&mat_0)->emissive_0 + direct_0 + (mix(ground_col_0, sky_col_0, float3(sky_mix_0) ) * (&mat_0)->albedo_0 * float3((&kernelContext_3)->g_frame_0->sun_color_0.w)  * kd_env_0 + mix(ground_col_0 * float3(1.3999999761581421f) , sky_col_0 * float3(1.7999999523162842f) , float3(pow(clamp(0.5f * reflect(- v_1, n_3).y + 0.5f, 0.0f, 1.0f), 0.69999998807907104f)) ) * f_env_0 * float3((1.0f - (&mat_0)->roughness_0 * 0.72000002861022949f))  * float3((0.44999998807907104f + 0.55000001192092896f * (&kernelContext_3)->g_frame_0->sun_color_0.w)) ) * float3((&mat_0)->ao_0) ;
 
 
     float _S29 = max((&kernelContext_3)->g_frame_0->fog_color_density_0.w, 0.0f);
 
-#line 368
+#line 369
     float3 linear_rgb_1;
     if(_S29 > 0.0f)
     {
 
-#line 369
+#line 370
         linear_rgb_1 = mix(linear_rgb_0, (&kernelContext_3)->g_frame_0->fog_color_density_0.xyz, float3(saturate((1.0f - exp(- length(_S20.world_pos_1 - (&kernelContext_3)->g_frame_0->camera_pos_rel_0.xyz) * _S29 * (0.55000001192092896f + 0.44999998807907104f * exp(- max(_S20.world_pos_1.y, 0.0f) * 0.14000000059604645f)))) * 0.85000002384185791f)) );
 
-#line 369
+#line 370
     }
     else
     {
 
-#line 369
+#line 370
         linear_rgb_1 = linear_rgb_0;
 
-#line 369
+#line 370
     }
 
-#line 369
+#line 370
     pixelOutput_0 _S30 = { float4(pow(max(aces_filmic_tonemap_0(linear_rgb_1 * float3(max((&kernelContext_3)->g_frame_0->sky_zenith_exposure_0.w, 0.0099999997764825821f)) ), float3(0.0f) ), float3(0.45454543828964233f, 0.45454543828964233f, 0.45454543828964233f)), g_draw_1->base_color_0.w) };
 
-#line 379
+#line 380
     return _S30;
 }
 
 
-#line 379
+#line 380
 struct vs_main_Result_0
 {
     float4 clip_pos_1 [[position]];

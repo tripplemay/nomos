@@ -164,13 +164,14 @@ float3 perturb_normal_from_map(
 }
 
 float3 apply_cotangent_normal(float3 world_pos, float2 uv, float3 base_n, float3 tn) {
-    if (dot(tn.xy, tn.xy) < 1e-5) {
-        return base_n;
-    }
+    // Evaluate screen-space derivatives in uniform control flow.
     float3 dp1 = ddx(world_pos);
     float3 dp2 = ddy(world_pos);
     float2 duv1 = ddx(uv);
     float2 duv2 = ddy(uv);
+    if (dot(tn.xy, tn.xy) < 1e-5) {
+        return base_n;
+    }
     float det = duv1.x * duv2.y - duv1.y * duv2.x;
     if (abs(det) < 1e-8) {
         return base_n;

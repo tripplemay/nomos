@@ -2336,14 +2336,20 @@ mod native_vulkan {
                 for cd in &snapshot.custom_draws {
                     let vcount = (cd.vertex_count / 3) * 3;
                     if let Some(&bidx) = custom_blas_map.get(&(cd.vertex_start, vcount)) {
+                        let mr = cd.uniforms.metallic_roughness_mat_id;
+                        let mask = if (mr[3] - 11.0).abs() < 0.5 && mr[2] == 0.0 {
+                            GeometryVisibilityMask::PRIMARY_VISIBLE.0
+                        } else {
+                            std_mask
+                        };
                         for &(voff, chunk_vc, tri_stride, addr) in &clas_mesh_chunks[bidx] {
                             push_inst(
                                 cd.uniforms.model,
                                 cd.uniforms.base_color,
-                                cd.uniforms.metallic_roughness_mat_id,
-                                std_mask,
+                                mr,
+                                mask,
                                 addr,
-                                [cd.vertex_start + voff, chunk_vc, u32::from(std_mask), tri_stride],
+                                [cd.vertex_start + voff, chunk_vc, u32::from(mask), tri_stride],
                             );
                         }
                         real_instance_count += 1;
@@ -2389,13 +2395,19 @@ mod native_vulkan {
                 for cd in &snapshot.custom_draws {
                     let vcount = (cd.vertex_count / 3) * 3;
                     if let Some(&bidx) = custom_blas_map.get(&(cd.vertex_start, vcount)) {
+                        let mr = cd.uniforms.metallic_roughness_mat_id;
+                        let mask = if (mr[3] - 11.0).abs() < 0.5 && mr[2] == 0.0 {
+                            GeometryVisibilityMask::PRIMARY_VISIBLE.0
+                        } else {
+                            std_mask
+                        };
                         push_inst(
                             cd.uniforms.model,
                             cd.uniforms.base_color,
-                            cd.uniforms.metallic_roughness_mat_id,
-                            std_mask,
+                            mr,
+                            mask,
                             blas_addrs[bidx],
-                            [cd.vertex_start, vcount, u32::from(std_mask), 0],
+                            [cd.vertex_start, vcount, u32::from(mask), 0],
                         );
                         real_instance_count += 1;
                     }
