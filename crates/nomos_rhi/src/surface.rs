@@ -6,7 +6,7 @@ use bytemuck::Zeroable;
 use wgpu::util::{BufferInitDescriptor, DeviceExt};
 use wgpu::*;
 
-use crate::material_bank::PbrMaterialBank;
+use crate::material_bank::{PbrMaterialBank, PbrMaterialBankMipLevel};
 use crate::scene_renderer::{
     DrawUniforms, RenderedFrame, SceneRenderSnapshot, VertexData, CLEAR_COLOR_RGBA,
     UNIT_CUBE_VERTEX_COUNT,
@@ -195,21 +195,37 @@ fn build_quad_pipe(device: &Device, label: &str, fmt: TextureFormat, blend: Opti
     })
 }
 
-fn upload_bank_array(device: &Device, queue: &Queue, label: &str, bank: &PbrMaterialBank, data: &[u8]) -> TextureView {
-    let tex = device.create_texture(&TextureDescriptor {
-        label: Some(label),
-        size: Extent3d { width: bank.tex_size, height: bank.tex_size, depth_or_array_layers: bank.layer_count },
-        mip_level_count: 1, sample_count: 1, dimension: TextureDimension::D2,
-        format: TextureFormat::Rgba8Unorm, usage: TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST,
-        view_formats: &[], texture_binding_view_dimension: Some(TextureViewDimension::D2Array),
-    });
-    queue.write_texture(
-        TexelCopyTextureInfo { texture: &tex, mip_level: 0, origin: Origin3d::ZERO, aspect: TextureAspect::All },
-        data,
-        TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(bank.tex_size * 4), rows_per_image: Some(bank.tex_size) },
-        Extent3d { width: bank.tex_size, height: bank.tex_size, depth_or_array_layers: bank.layer_count },
-    );
-    tex.create_view(&TextureViewDescriptor { dimension: Some(TextureViewDimension::D2Array), ..Default::default() })
+fn upload_bank_mip_arrays(
+    device: &Device,
+    queue: &Queue,
+    bank: &PbrMaterialBank,
+) -> (TextureView, TextureView, TextureView) {
+    let mips = bank.build_mip_chains();
+    let mip_count = mips.levels.len() as u32;
+    let base_size = mips.levels[0].size;
+    let upload = |label: &str, pick: fn(&PbrMaterialBankMipLevel) -> &[u8]| -> TextureView {
+        let tex = device.create_texture(&TextureDescriptor {
+            label: Some(label),
+            size: Extent3d { width: base_size, height: base_size, depth_or_array_layers: mips.layer_count },
+            mip_level_count: mip_count, sample_count: 1, dimension: TextureDimension::D2,
+            format: TextureFormat::Rgba8Unorm, usage: TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST,
+            view_formats: &[], texture_binding_view_dimension: Some(TextureViewDimension::D2Array),
+        });
+        for (mip_idx, lvl) in mips.levels.iter().enumerate() {
+            queue.write_texture(
+                TexelCopyTextureInfo { texture: &tex, mip_level: mip_idx as u32, origin: Origin3d::ZERO, aspect: TextureAspect::All },
+                pick(lvl),
+                TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(lvl.size * 4), rows_per_image: Some(lvl.size) },
+                Extent3d { width: lvl.size, height: lvl.size, depth_or_array_layers: mips.layer_count },
+            );
+        }
+        tex.create_view(&TextureViewDescriptor { dimension: Some(TextureViewDimension::D2Array), ..Default::default() })
+    };
+    (
+        upload("nomos_surf_albedo_arr", |l| &l.albedo_rgba8),
+        upload("nomos_surf_normal_arr", |l| &l.normal_rgba8),
+        upload("nomos_surf_orm_arr", |l| &l.orm_rgba8),
+    )
 }
 
 fn upload_rgba8_cached<'a>(
@@ -259,15 +275,29 @@ impl WindowSurfaceBackend {
         };
 
         let depth_view = tex_2d(&device, "nomos_surface_depth", w, h, TextureFormat::Depth32Float, TextureUsages::RENDER_ATTACHMENT).1;
-        let mk_smp = |label, mode| device.create_sampler(&SamplerDescriptor {
-            label: Some(label), address_mode_u: mode, address_mode_v: mode,
-            mag_filter: FilterMode::Linear, min_filter: FilterMode::Linear, ..Default::default()
+        let albedo_sampler = device.create_sampler(&SamplerDescriptor {
+            label: Some("nomos_albedo_smp"),
+            address_mode_u: AddressMode::Repeat,
+            address_mode_v: AddressMode::Repeat,
+            mag_filter: FilterMode::Linear,
+            min_filter: FilterMode::Linear,
+            mipmap_filter: MipmapFilterMode::Linear,
+            anisotropy_clamp: 16,
+            ..Default::default()
+        });
+        let hud_sampler = device.create_sampler(&SamplerDescriptor {
+            label: Some("nomos_hud_smp"),
+            address_mode_u: AddressMode::ClampToEdge,
+            address_mode_v: AddressMode::ClampToEdge,
+            mag_filter: FilterMode::Linear,
+            min_filter: FilterMode::Linear,
+            ..Default::default()
         });
         let hud_pipe = Some(build_hud_pipe(&device, target_format));
         let blit_pipe = Some(build_quad_pipe(&device, "nomos_surface_blit", target_format, None));
         Ok(Self {
-            albedo_sampler: mk_smp("nomos_albedo_smp", AddressMode::Repeat),
-            hud_sampler: mk_smp("nomos_hud_smp", AddressMode::ClampToEdge),
+            albedo_sampler,
+            hud_sampler,
             device, queue, surface, surface_config, target_format, width: w, height: h,
             adapter_name: info.name, backend_name: format!("{:?}", info.backend),
             depth_view, albedo_cache: None, bank_cache: None, hud_cache: None, frame_cache: None, pbr_pipe: None, hud_pipe, blit_pipe,
@@ -412,11 +442,12 @@ impl WindowSurfaceBackend {
         let fbuf = self.device.create_buffer_init(&BufferInitDescriptor { label: Some("nomos_frame"), contents: bytemuck::bytes_of(&snapshot.frame_uniforms), usage: BufferUsages::UNIFORM });
         if self.bank_cache.as_ref().is_none_or(|b| b.blake3 != snapshot.material_bank.content_blake3) {
             let bank = &snapshot.material_bank;
+            let (albedo_view, normal_view, orm_view) = upload_bank_mip_arrays(&self.device, &self.queue, bank);
             self.bank_cache = Some(CachedBankTex {
                 blake3: bank.content_blake3,
-                albedo_view: upload_bank_array(&self.device, &self.queue, "nomos_surf_albedo_arr", bank, &bank.albedo_layers_rgba8),
-                normal_view: upload_bank_array(&self.device, &self.queue, "nomos_surf_normal_arr", bank, &bank.normal_layers_rgba8),
-                orm_view: upload_bank_array(&self.device, &self.queue, "nomos_surf_orm_arr", bank, &bank.orm_layers_rgba8),
+                albedo_view,
+                normal_view,
+                orm_view,
             });
         }
         let bank_tex = self.bank_cache.as_ref().expect("bank cached");

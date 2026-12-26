@@ -125,6 +125,22 @@ impl SongMaterialId {
     }
 }
 
+/// One mipmap level across all layers of a [`PbrMaterialBank`] `Texture2DArray`.
+#[derive(Clone, Debug)]
+pub struct PbrMaterialBankMipLevel {
+    pub size: u32,
+    pub albedo_rgba8: Vec<u8>,
+    pub normal_rgba8: Vec<u8>,
+    pub orm_rgba8: Vec<u8>,
+}
+
+/// Complete deterministic mipmap chain (`tex_size -> 1`) across all layers of a [`PbrMaterialBank`].
+#[derive(Clone, Debug)]
+pub struct PbrMaterialBankMipChain {
+    pub layer_count: u32,
+    pub levels: Vec<PbrMaterialBankMipLevel>,
+}
+
 /// Shared 16-layer OpenPBR `Texture2DArray` bank uploaded once per BLAKE3 hash by GPU backends.
 #[derive(Clone, Debug)]
 pub struct PbrMaterialBank {
@@ -259,6 +275,127 @@ impl PbrMaterialBank {
         let len = (self.tex_size as usize) * (self.tex_size as usize) * 4;
         let off = (mat as usize) * len;
         &self.orm_layers_rgba8[off..off + len]
+    }
+
+    /// Number of mip levels from `self.tex_size` down to `1x1` (`256 -> 9`).
+    pub fn mip_level_count(&self) -> u32 {
+        self.tex_size.max(1).ilog2() + 1
+    }
+
+    /// Builds a deterministic full mipmap chain (`tex_size -> 1`) across all layers with:
+    /// - Linear-space `2x2` box filtering for albedo and ORM AO/metallic/puddle channels;
+    /// - Vector re-normalization for tangent-space normals;
+    /// - Toksvig normal-variance roughness widening to prevent grazing specular aliasing.
+    pub fn build_mip_chains(&self) -> PbrMaterialBankMipChain {
+        let mut levels = Vec::with_capacity(self.mip_level_count() as usize);
+        levels.push(PbrMaterialBankMipLevel {
+            size: self.tex_size.max(1),
+            albedo_rgba8: self.albedo_layers_rgba8.clone(),
+            normal_rgba8: self.normal_layers_rgba8.clone(),
+            orm_rgba8: self.orm_layers_rgba8.clone(),
+        });
+
+        let layer_count = self.layer_count as usize;
+        while let Some(prev) = levels.last() {
+            if prev.size <= 1 {
+                break;
+            }
+            let prev_sz = prev.size as usize;
+            let next_sz = (prev_sz / 2).max(1);
+            let prev_layer_bytes = prev_sz * prev_sz * 4;
+            let next_layer_bytes = next_sz * next_sz * 4;
+            let total_bytes = next_layer_bytes * layer_count;
+
+            let mut albedo_rgba8 = vec![0_u8; total_bytes];
+            let mut normal_rgba8 = vec![0_u8; total_bytes];
+            let mut orm_rgba8 = vec![0_u8; total_bytes];
+
+            for layer in 0..layer_count {
+                let src_base = layer * prev_layer_bytes;
+                let dst_base = layer * next_layer_bytes;
+                for y in 0..next_sz {
+                    let sy0 = (y * 2).min(prev_sz - 1);
+                    let sy1 = (y * 2 + 1).min(prev_sz - 1);
+                    for x in 0..next_sz {
+                        let sx0 = (x * 2).min(prev_sz - 1);
+                        let sx1 = (x * 2 + 1).min(prev_sz - 1);
+                        let i00 = src_base + (sy0 * prev_sz + sx0) * 4;
+                        let i10 = src_base + (sy0 * prev_sz + sx1) * 4;
+                        let i01 = src_base + (sy1 * prev_sz + sx0) * 4;
+                        let i11 = src_base + (sy1 * prev_sz + sx1) * 4;
+                        let dst = dst_base + (y * next_sz + x) * 4;
+
+                        // Albedo (linear RGBA8): exact 2x2 box filter.
+                        for c in 0..4 {
+                            let s = u32::from(prev.albedo_rgba8[i00 + c])
+                                + u32::from(prev.albedo_rgba8[i10 + c])
+                                + u32::from(prev.albedo_rgba8[i01 + c])
+                                + u32::from(prev.albedo_rgba8[i11 + c]);
+                            albedo_rgba8[dst + c] = ((s + 2) / 4) as u8;
+                        }
+
+                        // Tangent-space normal: average vectors and re-normalize; measure length for Toksvig AA.
+                        let mut nx = 0.0_f32;
+                        let mut ny = 0.0_f32;
+                        let mut nz = 0.0_f32;
+                        for idx in [i00, i10, i01, i11] {
+                            nx += (f32::from(prev.normal_rgba8[idx]) / 255.0) * 2.0 - 1.0;
+                            ny += (f32::from(prev.normal_rgba8[idx + 1]) / 255.0) * 2.0 - 1.0;
+                            nz += (f32::from(prev.normal_rgba8[idx + 2]) / 255.0) * 2.0 - 1.0;
+                        }
+                        nx *= 0.25;
+                        ny *= 0.25;
+                        nz *= 0.25;
+                        let avg_len = DetMath::sqrt_f32((nx * nx + ny * ny + nz * nz).max(1e-10));
+                        let inv_len = 1.0_f32 / avg_len.max(1e-5);
+                        let round_u8 = |v: f32| -> u8 { (v.clamp(0.0, 1.0) * 255.0 + 0.5) as u8 };
+                        normal_rgba8[dst] = round_u8(nx * inv_len * 0.5 + 0.5);
+                        normal_rgba8[dst + 1] = round_u8(ny * inv_len * 0.5 + 0.5);
+                        normal_rgba8[dst + 2] = round_u8(nz * inv_len * 0.5 + 0.5);
+                        normal_rgba8[dst + 3] = 255;
+
+                        // ORM: box-average AO/Metallic/Puddle; Toksvig roughness widening from normal dispersion.
+                        let ao_s = u32::from(prev.orm_rgba8[i00])
+                            + u32::from(prev.orm_rgba8[i10])
+                            + u32::from(prev.orm_rgba8[i01])
+                            + u32::from(prev.orm_rgba8[i11]);
+                        let rough_s = u32::from(prev.orm_rgba8[i00 + 1])
+                            + u32::from(prev.orm_rgba8[i10 + 1])
+                            + u32::from(prev.orm_rgba8[i01 + 1])
+                            + u32::from(prev.orm_rgba8[i11 + 1]);
+                        let metal_s = u32::from(prev.orm_rgba8[i00 + 2])
+                            + u32::from(prev.orm_rgba8[i10 + 2])
+                            + u32::from(prev.orm_rgba8[i01 + 2])
+                            + u32::from(prev.orm_rgba8[i11 + 2]);
+                        let puddle_s = u32::from(prev.orm_rgba8[i00 + 3])
+                            + u32::from(prev.orm_rgba8[i10 + 3])
+                            + u32::from(prev.orm_rgba8[i01 + 3])
+                            + u32::from(prev.orm_rgba8[i11 + 3]);
+
+                        let avg_rough = (rough_s as f32) / (4.0 * 255.0);
+                        let toksvig_var = ((1.0_f32 - avg_len.min(1.0)) / avg_len.max(0.25)) * 0.50;
+                        let filtered_rough = DetMath::sqrt_f32((avg_rough * avg_rough + toksvig_var).clamp(0.0, 1.0));
+
+                        orm_rgba8[dst] = ((ao_s + 2) / 4) as u8;
+                        orm_rgba8[dst + 1] = round_u8(filtered_rough);
+                        orm_rgba8[dst + 2] = ((metal_s + 2) / 4) as u8;
+                        orm_rgba8[dst + 3] = ((puddle_s + 2) / 4) as u8;
+                    }
+                }
+            }
+
+            levels.push(PbrMaterialBankMipLevel {
+                size: next_sz as u32,
+                albedo_rgba8,
+                normal_rgba8,
+                orm_rgba8,
+            });
+        }
+
+        PbrMaterialBankMipChain {
+            layer_count: self.layer_count,
+            levels,
+        }
     }
 }
 
@@ -783,5 +920,46 @@ mod tests {
         assert!(nrm.as_chunks::<4>().0.iter().all(|p| p[2] >= 120), "all tangent normals must face +Z hemisphere");
         assert_eq!(SongMaterialId::from_name_hint("song_slate_roof_eaves"), SongMaterialId::SongSlateRoofTile);
         assert_eq!(SongMaterialId::from_name_hint("Jin_Lamellar_Iron"), SongMaterialId::JinIronLamellar);
+    }
+
+    #[test]
+    fn song_night_bank_mip_chain_toksvig_is_deterministic_and_valid() {
+        let bank = PbrMaterialBank::generate_song_night_bank(64);
+        let chain_a = bank.build_mip_chains();
+        let chain_b = bank.build_mip_chains();
+        assert_eq!(chain_a.levels.len(), 7);
+        assert_eq!(bank.mip_level_count(), 7);
+        let sizes: Vec<u32> = chain_a.levels.iter().map(|l| l.size).collect();
+        assert_eq!(sizes, vec![64, 32, 16, 8, 4, 2, 1]);
+
+        let mean_rough = |lvl: &PbrMaterialBankMipLevel| -> f64 {
+            let per_layer = (lvl.size as usize) * (lvl.size as usize) * 4;
+            let off = (SongMaterialId::WetBlueFlagstone as usize) * per_layer;
+            let slice = &lvl.orm_rgba8[off..off + per_layer];
+            let sum: u64 = slice.as_chunks::<4>().0.iter().map(|p| u64::from(p[1])).sum();
+            sum as f64 / ((lvl.size as usize * lvl.size as usize) as f64 * 255.0)
+        };
+
+        for (la, lb) in chain_a.levels.iter().zip(chain_b.levels.iter()) {
+            assert_eq!(la.albedo_rgba8, lb.albedo_rgba8);
+            assert_eq!(la.normal_rgba8, lb.normal_rgba8);
+            assert_eq!(la.orm_rgba8, lb.orm_rgba8);
+            assert!(
+                la.normal_rgba8.as_chunks::<4>().0.iter().all(|p| p[2] >= 120),
+                "mip {} normal escaped +Z hemisphere",
+                la.size
+            );
+        }
+
+        let mut prev_r = mean_rough(&chain_a.levels[0]);
+        for lvl in &chain_a.levels[1..] {
+            let cur_r = mean_rough(lvl);
+            assert!(
+                cur_r + 1e-4 >= prev_r,
+                "Toksvig roughness dropped at mip {}: {cur_r} < {prev_r}",
+                lvl.size
+            );
+            prev_r = cur_r;
+        }
     }
 }

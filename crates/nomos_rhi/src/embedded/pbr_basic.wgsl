@@ -343,30 +343,34 @@ fn fs_main( _S19 : pixelInput_0, @builtin(position) clip_pos_1 : vec4<f32>) -> p
     {
         n_3 = n_2;
     }
+    var dndu_0 : vec3<f32> = dpdx(n_3);
+    var dndv_0 : vec3<f32> = dpdy(n_3);
+    var _S22 : f32 = sqrt(clamp(mat_0.roughness_0 * mat_0.roughness_0 + clamp(0.25f * (dot(dndu_0, dndu_0) + dot(dndv_0, dndv_0)), 0.0f, 0.18000000715255737f), 0.0020250000525265932f, 1.0f));
+    mat_0.roughness_0 = _S22;
     var v_2 : vec3<f32> = normalize(g_frame_0.camera_pos_rel_0.xyz - _S19.world_pos_2);
-    var _S22 : vec3<f32> = eval_ggx_light_0(n_3, v_2, normalize(g_frame_0.sun_dir_intensity_0.xyz), mat_0.albedo_0, mat_0.metallic_0, mat_0.roughness_0, g_frame_0.sun_color_0.xyz * vec3<f32>(g_frame_0.sun_dir_intensity_0.w));
-    var _S23 : u32 = min(g_frame_0.light_counts_flags_0.x, u32(16));
+    var _S23 : vec3<f32> = eval_ggx_light_0(n_3, v_2, normalize(g_frame_0.sun_dir_intensity_0.xyz), mat_0.albedo_0, mat_0.metallic_0, _S22, g_frame_0.sun_color_0.xyz * vec3<f32>(g_frame_0.sun_dir_intensity_0.w));
+    var _S24 : u32 = min(g_frame_0.light_counts_flags_0.x, u32(16));
     var i_0 : u32 = u32(0);
-    var direct_0 : vec3<f32> = _S22;
+    var direct_0 : vec3<f32> = _S23;
     loop
     {
-        if((i_0 < _S23))
+        if((i_0 < _S24))
         {
         }
         else
         {
             break;
         }
-        var _S24 : u32 = i_0;
-        var to_l_0 : vec3<f32> = g_frame_0.point_lights_0.data_1[_S24].pos_radius_0.xyz - _S19.world_pos_2;
+        var _S25 : u32 = i_0;
+        var to_l_0 : vec3<f32> = g_frame_0.point_lights_0.data_1[_S25].pos_radius_0.xyz - _S19.world_pos_2;
         var dist_sq_0 : f32 = dot(to_l_0, to_l_0);
-        var _S25 : f32 = max(g_frame_0.point_lights_0.data_1[_S24].pos_radius_0.w, 0.10000000149011612f);
-        if((dist_sq_0 < (_S25 * _S25)))
+        var _S26 : f32 = max(g_frame_0.point_lights_0.data_1[_S25].pos_radius_0.w, 0.10000000149011612f);
+        if((dist_sq_0 < (_S26 * _S26)))
         {
             var dist_0 : f32 = sqrt(max(dist_sq_0, 9.99999997475242708e-07f));
-            var ratio_0 : f32 = dist_0 / _S25;
+            var ratio_0 : f32 = dist_0 / _S26;
             var win_0 : f32 = saturate(1.0f - ratio_0 * ratio_0 * ratio_0 * ratio_0);
-            direct_0 = direct_0 + eval_ggx_light_0(n_3, v_2, to_l_0 / vec3<f32>(dist_0), mat_0.albedo_0, mat_0.metallic_0, mat_0.roughness_0, g_frame_0.point_lights_0.data_1[_S24].color_intensity_0.xyz * vec3<f32>((g_frame_0.point_lights_0.data_1[_S24].color_intensity_0.w * (win_0 * win_0 / (dist_sq_0 + 0.34999999403953552f)))));
+            direct_0 = direct_0 + eval_ggx_light_0(n_3, v_2, to_l_0 / vec3<f32>(dist_0), mat_0.albedo_0, mat_0.metallic_0, mat_0.roughness_0, g_frame_0.point_lights_0.data_1[_S25].color_intensity_0.xyz * vec3<f32>((g_frame_0.point_lights_0.data_1[_S25].color_intensity_0.w * (win_0 * win_0 / (dist_sq_0 + 0.34999999403953552f)))));
         }
         i_0 = i_0 + u32(1);
     }
@@ -384,17 +388,17 @@ fn fs_main( _S19 : pixelInput_0, @builtin(position) clip_pos_1 : vec4<f32>) -> p
     }
     const ground_col_0 : vec3<f32> = vec3<f32>(0.059999998658895493f, 0.054999999701976776f, 0.05000000074505806f);
     var linear_rgb_0 : vec3<f32> = mat_0.emissive_0 + direct_0 + (mix(ground_col_0, sky_col_0, vec3<f32>(sky_mix_0)) * mat_0.albedo_0 * vec3<f32>(g_frame_0.sun_color_0.w) * kd_env_0 + mix(ground_col_0 * vec3<f32>(1.3999999761581421f), sky_col_0 * vec3<f32>(1.7999999523162842f), vec3<f32>(pow(clamp(0.5f * reflect(- v_2, n_3).y + 0.5f, 0.0f, 1.0f), 0.69999998807907104f))) * f_env_0 * vec3<f32>((1.0f - mat_0.roughness_0 * 0.72000002861022949f)) * vec3<f32>((0.44999998807907104f + 0.55000001192092896f * g_frame_0.sun_color_0.w))) * vec3<f32>(mat_0.ao_0);
-    var _S26 : f32 = max(g_frame_0.fog_color_density_0.w, 0.0f);
+    var _S27 : f32 = max(g_frame_0.fog_color_density_0.w, 0.0f);
     var linear_rgb_1 : vec3<f32>;
-    if((_S26 > 0.0f))
+    if((_S27 > 0.0f))
     {
-        linear_rgb_1 = mix(linear_rgb_0, g_frame_0.fog_color_density_0.xyz, vec3<f32>(saturate((1.0f - exp(- length(_S19.world_pos_2 - g_frame_0.camera_pos_rel_0.xyz) * _S26 * (0.55000001192092896f + 0.44999998807907104f * exp(- max(_S19.world_pos_2.y, 0.0f) * 0.14000000059604645f)))) * 0.85000002384185791f)));
+        linear_rgb_1 = mix(linear_rgb_0, g_frame_0.fog_color_density_0.xyz, vec3<f32>(saturate((1.0f - exp(- length(_S19.world_pos_2 - g_frame_0.camera_pos_rel_0.xyz) * _S27 * (0.55000001192092896f + 0.44999998807907104f * exp(- max(_S19.world_pos_2.y, 0.0f) * 0.14000000059604645f)))) * 0.85000002384185791f)));
     }
     else
     {
         linear_rgb_1 = linear_rgb_0;
     }
-    var _S27 : pixelOutput_0 = pixelOutput_0( vec4<f32>(pow(max(aces_filmic_tonemap_0(linear_rgb_1 * vec3<f32>(max(g_frame_0.sky_zenith_exposure_0.w, 0.0099999997764825821f))), vec3<f32>(0.0f)), vec3<f32>(0.45454543828964233f, 0.45454543828964233f, 0.45454543828964233f)), g_draw_0.base_color_0.w) );
-    return _S27;
+    var _S28 : pixelOutput_0 = pixelOutput_0( vec4<f32>(pow(max(aces_filmic_tonemap_0(linear_rgb_1 * vec3<f32>(max(g_frame_0.sky_zenith_exposure_0.w, 0.0099999997764825821f))), vec3<f32>(0.0f)), vec3<f32>(0.45454543828964233f, 0.45454543828964233f, 0.45454543828964233f)), g_draw_0.base_color_0.w) );
+    return _S28;
 }
 

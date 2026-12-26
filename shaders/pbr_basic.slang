@@ -307,6 +307,12 @@ float4 fs_main(VertexOut input) : SV_Target {
         n = normalize(lerp(n, float3(0.0, 1.0, 0.0), puddle * 0.82));
     }
 
+    // Screen-space Geometric + Normal-Map Specular Anti-Aliasing (Kaplanyan/Hill).
+    float3 dndu = ddx(n);
+    float3 dndv = ddy(n);
+    float normal_variance = clamp(0.25 * (dot(dndu, dndu) + dot(dndv, dndv)), 0.0, 0.18);
+    mat.roughness = sqrt(clamp(mat.roughness * mat.roughness + normal_variance, 0.002025, 1.0));
+
     float3 v = normalize(g_frame.camera_pos_rel.xyz - input.world_pos);
     float3 l = normalize(g_frame.sun_dir_intensity.xyz);
     float3 sun_rad = g_frame.sun_color.rgb * g_frame.sun_dir_intensity.w;

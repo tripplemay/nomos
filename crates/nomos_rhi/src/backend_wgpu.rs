@@ -4,7 +4,7 @@ use std::sync::Mutex;
 
 use wgpu::util::DeviceExt;
 
-use crate::material_bank::PbrMaterialBank;
+use crate::material_bank::PbrMaterialBankMipLevel;
 use crate::scene_renderer::{
     RenderedFrame, SceneRenderSnapshot, CLEAR_COLOR_RGBA, UNIT_CUBE_VERTEX_COUNT,
 };
@@ -290,47 +290,6 @@ impl WgpuBackend {
                 usage: wgpu::BufferUsages::UNIFORM,
             });
 
-        let upload_array = |label: &str, bank: &PbrMaterialBank, data: &[u8]| {
-            let tex = self.device.create_texture(&wgpu::TextureDescriptor {
-                label: Some(label),
-                size: wgpu::Extent3d {
-                    width: bank.tex_size,
-                    height: bank.tex_size,
-                    depth_or_array_layers: bank.layer_count,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: wgpu::TextureFormat::Rgba8Unorm,
-                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-                view_formats: &[],
-                texture_binding_view_dimension: Some(wgpu::TextureViewDimension::D2Array),
-            });
-            self.queue.write_texture(
-                wgpu::TexelCopyTextureInfo {
-                    texture: &tex,
-                    mip_level: 0,
-                    origin: wgpu::Origin3d::ZERO,
-                    aspect: wgpu::TextureAspect::All,
-                },
-                data,
-                wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(bank.tex_size * 4),
-                    rows_per_image: Some(bank.tex_size),
-                },
-                wgpu::Extent3d {
-                    width: bank.tex_size,
-                    height: bank.tex_size,
-                    depth_or_array_layers: bank.layer_count,
-                },
-            );
-            tex.create_view(&wgpu::TextureViewDescriptor {
-                dimension: Some(wgpu::TextureViewDimension::D2Array),
-                ..Default::default()
-            })
-        };
-
         let mut bank_guard = self
             .bank_cache
             .lock()
@@ -339,20 +298,66 @@ impl WgpuBackend {
             .as_ref()
             .is_none_or(|b| b.blake3 != snapshot.material_bank.content_blake3)
         {
-            let bank = &snapshot.material_bank;
-            let albedo_view = upload_array("nomos_albedo_array", bank, &bank.albedo_layers_rgba8);
-            let normal_view = upload_array("nomos_normal_array", bank, &bank.normal_layers_rgba8);
-            let orm_view = upload_array("nomos_orm_array", bank, &bank.orm_layers_rgba8);
+            let mips = snapshot.material_bank.build_mip_chains();
+            let mip_count = mips.levels.len() as u32;
+            let base_size = mips.levels[0].size;
+            let upload_array = |label: &str, pick: fn(&PbrMaterialBankMipLevel) -> &[u8]| {
+                let tex = self.device.create_texture(&wgpu::TextureDescriptor {
+                    label: Some(label),
+                    size: wgpu::Extent3d {
+                        width: base_size,
+                        height: base_size,
+                        depth_or_array_layers: mips.layer_count,
+                    },
+                    mip_level_count: mip_count,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: wgpu::TextureFormat::Rgba8Unorm,
+                    usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                    view_formats: &[],
+                    texture_binding_view_dimension: Some(wgpu::TextureViewDimension::D2Array),
+                });
+                for (mip_idx, lvl) in mips.levels.iter().enumerate() {
+                    self.queue.write_texture(
+                        wgpu::TexelCopyTextureInfo {
+                            texture: &tex,
+                            mip_level: mip_idx as u32,
+                            origin: wgpu::Origin3d::ZERO,
+                            aspect: wgpu::TextureAspect::All,
+                        },
+                        pick(lvl),
+                        wgpu::TexelCopyBufferLayout {
+                            offset: 0,
+                            bytes_per_row: Some(lvl.size * 4),
+                            rows_per_image: Some(lvl.size),
+                        },
+                        wgpu::Extent3d {
+                            width: lvl.size,
+                            height: lvl.size,
+                            depth_or_array_layers: mips.layer_count,
+                        },
+                    );
+                }
+                tex.create_view(&wgpu::TextureViewDescriptor {
+                    dimension: Some(wgpu::TextureViewDimension::D2Array),
+                    ..Default::default()
+                })
+            };
+            let albedo_view = upload_array("nomos_albedo_array", |l| &l.albedo_rgba8);
+            let normal_view = upload_array("nomos_normal_array", |l| &l.normal_rgba8);
+            let orm_view = upload_array("nomos_orm_array", |l| &l.orm_rgba8);
             let sampler = self.device.create_sampler(&wgpu::SamplerDescriptor {
                 label: Some("nomos_linear_sampler"),
                 address_mode_u: wgpu::AddressMode::Repeat,
                 address_mode_v: wgpu::AddressMode::Repeat,
                 mag_filter: wgpu::FilterMode::Linear,
                 min_filter: wgpu::FilterMode::Linear,
+                mipmap_filter: wgpu::MipmapFilterMode::Linear,
+                anisotropy_clamp: 16,
                 ..Default::default()
             });
             *bank_guard = Some(CachedWgpuMaterialBank {
-                blake3: bank.content_blake3,
+                blake3: snapshot.material_bank.content_blake3,
                 albedo_view,
                 normal_view,
                 orm_view,

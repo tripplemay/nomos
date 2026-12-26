@@ -574,123 +574,131 @@ struct pixelInput_0
 #line 304
     }
 
-#line 310
+#line 311
+    float3 dndu_0 = dfdx(n_3);
+    float3 dndv_0 = dfdy(n_3);
+
+    float _S24 = sqrt(clamp((&mat_0)->roughness_0 * (&mat_0)->roughness_0 + clamp(0.25f * (dot(dndu_0, dndu_0) + dot(dndv_0, dndv_0)), 0.0f, 0.18000000715255737f), 0.0020250000525265932f, 1.0f));
+
+#line 314
+    (&mat_0)->roughness_0 = _S24;
+
     float3 v_1 = normalize((&kernelContext_3)->g_frame_0->camera_pos_rel_0.xyz - _S20.world_pos_1);
 
 
-    float3 _S24 = eval_ggx_light_0(n_3, v_1, normalize((&kernelContext_3)->g_frame_0->sun_dir_intensity_0.xyz), (&mat_0)->albedo_0, (&mat_0)->metallic_0, (&mat_0)->roughness_0, (&kernelContext_3)->g_frame_0->sun_color_0.xyz * float3((&kernelContext_3)->g_frame_0->sun_dir_intensity_0.w) );
+    float3 _S25 = eval_ggx_light_0(n_3, v_1, normalize((&kernelContext_3)->g_frame_0->sun_dir_intensity_0.xyz), (&mat_0)->albedo_0, (&mat_0)->metallic_0, _S24, (&kernelContext_3)->g_frame_0->sun_color_0.xyz * float3((&kernelContext_3)->g_frame_0->sun_dir_intensity_0.w) );
 
 
-    uint _S25 = min((&kernelContext_3)->g_frame_0->light_counts_flags_0.x, 16U);
+    uint _S26 = min((&kernelContext_3)->g_frame_0->light_counts_flags_0.x, 16U);
 
-#line 316
+#line 322
     uint i_0 = 0U;
 
-#line 316
-    float3 direct_0 = _S24;
+#line 322
+    float3 direct_0 = _S25;
     for(;;)
     {
 
-#line 317
-        if(i_0 < _S25)
+#line 323
+        if(i_0 < _S26)
         {
         }
         else
         {
 
-#line 317
+#line 323
             break;
         }
 
-#line 317
-        PointLightGpu_0 _S26 = (&kernelContext_3)->g_frame_0->point_lights_0[i_0];
+#line 323
+        PointLightGpu_0 _S27 = (&kernelContext_3)->g_frame_0->point_lights_0[i_0];
 
         float3 to_l_0 = (&kernelContext_3)->g_frame_0->point_lights_0[i_0].pos_radius_0.xyz - _S20.world_pos_1;
         float dist_sq_0 = dot(to_l_0, to_l_0);
-        float _S27 = max((&kernelContext_3)->g_frame_0->point_lights_0[i_0].pos_radius_0.w, 0.10000000149011612f);
-        if(dist_sq_0 < (_S27 * _S27))
+        float _S28 = max((&kernelContext_3)->g_frame_0->point_lights_0[i_0].pos_radius_0.w, 0.10000000149011612f);
+        if(dist_sq_0 < (_S28 * _S28))
         {
 
-#line 323
+#line 329
             float dist_0 = sqrt(max(dist_sq_0, 9.99999997475242708e-07f));
-            float ratio_0 = dist_0 / _S27;
+            float ratio_0 = dist_0 / _S28;
 
             float win_0 = saturate(1.0f - ratio_0 * ratio_0 * ratio_0 * ratio_0);
 
-#line 326
-            direct_0 = direct_0 + eval_ggx_light_0(n_3, v_1, to_l_0 / float3(dist_0) , (&mat_0)->albedo_0, (&mat_0)->metallic_0, (&mat_0)->roughness_0, _S26.color_intensity_0.xyz * float3((_S26.color_intensity_0.w * (win_0 * win_0 / (dist_sq_0 + 0.34999999403953552f)))) );
+#line 332
+            direct_0 = direct_0 + eval_ggx_light_0(n_3, v_1, to_l_0 / float3(dist_0) , (&mat_0)->albedo_0, (&mat_0)->metallic_0, (&mat_0)->roughness_0, _S27.color_intensity_0.xyz * float3((_S27.color_intensity_0.w * (win_0 * win_0 / (dist_sq_0 + 0.34999999403953552f)))) );
 
-#line 322
+#line 328
         }
 
-#line 317
+#line 323
         i_0 = i_0 + 1U;
 
-#line 317
+#line 323
     }
 
-#line 343
+#line 349
     float3 f_env_0 = fresnel_schlick_roughness_0(max(dot(n_3, v_1), 9.9999997473787516e-05f), mix(float3(0.039999999105930328f, 0.039999999105930328f, 0.039999999105930328f), (&mat_0)->albedo_0, float3((&mat_0)->metallic_0) ), (&mat_0)->roughness_0);
     float3 kd_env_0 = (float3(1.0f)  - f_env_0) * float3((1.0f - (&mat_0)->metallic_0)) ;
 
     float sky_mix_0 = 0.5f * n_3.y + 0.5f;
 
-#line 346
+#line 352
     float3 sky_col_0;
 
     if(((&kernelContext_3)->g_frame_0->fog_color_density_0.w) > 0.0f)
     {
 
-#line 348
+#line 354
         sky_col_0 = mix((&kernelContext_3)->g_frame_0->sky_horizon_wetness_0.xyz, (&kernelContext_3)->g_frame_0->sky_zenith_exposure_0.xyz, float3(0.64999997615814209f) );
 
-#line 348
+#line 354
     }
     else
     {
 
-#line 348
+#line 354
         sky_col_0 = float3(0.23999999463558197f, 0.31000000238418579f, 0.44999998807907104f);
 
-#line 348
+#line 354
     }
 
     float3 ground_col_0 = float3(0.059999998658895493f, 0.054999999701976776f, 0.05000000074505806f);
 
-#line 359
+#line 365
     float3 linear_rgb_0 = (&mat_0)->emissive_0 + direct_0 + (mix(ground_col_0, sky_col_0, float3(sky_mix_0) ) * (&mat_0)->albedo_0 * float3((&kernelContext_3)->g_frame_0->sun_color_0.w)  * kd_env_0 + mix(ground_col_0 * float3(1.3999999761581421f) , sky_col_0 * float3(1.7999999523162842f) , float3(pow(clamp(0.5f * reflect(- v_1, n_3).y + 0.5f, 0.0f, 1.0f), 0.69999998807907104f)) ) * f_env_0 * float3((1.0f - (&mat_0)->roughness_0 * 0.72000002861022949f))  * float3((0.44999998807907104f + 0.55000001192092896f * (&kernelContext_3)->g_frame_0->sun_color_0.w)) ) * float3((&mat_0)->ao_0) ;
 
 
-    float _S28 = max((&kernelContext_3)->g_frame_0->fog_color_density_0.w, 0.0f);
+    float _S29 = max((&kernelContext_3)->g_frame_0->fog_color_density_0.w, 0.0f);
 
-#line 362
+#line 368
     float3 linear_rgb_1;
-    if(_S28 > 0.0f)
+    if(_S29 > 0.0f)
     {
 
-#line 363
-        linear_rgb_1 = mix(linear_rgb_0, (&kernelContext_3)->g_frame_0->fog_color_density_0.xyz, float3(saturate((1.0f - exp(- length(_S20.world_pos_1 - (&kernelContext_3)->g_frame_0->camera_pos_rel_0.xyz) * _S28 * (0.55000001192092896f + 0.44999998807907104f * exp(- max(_S20.world_pos_1.y, 0.0f) * 0.14000000059604645f)))) * 0.85000002384185791f)) );
+#line 369
+        linear_rgb_1 = mix(linear_rgb_0, (&kernelContext_3)->g_frame_0->fog_color_density_0.xyz, float3(saturate((1.0f - exp(- length(_S20.world_pos_1 - (&kernelContext_3)->g_frame_0->camera_pos_rel_0.xyz) * _S29 * (0.55000001192092896f + 0.44999998807907104f * exp(- max(_S20.world_pos_1.y, 0.0f) * 0.14000000059604645f)))) * 0.85000002384185791f)) );
 
-#line 363
+#line 369
     }
     else
     {
 
-#line 363
+#line 369
         linear_rgb_1 = linear_rgb_0;
 
-#line 363
+#line 369
     }
 
-#line 363
-    pixelOutput_0 _S29 = { float4(pow(max(aces_filmic_tonemap_0(linear_rgb_1 * float3(max((&kernelContext_3)->g_frame_0->sky_zenith_exposure_0.w, 0.0099999997764825821f)) ), float3(0.0f) ), float3(0.45454543828964233f, 0.45454543828964233f, 0.45454543828964233f)), g_draw_1->base_color_0.w) };
+#line 369
+    pixelOutput_0 _S30 = { float4(pow(max(aces_filmic_tonemap_0(linear_rgb_1 * float3(max((&kernelContext_3)->g_frame_0->sky_zenith_exposure_0.w, 0.0099999997764825821f)) ), float3(0.0f) ), float3(0.45454543828964233f, 0.45454543828964233f, 0.45454543828964233f)), g_draw_1->base_color_0.w) };
 
-#line 373
-    return _S29;
+#line 379
+    return _S30;
 }
 
 
-#line 373
+#line 379
 struct vs_main_Result_0
 {
     float4 clip_pos_1 [[position]];
@@ -742,41 +750,41 @@ struct VertexOut_0
     VertexData_natural_0 v_2 = g_vertices_2[vid_0];
 
 #line 181
-    float4 _S30 = float4(v_2.pos_u_0) ;
-    float4 world_p_0 = (((float4(_S30.xyz, 1.0f)) * (matrix<float,int(4),int(4)> (g_draw_2->model_0.data_0[int(0)][int(0)], g_draw_2->model_0.data_0[int(1)][int(0)], g_draw_2->model_0.data_0[int(2)][int(0)], g_draw_2->model_0.data_0[int(3)][int(0)], g_draw_2->model_0.data_0[int(0)][int(1)], g_draw_2->model_0.data_0[int(1)][int(1)], g_draw_2->model_0.data_0[int(2)][int(1)], g_draw_2->model_0.data_0[int(3)][int(1)], g_draw_2->model_0.data_0[int(0)][int(2)], g_draw_2->model_0.data_0[int(1)][int(2)], g_draw_2->model_0.data_0[int(2)][int(2)], g_draw_2->model_0.data_0[int(3)][int(2)], g_draw_2->model_0.data_0[int(0)][int(3)], g_draw_2->model_0.data_0[int(1)][int(3)], g_draw_2->model_0.data_0[int(2)][int(3)], g_draw_2->model_0.data_0[int(3)][int(3)]))));
+    float4 _S31 = float4(v_2.pos_u_0) ;
+    float4 world_p_0 = (((float4(_S31.xyz, 1.0f)) * (matrix<float,int(4),int(4)> (g_draw_2->model_0.data_0[int(0)][int(0)], g_draw_2->model_0.data_0[int(1)][int(0)], g_draw_2->model_0.data_0[int(2)][int(0)], g_draw_2->model_0.data_0[int(3)][int(0)], g_draw_2->model_0.data_0[int(0)][int(1)], g_draw_2->model_0.data_0[int(1)][int(1)], g_draw_2->model_0.data_0[int(2)][int(1)], g_draw_2->model_0.data_0[int(3)][int(1)], g_draw_2->model_0.data_0[int(0)][int(2)], g_draw_2->model_0.data_0[int(1)][int(2)], g_draw_2->model_0.data_0[int(2)][int(2)], g_draw_2->model_0.data_0[int(3)][int(2)], g_draw_2->model_0.data_0[int(0)][int(3)], g_draw_2->model_0.data_0[int(1)][int(3)], g_draw_2->model_0.data_0[int(2)][int(3)], g_draw_2->model_0.data_0[int(3)][int(3)]))));
 
 #line 182
-    float4 _S31 = float4(v_2.norm_v_0) ;
+    float4 _S32 = float4(v_2.norm_v_0) ;
 
 
-    float3 _S32 = _S31.xyz;
+    float3 _S33 = _S32.xyz;
 
 #line 183
-    float2 uv_scale_0 = compute_box_uv_scale_0(matrix<float,int(4),int(4)> (g_draw_2->model_0.data_0[int(0)][int(0)], g_draw_2->model_0.data_0[int(1)][int(0)], g_draw_2->model_0.data_0[int(2)][int(0)], g_draw_2->model_0.data_0[int(3)][int(0)], g_draw_2->model_0.data_0[int(0)][int(1)], g_draw_2->model_0.data_0[int(1)][int(1)], g_draw_2->model_0.data_0[int(2)][int(1)], g_draw_2->model_0.data_0[int(3)][int(1)], g_draw_2->model_0.data_0[int(0)][int(2)], g_draw_2->model_0.data_0[int(1)][int(2)], g_draw_2->model_0.data_0[int(2)][int(2)], g_draw_2->model_0.data_0[int(3)][int(2)], g_draw_2->model_0.data_0[int(0)][int(3)], g_draw_2->model_0.data_0[int(1)][int(3)], g_draw_2->model_0.data_0[int(2)][int(3)], g_draw_2->model_0.data_0[int(3)][int(3)]), _S32, g_draw_2->metallic_roughness_mat_id_0.z, g_draw_2->metallic_roughness_mat_id_0.w);
+    float2 uv_scale_0 = compute_box_uv_scale_0(matrix<float,int(4),int(4)> (g_draw_2->model_0.data_0[int(0)][int(0)], g_draw_2->model_0.data_0[int(1)][int(0)], g_draw_2->model_0.data_0[int(2)][int(0)], g_draw_2->model_0.data_0[int(3)][int(0)], g_draw_2->model_0.data_0[int(0)][int(1)], g_draw_2->model_0.data_0[int(1)][int(1)], g_draw_2->model_0.data_0[int(2)][int(1)], g_draw_2->model_0.data_0[int(3)][int(1)], g_draw_2->model_0.data_0[int(0)][int(2)], g_draw_2->model_0.data_0[int(1)][int(2)], g_draw_2->model_0.data_0[int(2)][int(2)], g_draw_2->model_0.data_0[int(3)][int(2)], g_draw_2->model_0.data_0[int(0)][int(3)], g_draw_2->model_0.data_0[int(1)][int(3)], g_draw_2->model_0.data_0[int(2)][int(3)], g_draw_2->model_0.data_0[int(3)][int(3)]), _S33, g_draw_2->metallic_roughness_mat_id_0.z, g_draw_2->metallic_roughness_mat_id_0.w);
 
 #line 190
     thread VertexOut_0 out_v_0;
     (&out_v_0)->clip_pos_2 = (((world_p_0) * (matrix<float,int(4),int(4)> (g_frame_2->view_proj_0.data_0[int(0)][int(0)], g_frame_2->view_proj_0.data_0[int(1)][int(0)], g_frame_2->view_proj_0.data_0[int(2)][int(0)], g_frame_2->view_proj_0.data_0[int(3)][int(0)], g_frame_2->view_proj_0.data_0[int(0)][int(1)], g_frame_2->view_proj_0.data_0[int(1)][int(1)], g_frame_2->view_proj_0.data_0[int(2)][int(1)], g_frame_2->view_proj_0.data_0[int(3)][int(1)], g_frame_2->view_proj_0.data_0[int(0)][int(2)], g_frame_2->view_proj_0.data_0[int(1)][int(2)], g_frame_2->view_proj_0.data_0[int(2)][int(2)], g_frame_2->view_proj_0.data_0[int(3)][int(2)], g_frame_2->view_proj_0.data_0[int(0)][int(3)], g_frame_2->view_proj_0.data_0[int(1)][int(3)], g_frame_2->view_proj_0.data_0[int(2)][int(3)], g_frame_2->view_proj_0.data_0[int(3)][int(3)]))));
     (&out_v_0)->world_pos_3 = world_p_0.xyz;
-    (&out_v_0)->world_normal_2 = transform_normal_cofactor_0(matrix<float,int(4),int(4)> (g_draw_2->model_0.data_0[int(0)][int(0)], g_draw_2->model_0.data_0[int(1)][int(0)], g_draw_2->model_0.data_0[int(2)][int(0)], g_draw_2->model_0.data_0[int(3)][int(0)], g_draw_2->model_0.data_0[int(0)][int(1)], g_draw_2->model_0.data_0[int(1)][int(1)], g_draw_2->model_0.data_0[int(2)][int(1)], g_draw_2->model_0.data_0[int(3)][int(1)], g_draw_2->model_0.data_0[int(0)][int(2)], g_draw_2->model_0.data_0[int(1)][int(2)], g_draw_2->model_0.data_0[int(2)][int(2)], g_draw_2->model_0.data_0[int(3)][int(2)], g_draw_2->model_0.data_0[int(0)][int(3)], g_draw_2->model_0.data_0[int(1)][int(3)], g_draw_2->model_0.data_0[int(2)][int(3)], g_draw_2->model_0.data_0[int(3)][int(3)]), _S32);
-    (&out_v_0)->uv_6 = float2(_S30.w, _S31.w) * uv_scale_0;
+    (&out_v_0)->world_normal_2 = transform_normal_cofactor_0(matrix<float,int(4),int(4)> (g_draw_2->model_0.data_0[int(0)][int(0)], g_draw_2->model_0.data_0[int(1)][int(0)], g_draw_2->model_0.data_0[int(2)][int(0)], g_draw_2->model_0.data_0[int(3)][int(0)], g_draw_2->model_0.data_0[int(0)][int(1)], g_draw_2->model_0.data_0[int(1)][int(1)], g_draw_2->model_0.data_0[int(2)][int(1)], g_draw_2->model_0.data_0[int(3)][int(1)], g_draw_2->model_0.data_0[int(0)][int(2)], g_draw_2->model_0.data_0[int(1)][int(2)], g_draw_2->model_0.data_0[int(2)][int(2)], g_draw_2->model_0.data_0[int(3)][int(2)], g_draw_2->model_0.data_0[int(0)][int(3)], g_draw_2->model_0.data_0[int(1)][int(3)], g_draw_2->model_0.data_0[int(2)][int(3)], g_draw_2->model_0.data_0[int(3)][int(3)]), _S33);
+    (&out_v_0)->uv_6 = float2(_S31.w, _S32.w) * uv_scale_0;
 
 #line 194
-    thread vs_main_Result_0 _S33;
+    thread vs_main_Result_0 _S34;
 
 #line 194
-    (&_S33)->clip_pos_1 = out_v_0.clip_pos_2;
+    (&_S34)->clip_pos_1 = out_v_0.clip_pos_2;
 
 #line 194
-    (&_S33)->world_pos_2 = out_v_0.world_pos_3;
+    (&_S34)->world_pos_2 = out_v_0.world_pos_3;
 
 #line 194
-    (&_S33)->world_normal_1 = out_v_0.world_normal_2;
+    (&_S34)->world_normal_1 = out_v_0.world_normal_2;
 
 #line 194
-    (&_S33)->uv_5 = out_v_0.uv_6;
+    (&_S34)->uv_5 = out_v_0.uv_6;
 
 #line 194
-    return _S33;
+    return _S34;
 }
 

@@ -19,11 +19,11 @@ use objc2_metal::{
     MTLDevice, MTLLibrary, MTLLoadAction, MTLOrigin, MTLPixelFormat, MTLPrimitiveType, MTLRegion,
     MTLRenderCommandEncoder, MTLRenderPassDescriptor, MTLRenderPipelineDescriptor,
     MTLResourceOptions, MTLSamplerAddressMode, MTLSamplerDescriptor, MTLSamplerMinMagFilter,
-    MTLSize, MTLStorageMode, MTLStoreAction, MTLTexture, MTLTextureDescriptor, MTLTextureType,
-    MTLTextureUsage, MTLWinding,
+    MTLSamplerMipFilter, MTLSize, MTLStorageMode, MTLStoreAction, MTLTexture,
+    MTLTextureDescriptor, MTLTextureType, MTLTextureUsage, MTLWinding,
 };
 
-use crate::material_bank::PbrMaterialBank;
+use crate::material_bank::{PbrMaterialBankMipChain, PbrMaterialBankMipLevel};
 use crate::scene_renderer::{
     DrawUniforms, RenderedFrame, SceneRenderSnapshot, CLEAR_COLOR_RGBA, UNIT_CUBE_VERTEX_COUNT,
 };
@@ -166,6 +166,8 @@ impl MetalBackend {
             let sampler_desc = MTLSamplerDescriptor::new();
             sampler_desc.setMinFilter(MTLSamplerMinMagFilter::Linear);
             sampler_desc.setMagFilter(MTLSamplerMinMagFilter::Linear);
+            sampler_desc.setMipFilter(MTLSamplerMipFilter::Linear);
+            sampler_desc.setMaxAnisotropy(16);
             sampler_desc.setSAddressMode(MTLSamplerAddressMode::Repeat);
             sampler_desc.setTAddressMode(MTLSamplerAddressMode::Repeat);
             let sampler = self
@@ -214,16 +216,20 @@ impl MetalBackend {
         }
         .ok_or_else(|| RhiError::Backend("failed creating Metal frame buffer".to_owned()))?;
 
-        // Upload/cache 16-layer OpenPBR Texture2DArray bank (`[[texture(0..2)]]`).
-        let upload_array = |bank: &PbrMaterialBank, data: &[u8]| -> Result<Retained<ProtocolObject<dyn MTLTexture>>, RhiError> {
+        // Upload/cache 16-layer OpenPBR Texture2DArray bank with full Toksvig mipmaps (`[[texture(0..2)]]`).
+        let upload_array = |mips: &PbrMaterialBankMipChain,
+                            pick: fn(&PbrMaterialBankMipLevel) -> &[u8]|
+         -> Result<Retained<ProtocolObject<dyn MTLTexture>>, RhiError> {
+            let base_sz = mips.levels[0].size as usize;
             let desc = MTLTextureDescriptor::new();
             desc.setTextureType(MTLTextureType::Type2DArray);
             desc.setPixelFormat(MTLPixelFormat::RGBA8Unorm);
-            // SAFETY: dimensions and layer count are strictly positive.
+            // SAFETY: dimensions, mip count, and layer count are strictly positive.
             unsafe {
-                desc.setWidth(bank.tex_size as usize);
-                desc.setHeight(bank.tex_size as usize);
-                desc.setArrayLength(bank.layer_count as usize);
+                desc.setWidth(base_sz);
+                desc.setHeight(base_sz);
+                desc.setMipmapLevelCount(mips.levels.len());
+                desc.setArrayLength(mips.layer_count as usize);
             }
             desc.setStorageMode(MTLStorageMode::Shared);
             desc.setUsage(MTLTextureUsage::ShaderRead);
@@ -231,22 +237,25 @@ impl MetalBackend {
                 .device
                 .newTextureWithDescriptor(&desc)
                 .ok_or_else(|| RhiError::Backend("failed creating Metal 2DArray texture".to_owned()))?;
-            let sz = bank.tex_size as usize;
-            let bpr = sz * 4;
-            let bpi = bpr * sz;
-            let region = MTLRegion {
-                origin: MTLOrigin { x: 0, y: 0, z: 0 },
-                size: MTLSize { width: sz, height: sz, depth: 1 },
-            };
-            for slice in 0..(bank.layer_count as usize) {
-                let slice_bytes = &data[slice * bpi..(slice + 1) * bpi];
-                // SAFETY: `slice_bytes` holds exactly `sz * sz * 4` RGBA8 bytes for layer `slice`.
-                unsafe {
-                    let ptr = NonNull::new(slice_bytes.as_ptr().cast_mut().cast::<c_void>())
-                        .ok_or_else(|| RhiError::Backend("null texture array slice ptr".to_owned()))?;
-                    tex.replaceRegion_mipmapLevel_slice_withBytes_bytesPerRow_bytesPerImage(
-                        region, 0, slice, ptr, bpr, bpi,
-                    );
+            for (mip_idx, lvl) in mips.levels.iter().enumerate() {
+                let sz = lvl.size as usize;
+                let bpr = sz * 4;
+                let bpi = bpr * sz;
+                let data = pick(lvl);
+                let region = MTLRegion {
+                    origin: MTLOrigin { x: 0, y: 0, z: 0 },
+                    size: MTLSize { width: sz, height: sz, depth: 1 },
+                };
+                for slice in 0..(mips.layer_count as usize) {
+                    let slice_bytes = &data[slice * bpi..(slice + 1) * bpi];
+                    // SAFETY: `slice_bytes` holds exactly `sz * sz * 4` RGBA8 bytes for `(mip_idx, slice)`.
+                    unsafe {
+                        let ptr = NonNull::new(slice_bytes.as_ptr().cast_mut().cast::<c_void>())
+                            .ok_or_else(|| RhiError::Backend("null texture array slice ptr".to_owned()))?;
+                        tex.replaceRegion_mipmapLevel_slice_withBytes_bytesPerRow_bytesPerImage(
+                            region, mip_idx, slice, ptr, bpr, bpi,
+                        );
+                    }
                 }
             }
             Ok(tex)
@@ -260,12 +269,12 @@ impl MetalBackend {
             .as_ref()
             .is_none_or(|b| b.blake3 != snapshot.material_bank.content_blake3)
         {
-            let bank = &snapshot.material_bank;
+            let mips = snapshot.material_bank.build_mip_chains();
             *bank_guard = Some(CachedMetalMaterialBank {
-                blake3: bank.content_blake3,
-                albedo: upload_array(bank, &bank.albedo_layers_rgba8)?,
-                normal: upload_array(bank, &bank.normal_layers_rgba8)?,
-                orm: upload_array(bank, &bank.orm_layers_rgba8)?,
+                blake3: snapshot.material_bank.content_blake3,
+                albedo: upload_array(&mips, |l| &l.albedo_rgba8)?,
+                normal: upload_array(&mips, |l| &l.normal_rgba8)?,
+                orm: upload_array(&mips, |l| &l.orm_rgba8)?,
             });
         }
         let bank_cached = bank_guard.as_ref().expect("Metal material bank cached");

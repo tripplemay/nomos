@@ -957,18 +957,49 @@ class NomosWebGpuRuntime {
     });
     device.queue.writeBuffer(this.vertexBuf, 0, buildUnitCubeVerticesF32());
 
+    const mipLevelCount = Math.floor(Math.log2(Math.max(atlas.width, atlas.height, 1))) + 1;
     const albedoTex = device.createTexture({
       label: "g_albedo_array_ktx2",
       size: { width: atlas.width, height: atlas.height, depthOrArrayLayers: 1 },
+      mipLevelCount,
       format: "rgba8unorm",
       usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
     });
-    device.queue.writeTexture(
-      { texture: albedoTex },
-      atlas.rgba,
-      { bytesPerRow: atlas.width * 4, rowsPerImage: atlas.height },
-      { width: atlas.width, height: atlas.height, depthOrArrayLayers: 1 }
-    );
+    let curW = atlas.width;
+    let curH = atlas.height;
+    let curRgba = atlas.rgba;
+    for (let mip = 0; mip < mipLevelCount; mip++) {
+      device.queue.writeTexture(
+        { texture: albedoTex, mipLevel: mip },
+        curRgba,
+        { bytesPerRow: curW * 4, rowsPerImage: curH },
+        { width: curW, height: curH, depthOrArrayLayers: 1 }
+      );
+      if (mip + 1 < mipLevelCount) {
+        const nextW = Math.max(1, curW >> 1);
+        const nextH = Math.max(1, curH >> 1);
+        const nextRgba = new Uint8Array(nextW * nextH * 4);
+        for (let y = 0; y < nextH; y++) {
+          const sy0 = Math.min(y * 2, curH - 1);
+          const sy1 = Math.min(y * 2 + 1, curH - 1);
+          for (let x = 0; x < nextW; x++) {
+            const sx0 = Math.min(x * 2, curW - 1);
+            const sx1 = Math.min(x * 2 + 1, curW - 1);
+            const i00 = (sy0 * curW + sx0) * 4;
+            const i10 = (sy0 * curW + sx1) * 4;
+            const i01 = (sy1 * curW + sx0) * 4;
+            const i11 = (sy1 * curW + sx1) * 4;
+            const dst = (y * nextW + x) * 4;
+            for (let c = 0; c < 4; c++) {
+              nextRgba[dst + c] = (curRgba[i00 + c] + curRgba[i10 + c] + curRgba[i01 + c] + curRgba[i11 + c] + 2) >> 2;
+            }
+          }
+        }
+        curW = nextW;
+        curH = nextH;
+        curRgba = nextRgba;
+      }
+    }
     const makeFlat1x1 = (label, rgba) => {
       const t = device.createTexture({
         label,
@@ -990,6 +1021,8 @@ class NomosWebGpuRuntime {
       label: "g_linear_sampler",
       magFilter: "linear",
       minFilter: "linear",
+      mipmapFilter: "linear",
+      maxAnisotropy: 16,
       addressModeU: "repeat",
       addressModeV: "repeat",
     });
