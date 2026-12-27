@@ -95,6 +95,9 @@ def _clean_degenerate_tris(obj: bpy.types.Object) -> None:
     bmesh.ops.recalc_face_normals(bm, faces=bm.faces[:])
     bm.to_mesh(obj.data)
     bm.free()
+    if obj.data.color_attributes:
+        obj.data.color_attributes.active_color_index = 0
+        obj.data.color_attributes.render_color_index = 0
     obj.data.update()
     for p in obj.data.polygons:
         p.use_smooth = True
@@ -116,6 +119,8 @@ def _wire_pbr_textures(
     max_dim: int = 1024,
     double_sided: bool = False,
     alpha_cutoff: float = 0.0,
+    zero_metallic: bool = False,
+    normal_strength: float = 1.0,
 ) -> None:
     mat.use_nodes = True
     nt = mat.node_tree
@@ -147,7 +152,10 @@ def _wire_pbr_textures(
     sep = nt.nodes.new("ShaderNodeSeparateColor")
     nt.links.new(tex_arm.outputs["Color"], sep.inputs["Color"])
     nt.links.new(sep.outputs["Green"], bsdf.inputs["Roughness"])
-    nt.links.new(sep.outputs["Blue"], bsdf.inputs["Metallic"])
+    if zero_metallic:
+        bsdf.inputs["Metallic"].default_value = 0.0
+    else:
+        nt.links.new(sep.outputs["Blue"], bsdf.inputs["Metallic"])
 
     # Explicit glTF occlusion socket so Khronos exporter emits occlusionTexture sharing ARM.
     gltf_grp = bpy.data.node_groups.new(f"glTF Material Output_{mat.name}", "ShaderNodeTree")
@@ -164,7 +172,7 @@ def _wire_pbr_textures(
     img_n.pack()
     tex_n.image = img_n
     nmap = nt.nodes.new("ShaderNodeNormalMap")
-    nmap.inputs["Strength"].default_value = 1.0
+    nmap.inputs["Strength"].default_value = normal_strength
     nt.links.new(tex_n.outputs["Color"], nmap.inputs["Color"])
     nt.links.new(nmap.outputs["Normal"], bsdf.inputs["Normal"])
 
@@ -358,8 +366,35 @@ def _build_weathered_granite_maps(dst_dir: Path, size: int = 1280) -> tuple[Path
     return diff_p, arm_p, nor_p
 
 
-def _bake_bvh_vertex_colors(obj: bpy.types.Object, ray_count: int = 16, ray_dist: float = 0.75) -> None:
-    """Bakes whole-mesh BVH ambient occlusion (R), curvature edge wear (G), and moisture (B)."""
+def _apply_box_project_uvs(obj: bpy.types.Object, tiles_per_meter: float = 1.35) -> None:
+    """Assigns uniform-scale triplanar box-projection UVs in local meters."""
+    bm = bmesh.new()
+    bm.from_mesh(obj.data)
+    bm.faces.ensure_lookup_table()
+    bm.normal_update()
+    uv_layer = bm.loops.layers.uv.verify()
+    for f in bm.faces:
+        n = f.normal
+        ax, ay, az = abs(n.x), abs(n.y), abs(n.z)
+        for loop in f.loops:
+            p = loop.vert.co
+            if az >= ax and az >= ay:
+                u, v = p.x * tiles_per_meter, p.y * tiles_per_meter
+            elif ax >= ay:
+                u, v = p.y * tiles_per_meter, p.z * tiles_per_meter
+            else:
+                u, v = p.x * tiles_per_meter, p.z * tiles_per_meter
+            loop[uv_layer].uv = (u, v)
+    bm.to_mesh(obj.data)
+    bm.free()
+    if obj.data.color_attributes:
+        obj.data.color_attributes.active_color_index = 0
+        obj.data.color_attributes.render_color_index = 0
+    obj.data.update()
+
+
+def _bake_bvh_vertex_colors(obj: bpy.types.Object, ray_count: int = 24, ray_dist: float = 0.55) -> None:
+    """Bakes whole-mesh BVH ambient occlusion (R), convex ridge wear (G), and basal moisture (B)."""
     import math
     from mathutils.bvhtree import BVHTree
 
@@ -371,13 +406,24 @@ def _bake_bvh_vertex_colors(obj: bpy.types.Object, ray_count: int = 16, ray_dist
         phi = golden * i
         hemi_dirs.append(Vector((math.cos(phi) * r, math.sin(phi) * r, z)).normalized())
 
+    # Remove any preexisting vertex color attributes (POINT or CORNER) so our baked layer exports as COLOR_0.
+    while obj.data.color_attributes:
+        obj.data.color_attributes.remove(obj.data.color_attributes[0])
     bm = bmesh.new()
     bm.from_mesh(obj.data)
     bm.verts.ensure_lookup_table()
     bm.normal_update()
+    for existing in list(bm.loops.layers.color):
+        bm.loops.layers.color.remove(existing)
+    for existing in list(bm.loops.layers.float_color):
+        bm.loops.layers.float_color.remove(existing)
     bvh = BVHTree.FromBMesh(bm, epsilon=1e-5)
-    color_layer = bm.loops.layers.color.new("Col")
+    # Use float_color (linear space) so Khronos glTF exporter does not apply sRGB-to-linear gamma crushing.
+    color_layer = bm.loops.layers.float_color.new("Col")
 
+    ao_vals = []
+    wear_vals = []
+    moist_vals = []
     for v in bm.verts:
         n = v.normal.normalized() if v.normal.length > 1e-6 else Vector((0.0, 0.0, 1.0))
         up = Vector((0.0, 0.0, 1.0)) if abs(n.z) < 0.9 else Vector((1.0, 0.0, 0.0))
@@ -390,27 +436,43 @@ def _bake_bvh_vertex_colors(obj: bpy.types.Object, ray_count: int = 16, ray_dist
             hit = bvh.ray_cast(origin, wd, ray_dist)
             if hit[0] is not None:
                 hits += 1
-        ao = max(0.28, 1.0 - (hits / float(ray_count)) * 0.85)
-        # Subtle ground contact occlusion
+        ao = max(0.18, 1.0 - (hits / float(ray_count)) * 0.92)
         if v.co.z < 0.14:
-            ao *= 0.62 + 0.38 * max(0.0, v.co.z / 0.14)
+            ao *= 0.58 + 0.42 * max(0.0, v.co.z / 0.14)
 
-        max_ang = 0.0
-        for e in v.link_edges:
-            if len(e.link_faces) == 2:
-                ang = e.calc_face_angle(0.0)
-                if ang > max_ang:
-                    max_ang = ang
-        wear = max(0.0, min(1.0, (max_ang - 0.55) / 1.05)) * 0.68
-        moist = max(0.0, min(1.0, 1.0 - max(0.0, v.co.z) / 0.68))
+        # Strictly convex ridge curvature: protruding edges > 0, cavities clamped to 0.
+        nbs = [e.other_vert(v).co for e in v.link_edges]
+        if nbs:
+            avg_nb = sum(nbs, Vector((0.0, 0.0, 0.0))) / float(len(nbs))
+            convex = n.dot(v.co - avg_nb)
+        else:
+            convex = 0.0
+        wear = max(0.0, min(1.0, (convex - 0.001) / 0.009))
+
+        moist = max(0.0, min(1.0, 1.0 - max(0.0, v.co.z) / 0.55))
         moist = moist * moist * (3.0 - 2.0 * moist)
 
+        ao_vals.append(ao)
+        wear_vals.append(wear)
+        moist_vals.append(moist)
         rgba = (ao, wear, moist, 1.0)
         for loop in v.link_loops:
             loop[color_layer] = rgba
 
+    if ao_vals:
+        n_v = float(len(ao_vals))
+        print(
+            f"  [bvh-vc] verts={len(ao_vals)} "
+            f"AO=[{min(ao_vals):.2f},{sum(ao_vals)/n_v:.2f},{max(ao_vals):.2f}] "
+            f"Wear=[{min(wear_vals):.2f},{sum(wear_vals)/n_v:.2f},{max(wear_vals):.2f}] "
+            f"Moist=[{min(moist_vals):.2f},{sum(moist_vals)/n_v:.2f},{max(moist_vals):.2f}]"
+        )
+
     bm.to_mesh(obj.data)
     bm.free()
+    if obj.data.color_attributes:
+        obj.data.color_attributes.active_color_index = 0
+        obj.data.color_attributes.render_color_index = 0
     obj.data.update()
 
 
@@ -425,6 +487,7 @@ def _export_glb_with_vc(filename: str, jpeg_quality: int = 86) -> None:
         export_texcoords=True,
         export_normals=True,
         export_vertex_color="ACTIVE",
+        export_all_vertex_colors=False,
         export_materials="EXPORT",
         export_image_format="JPEG",
         export_jpeg_quality=jpeg_quality,
@@ -484,29 +547,31 @@ def ingest_ai_lion(lion_glb: Path) -> None:
     _decimate_obj(obj, 28000)
     _clean_degenerate_tris(obj)
     _ground_and_center([obj], target_height=1.52, sink_z=0.01)
-    _bake_bvh_vertex_colors(obj, ray_count=16, ray_dist=0.75)
+    _bake_bvh_vertex_colors(obj, ray_count=24, ray_dist=0.55)
 
     has_embedded_tex = any(
         (m and m.use_nodes and any(n.type == "TEX_IMAGE" and n.image is not None for n in m.node_tree.nodes))
         for m in obj.data.materials
     )
     if not has_embedded_tex:
-        print("  [lion] shape-only Hunyuan3D-2mini GLB -> BVH AO + Smart UV + 1280px carved granite PBR")
-        bpy.ops.object.select_all(action="DESELECT")
-        obj.select_set(True)
-        bpy.context.view_layer.objects.active = obj
-        bpy.ops.object.mode_set(mode="EDIT")
-        bpy.ops.mesh.select_all(action="SELECT")
-        bpy.ops.uv.smart_project(angle_limit=1.15, island_margin=0.02)
-        bpy.ops.object.mode_set(mode="OBJECT")
-        # Prefer pre-generated 1280px granite maps from system python3 if Blender lacks PIL.
-        diff_p = RAW_DIR / "_granite_diff_1280.jpg"
-        arm_p = RAW_DIR / "_granite_arm_1280.jpg"
-        nor_p = RAW_DIR / "_granite_nor_1280.jpg"
+        print("  [lion] shape-only Hunyuan3D-2mini GLB -> BVH AO/convex wear + Box UVs + Poly Haven rock_01 granite PBR")
+        _apply_box_project_uvs(obj, tiles_per_meter=1.35)
+        ph_dir = RAW_DIR / "polyhaven_granite"
+        diff_p = ph_dir / "rock_01_diff_prep_1k.jpg"
+        arm_p = ph_dir / "rock_01_arm_prep_1k.jpg"
+        nor_p = ph_dir / "rock_01_nor_prep_1k.jpg"
         if not (diff_p.exists() and arm_p.exists() and nor_p.exists()):
-            diff_p, arm_p, nor_p = _build_weathered_granite_maps(RAW_DIR, 1280)
+            raise RuntimeError(f"Missing preprocessed Poly Haven rock_01 maps in {ph_dir}")
         mat = bpy.data.materials.new("ai_song_guardian_lion_granite_mat")
-        _wire_pbr_textures(mat, diff_p, arm_p, nor_p, double_sided=False)
+        _wire_pbr_textures(
+            mat,
+            diff_p,
+            arm_p,
+            nor_p,
+            double_sided=False,
+            zero_metallic=True,
+            normal_strength=0.85,
+        )
         obj.data.materials.clear()
         obj.data.materials.append(mat)
     else:

@@ -337,7 +337,7 @@ HitSurface unpack_triangle_hit(
     float3 n = perturb_normal_from_map(smooth_n, wp0, wp1, wp2, uv0, uv1, uv2, tn);
 
     float4 vcolor = v0.color_ao * w0 + v1.color_ao * w1 + v2.color_ao * w2;
-    float baked_ao = saturate(lerp(use_asset_tex ? 0.45 : 0.32, 1.0, vcolor.r));
+    float baked_ao = saturate(lerp(use_asset_tex ? 0.20 : 0.32, 1.0, vcolor.r));
     float edge_wear = saturate(vcolor.g);
     float moisture = saturate(vcolor.b);
     float wetness = saturate(frame.sky_horizon_wetness.w);
@@ -349,7 +349,23 @@ HitSurface unpack_triangle_hit(
     float metallic = use_asset_tex
         ? saturate(inst.metallic_roughness_mat_id.x * orm.b)
         : saturate(lerp(inst.metallic_roughness_mat_id.x, orm.b, tex_weight * 0.55));
-    if (!use_asset_tex && layer != 11u) {
+    if (use_asset_tex) {
+        if (edge_wear > 0.01) {
+            base_albedo *= (1.0 + edge_wear * 0.24);
+            roughness = clamp(roughness + edge_wear * 0.06, 0.06, 0.98);
+        }
+        if (moisture > 0.01) {
+            base_albedo = lerp(base_albedo, base_albedo * float3(0.54, 0.62, 0.50), moisture * (0.28 + 0.34 * wetness));
+        }
+        if (wetness > 0.1) {
+            float up_wet = smoothstep(0.25, 0.90, n.y) * wetness * 0.42;
+            base_albedo *= lerp(1.0, 0.66, up_wet);
+            float is_porous = smoothstep(0.58, 0.80, roughness);
+            float wet_floor = lerp(0.24, 0.68, is_porous);
+            float wet_target = max(wet_floor, roughness * lerp(0.68, 0.86, is_porous));
+            roughness = lerp(roughness, wet_target, up_wet);
+        }
+    } else if (layer != 11u) {
         if (edge_wear > 0.01) {
             base_albedo *= (1.0 + edge_wear * 0.16);
             roughness = max(0.12, roughness - edge_wear * 0.14);
@@ -370,27 +386,29 @@ HitSurface unpack_triangle_hit(
         }
     }
 
-    float macro_pool = 0.5 + 0.5 * sin(uv.x * 1.15 + sin(uv.y * 0.93) * 1.3)
-                                 * cos(uv.y * 1.27 - cos(uv.x * 0.89) * 1.1);
-    float puddle = saturate(orm.a * tex_weight * wetness * (0.45 + 0.95 * smoothstep(0.28, 0.72, macro_pool)))
-                 * smoothstep(0.55, 0.85, n.y);
-    if (puddle > 0.01) {
-        base_albedo *= lerp(1.0, 0.52, puddle);
-        roughness = lerp(roughness, 0.065, puddle);
-        float3 puddle_n = float3(0.0, 1.0, 0.0);
-        if (puddle > 0.12 && wetness > 0.2) {
-            float3 hp = ray_origin + ray_dir * hit_t;
-            float t_anim = float(frame.light_counts_flags.w) * 0.16;
-            float2 p_cell = hp.xz * 1.35;
-            float r0 = frac(sin(dot(floor(p_cell), float2(127.1, 311.7))) * 43758.5453);
-            float2 local = frac(p_cell) - (0.3 + 0.4 * float2(r0, frac(r0 * 17.3)));
-            float d = length(local);
-            float phase = frac(t_anim * 0.18 + r0 * 6.283);
-            float ring = sin((d - phase * 0.55) * 38.0) * exp(-abs(d - phase * 0.55) * 14.0) * (1.0 - phase);
-            float2 dir2 = (d > 1e-4) ? (local / d) : float2(0.0, 0.0);
-            puddle_n = normalize(float3(dir2.x * ring * 0.055, 1.0, dir2.y * ring * 0.055));
+    if (!use_asset_tex) {
+        float macro_pool = 0.5 + 0.5 * sin(uv.x * 1.15 + sin(uv.y * 0.93) * 1.3)
+                                     * cos(uv.y * 1.27 - cos(uv.x * 0.89) * 1.1);
+        float puddle = saturate(orm.a * tex_weight * wetness * (0.45 + 0.95 * smoothstep(0.28, 0.72, macro_pool)))
+                     * smoothstep(0.55, 0.85, n.y);
+        if (puddle > 0.01) {
+            base_albedo *= lerp(1.0, 0.52, puddle);
+            roughness = lerp(roughness, 0.065, puddle);
+            float3 puddle_n = float3(0.0, 1.0, 0.0);
+            if (puddle > 0.12 && wetness > 0.2) {
+                float3 hp = ray_origin + ray_dir * hit_t;
+                float t_anim = float(frame.light_counts_flags.w) * 0.16;
+                float2 p_cell = hp.xz * 1.35;
+                float r0 = frac(sin(dot(floor(p_cell), float2(127.1, 311.7))) * 43758.5453);
+                float2 local = frac(p_cell) - (0.3 + 0.4 * float2(r0, frac(r0 * 17.3)));
+                float d = length(local);
+                float phase = frac(t_anim * 0.18 + r0 * 6.283);
+                float ring = sin((d - phase * 0.55) * 38.0) * exp(-abs(d - phase * 0.55) * 14.0) * (1.0 - phase);
+                float2 dir2 = (d > 1e-4) ? (local / d) : float2(0.0, 0.0);
+                puddle_n = normalize(float3(dir2.x * ring * 0.055, 1.0, dir2.y * ring * 0.055));
+            }
+            n = normalize(lerp(n, puddle_n, puddle * 0.82));
         }
-        n = normalize(lerp(n, puddle_n, puddle * 0.82));
     }
 
     HitSurface s;

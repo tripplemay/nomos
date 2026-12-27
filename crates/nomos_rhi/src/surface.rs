@@ -772,16 +772,35 @@ fn fs_asset(in: VOut, @builtin(front_facing) is_front: bool) -> @location(0) vec
     let raw_c = g_draw.base_color.rgb;
     var alb = min(raw_c, vec3<f32>(1.0)) * alb_s.rgb;
     let emissive = max(raw_c - vec3<f32>(1.0), vec3<f32>(0.0)) * 2.5 + em_s * g_mat.params.w * 2.4;
-    let ao = orm.r * saturate(mix(0.45, 1.0, in.color_ao.r));
+    let ao = orm.r * saturate(mix(0.20, 1.0, in.color_ao.r));
+    let wear = saturate(in.color_ao.g);
+    let moist = saturate(in.color_ao.b);
     var rough = clamp(g_draw.mr_mat.y * orm.g, 0.06, 1.0);
     let met = saturate(g_draw.mr_mat.x * orm.b);
 
-    // Subtle rain dampening on exposed upward-facing scan stone/pottery/foliage.
+    let is_foliage = g_mat.params.z > 0.5 && g_mat.params.x > 0.001;
+    if (!is_foliage && wear > 0.01) {
+        alb *= (1.0 + wear * 0.24);
+        rough = clamp(rough + wear * 0.06, 0.06, 0.98);
+    }
+    if (!is_foliage && moist > 0.01) {
+        alb = mix(alb, alb * vec3<f32>(0.54, 0.62, 0.50), moist * (0.28 + 0.34 * wetness));
+    }
+
+    // Rain darkening on exposed upward-facing surfaces without turning porous stone into plastic.
     if (wetness > 0.1) {
         let up_wet = smoothstep(0.25, 0.90, n.y) * wetness * 0.42;
-        alb *= mix(1.0, 0.72, up_wet);
-        rough = mix(rough, max(0.18, rough * 0.55), up_wet);
+        alb *= mix(1.0, 0.66, up_wet);
+        let is_porous = smoothstep(0.58, 0.80, rough);
+        let wet_floor = mix(0.24, 0.68, is_porous);
+        let wet_target = max(wet_floor, rough * mix(0.68, 0.86, is_porous));
+        rough = mix(rough, wet_target, up_wet);
     }
+
+    // Toksvig/Kaplanyan normal-derivative specular anti-aliasing suppresses micro-normal glitter.
+    let dndu = dpdx(n);
+    let dndv = dpdy(n);
+    rough = sqrt(clamp(rough * rough + clamp(0.65 * (dot(dndu, dndu) + dot(dndv, dndv)), 0.0, 0.36), 0.0036, 1.0));
 
     let v = normalize(g_frame.camera_pos_rel.xyz - in.world_pos);
     let l = normalize(g_frame.sun_dir_intensity.xyz);
@@ -789,7 +808,6 @@ fn fs_asset(in: VOut, @builtin(front_facing) is_front: bool) -> @location(0) vec
     var direct = eval_light(n, v, l, alb, met, rough, g_frame.sun_color.rgb * g_frame.sun_dir_intensity.w) * shadow_vis;
 
     // Two-sided foliage backlit subsurface scatter (ferns & alpha-cards catching moon/lanterns).
-    let is_foliage = g_mat.params.z > 0.5 && g_mat.params.x > 0.001;
     if (is_foliage) {
         let moon_sss = pow(clamp(dot(v, -l), 0.0, 1.0), 3.0) * 0.28;
         direct += alb * g_frame.sun_color.rgb * moon_sss * g_frame.sun_dir_intensity.w * mix(0.4, 1.0, shadow_vis);
@@ -822,10 +840,11 @@ fn fs_asset(in: VOut, @builtin(front_facing) is_front: bool) -> @location(0) vec
     let contact_ao = mix(0.72, 1.0, shadow_vis);
     var lin = emissive + direct + ibl * mix(1.0, contact_ao, 0.32);
 
-    // Subtle cool moon rim highlighting carved statue & scan boulder silhouettes.
+    // Roughness-attenuated cool moon rim so matte carved stone stays chalky while glazes read crisp.
     let ndv = max(dot(n, v), 1e-4);
-    let rim = pow(clamp(1.0 - ndv, 0.0, 1.0), 4.8);
-    lin += rim * vec3<f32>(0.06, 0.11, 0.22) * (0.25 + 0.75 * max(n.y, 0.0));
+    let rim_atten = clamp(1.0 - rough * 0.85, 0.08, 1.0);
+    let rim = pow(clamp(1.0 - ndv, 0.0, 1.0), 5.2) * rim_atten;
+    lin += rim * vec3<f32>(0.04, 0.075, 0.15) * (0.25 + 0.75 * max(n.y, 0.0));
 
     lin = apply_night_fog(lin, in.world_pos);
     return vec4<f32>(max(lin * max(g_frame.sky_zenith_exposure.w, 0.01), vec3<f32>(0.0)), 1.0);
