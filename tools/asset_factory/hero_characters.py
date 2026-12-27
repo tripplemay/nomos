@@ -3,10 +3,91 @@
 from __future__ import annotations
 
 import math
+import bpy
 import bmesh
 from mathutils import Vector, Matrix
 
 import build_qinghe_assets as core
+
+
+_BONE_SPECS = [
+    ("root", None, (0.0, 0.0, 0.0), (0.0, 0.0, 0.22)),
+    ("pelvis", "root", (0.0, 0.0, 0.72), (0.0, 0.0, 0.94)),
+    ("spine", "pelvis", (0.0, 0.0, 0.94), (0.0, 0.0, 1.18)),
+    ("chest", "spine", (0.0, 0.0, 1.18), (0.0, 0.0, 1.44)),
+    ("head", "chest", (0.0, 0.0, 1.44), (0.0, 0.0, 1.82)),
+    ("arm_l", "chest", (-0.22, 0.0, 1.34), (-0.26, 0.14, 1.18)),
+    ("forearm_l", "arm_l", (-0.26, 0.14, 1.18), (-0.24, 0.36, 1.18)),
+    ("arm_r", "chest", (0.22, 0.0, 1.34), (0.28, 0.12, 1.18)),
+    ("forearm_r", "arm_r", (0.28, 0.12, 1.18), (0.26, 0.30, 1.18)),
+    ("leg_l", "pelvis", (-0.12, 0.0, 0.70), (-0.12, 0.02, 0.04)),
+    ("leg_r", "pelvis", (0.12, 0.0, 0.70), (0.12, -0.02, 0.04)),
+]
+
+
+def _smoothstep(a: float, b: float, x: float) -> float:
+    t = max(0.0, min(1.0, (x - a) / max(b - a, 1e-5)))
+    return t * t * (3.0 - 2.0 * t)
+
+
+def _attach_humanoid_rig(objs: list[bpy.types.Object], rig_name: str, fixed_map: dict[str, str]) -> None:
+    arm_data = bpy.data.armatures.new(rig_name)
+    arm_obj = bpy.data.objects.new(rig_name, arm_data)
+    bpy.context.collection.objects.link(arm_obj)
+    bpy.ops.object.select_all(action="DESELECT")
+    arm_obj.select_set(True)
+    bpy.context.view_layer.objects.active = arm_obj
+    bpy.ops.object.mode_set(mode="EDIT")
+    created_bones = {}
+    for bname, parent_name, head, tail in _BONE_SPECS:
+        b = arm_data.edit_bones.new(bname)
+        b.head = Vector(head)
+        b.tail = Vector(tail)
+        if parent_name is not None:
+            b.parent = created_bones[parent_name]
+        created_bones[bname] = b
+    bpy.ops.object.mode_set(mode="OBJECT")
+
+    for obj in objs:
+        obj.parent = arm_obj
+        mod = obj.modifiers.new(name="Armature", type="ARMATURE")
+        mod.object = arm_obj
+        vgroups = {bname: obj.vertex_groups.new(name=bname) for bname, _, _, _ in _BONE_SPECS}
+        fixed_bone = fixed_map.get(obj.name)
+        for v in obj.data.vertices:
+            if fixed_bone is not None:
+                vgroups[fixed_bone].add([v.index], 1.0, "REPLACE")
+                continue
+            x, y, z = v.co.x, v.co.y, v.co.z
+            weights: dict[str, float] = {}
+            if z < 0.72:
+                leg = "leg_l" if x < 0.0 else "leg_r"
+                hip_blend = _smoothstep(0.54, 0.74, z)
+                weights[leg] = 1.0 - hip_blend * 0.45
+                weights["pelvis"] = hip_blend * 0.45
+            elif z >= 1.44:
+                neck_blend = _smoothstep(1.44, 1.54, z)
+                weights["head"] = neck_blend
+                weights["chest"] = 1.0 - neck_blend
+            elif abs(x) > 0.215 and z > 1.06 and z < 1.42:
+                is_l = x < 0.0
+                fa_blend = _smoothstep(0.08, 0.24, y)
+                weights["forearm_l" if is_l else "forearm_r"] = fa_blend
+                weights["arm_l" if is_l else "arm_r"] = 1.0 - fa_blend
+            elif z < 0.98:
+                sp = _smoothstep(0.84, 0.98, z)
+                weights["pelvis"] = 1.0 - sp
+                weights["spine"] = sp
+            elif z < 1.22:
+                ch = _smoothstep(1.08, 1.22, z)
+                weights["spine"] = 1.0 - ch
+                weights["chest"] = ch
+            else:
+                weights["chest"] = 1.0
+            total = sum(weights.values())
+            for bname, w in weights.items():
+                if w > 1e-4:
+                    vgroups[bname].add([v.index], w / max(total, 1e-5), "REPLACE")
 
 
 def build_operative_scout() -> None:
@@ -128,7 +209,19 @@ def build_operative_scout() -> None:
     core.add_mesh_part(bm_hat, "scout_bamboo_hat", mats["reed"], smooth=True, uv_meters=1.0)
     core.add_mesh_part(bm_gun, "scout_suppressed_rifle", mats["iron_dark"], uv_meters=0.8)
     core.add_mesh_part(bm_bronze, "scout_belt_buckle", mats["gilded_bronze"], uv_meters=0.6)
-    core.export_glb("operative_scout_v1.glb")
+    core.export_glb(
+        "operative_scout_v1.glb",
+        rig_fn=lambda objs: _attach_humanoid_rig(
+            objs,
+            "scout_armature",
+            {
+                "scout_bamboo_hat": "head",
+                "scout_belt_buckle": "pelvis",
+                "scout_pouches_wraps": "pelvis",
+                "scout_suppressed_rifle": "chest",
+            },
+        ),
+    )
 
 
 def build_jin_heavy_sentry() -> None:
@@ -261,7 +354,19 @@ def build_jin_heavy_sentry() -> None:
     core.add_mesh_part(bm_blade, "sentry_spear_blade", mats["bronze"])
     core.add_mesh_part(bm_lglow, "sentry_lantern_glow", mats["lantern_glow"], cast_ao=False)
     core.add_mesh_part(bm_lframe, "sentry_lantern_frame", mats["bronze"])
-    core.export_glb("jin_heavy_sentry_v1.glb")
+    core.export_glb(
+        "jin_heavy_sentry_v1.glb",
+        rig_fn=lambda objs: _attach_humanoid_rig(
+            objs,
+            "sentry_armature",
+            {
+                "sentry_spear_shaft": "forearm_r",
+                "sentry_spear_blade": "forearm_r",
+                "sentry_lantern_glow": "forearm_l",
+                "sentry_lantern_frame": "forearm_l",
+            },
+        ),
+    )
 
 
 def build_all() -> None:

@@ -652,6 +652,11 @@ fn pack_optional_phase_b_webgpu_assets(
                 let Some(asset) = reg.get(&uri) else {
                     continue;
                 };
+                // Keep WebGPU bundle lean (<15 MiB): high-poly desktop showcase scans (>10k tris)
+                // stay native-resident rather than inflating meshes.bin.
+                if asset.triangle_count > 10_000 {
+                    continue;
+                }
                 let mut sm_entries = Vec::new();
                 for sm in &asset.submeshes {
                     if sm.vertices.is_empty() {

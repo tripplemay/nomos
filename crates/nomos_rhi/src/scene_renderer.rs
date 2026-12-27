@@ -11,7 +11,8 @@ use nomos_core::{math::DetMath, WorldPos, MICROMETERS_PER_METER};
 use nomos_world_ir::{IrValue, ResolvedEntityRecord, ResolvedSceneLockfile};
 use serde::{Deserialize, Serialize};
 
-use crate::gltf_loader::CasAssetRegistry;
+use crate::env_hdri::EnvHdriMap;
+use crate::gltf_loader::{CasAssetRegistry, EmbeddedTextureRgba8, GltfAlphaMode, LoadedGltfSubmesh};
 use crate::graph::{
     CompiledRenderGraph, RenderGraphBuilder, RenderPassDecl, ResourceAccess, ResourceKind,
 };
@@ -47,6 +48,62 @@ pub struct HaloSpriteGpu {
     pub pos_radius: [f32; 4],
     /// `rgb` = linear RGB glow color, `w` = glow intensity multiplier.
     pub color_intensity: [f32; 4],
+}
+
+/// Instanced atmospheric particle record (`48` bytes: rain streaks, splashes, brazier embers).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Pod, Zeroable)]
+pub struct ParticleGpu {
+    /// `xyz` = camera-relative world pos (m), `w` = width/radius (m).
+    pub pos_size: [f32; 4],
+    /// `xyz` = world velocity / stretch direction, `w` = streak length multiplier.
+    pub vel_stretch: [f32; 4],
+    /// `rgb` = linear HDR tint, `w` = opacity `[0..1]`.
+    pub color_alpha: [f32; 4],
+}
+
+/// Per-asset embedded PBR material binding (2K/4K textures + alpha cutout + double-sided).
+#[derive(Clone, Debug)]
+pub struct AssetMaterialOverride {
+    pub albedo: Option<Arc<EmbeddedTextureRgba8>>,
+    pub normal: Option<Arc<EmbeddedTextureRgba8>>,
+    pub orm: Option<Arc<EmbeddedTextureRgba8>>,
+    pub emissive: Option<Arc<EmbeddedTextureRgba8>>,
+    pub alpha_cutoff: f32,
+    pub double_sided: bool,
+    pub normal_scale: f32,
+}
+
+impl AssetMaterialOverride {
+    /// Constructs a per-asset PBR override from a glTF submesh when it carries embedded maps,
+    /// alpha-cutout masking, or double-sided foliage flags.
+    pub fn from_submesh(sm: &LoadedGltfSubmesh) -> Option<Self> {
+        if !sm.has_embedded_material() {
+            return None;
+        }
+        Some(Self {
+            albedo: sm.albedo_tex.clone(),
+            normal: sm.normal_tex.clone(),
+            orm: sm.orm_tex.clone(),
+            emissive: sm.emissive_tex.clone(),
+            alpha_cutoff: match sm.alpha_mode {
+                GltfAlphaMode::Mask { cutoff } => cutoff,
+                _ => 0.0,
+            },
+            double_sided: sm.double_sided,
+            normal_scale: sm.normal_scale,
+        })
+    }
+}
+
+/// Static GPU-resident & Metal 4 BLAS-cached draw item keyed deterministically by `mesh_key`.
+#[derive(Clone, Debug)]
+pub struct ResidentMeshDraw {
+    pub mesh_key: [u8; 32],
+    pub vertices: Arc<Vec<VertexData>>,
+    pub uniforms: DrawUniforms,
+    pub material: Option<AssetMaterialOverride>,
+    pub cast_shadows: bool,
 }
 
 /// Camera-relative dynamic point light (`32` bytes, WGSL/MSL/SPIR-V 16-byte stride aligned).
@@ -141,8 +198,16 @@ pub struct SceneRenderSnapshot {
     pub custom_draws: Vec<CustomDrawItem>,
     /// Presentation-only alpha-blended tactical stealth decals (soft vision cones).
     pub decals: Vec<CustomDrawItem>,
+    /// Presentation-only world-space weathering decals (moss rings, mud ruts, water stains, soot).
+    pub weather_decals: Vec<CustomDrawItem>,
     /// Presentation-only additive volumetric lantern & brazier halo billboards.
     pub halos: Vec<HaloSpriteGpu>,
+    /// Presentation-only atmospheric rain streaks, splashes, & rising embers.
+    pub particles: Vec<ParticleGpu>,
+    /// Static GPU-resident / BLAS-cached draws (supports per-asset 2K PBR textures & alpha-mask).
+    pub resident_draws: Vec<ResidentMeshDraw>,
+    /// Optional decoded equirectangular Radiance `.hdr` environment map with 6 prefiltered mips.
+    pub env_hdri: Option<Arc<EnvHdriMap>>,
     pub render_graph: CompiledRenderGraph,
 }
 
@@ -512,7 +577,11 @@ impl SceneRenderSnapshot {
             draws: Vec::new(),
             custom_draws: Vec::new(),
             decals: Vec::new(),
+            weather_decals: Vec::new(),
             halos: Vec::new(),
+            particles: Vec::new(),
+            resident_draws: Vec::new(),
+            env_hdri: None,
             render_graph: build_forward_render_graph(w, h, albedo_size),
         }
     }
@@ -574,6 +643,16 @@ impl SceneRenderSnapshot {
         let vertex_start = self.vertices.len() as u32;
         self.vertices.extend_from_slice(vertices);
         self.decals.push(CustomDrawItem { uniforms, vertex_start, vertex_count: vertices.len() as u32 });
+    }
+
+    /// Appends alpha-blended weathering decal triangles (moss, mud, water stains, soot).
+    pub fn append_weather_decal_mesh(&mut self, vertices: &[VertexData], uniforms: DrawUniforms) {
+        if vertices.is_empty() {
+            return;
+        }
+        let vertex_start = self.vertices.len() as u32;
+        self.vertices.extend_from_slice(vertices);
+        self.weather_decals.push(CustomDrawItem { uniforms, vertex_start, vertex_count: vertices.len() as u32 });
     }
 
     /// Appends a camera-relative volumetric additive lantern/brazier halo sprite.
@@ -670,8 +749,10 @@ impl SceneRenderSnapshot {
             [0.02, 0.42, -0.92, SongMaterialId::WetBlueFlagstone as u32 as f32],
         );
         let diamond_rot = WorldPos::ZERO.camera_relative_transform_f32(WorldPos::ZERO, 785_398, 615_480);
-        // Deduplicate shared .glb submesh vertex slices so BLAS builds scale cleanly across instances.
+        // Deduplicate shared .glb submesh vertex slices so BLAS builds & GPU buffers cache cleanly.
         let mut glb_ranges: std::collections::BTreeMap<(String, usize), (u32, u32)> =
+            std::collections::BTreeMap::new();
+        let mut glb_arcs: std::collections::BTreeMap<(String, usize), Arc<Vec<VertexData>>> =
             std::collections::BTreeMap::new();
 
         for rec in &lockfile.entities {
@@ -728,14 +809,7 @@ impl SceneRenderSnapshot {
                     if roof_cutaway_active && sm.cutaway_roof {
                         continue;
                     }
-                    let (vstart, vcount) = *glb_ranges
-                        .entry((rec.prefab.0.clone(), sm_idx))
-                        .or_insert_with(|| {
-                            let start = snapshot.vertices.len() as u32;
-                            snapshot.vertices.extend_from_slice(&sm.vertices);
-                            (start, sm.vertices.len() as u32)
-                        });
-                    if vcount == 0 {
+                    if sm.vertices.is_empty() {
                         continue;
                     }
                     let (base_color, mr_mat) = if is_selected {
@@ -748,15 +822,40 @@ impl SceneRenderSnapshot {
                     } else {
                         (sm.base_color, [sm.metallic, sm.roughness, sm.tex_weight, sm.material_id as f32])
                     };
-                    snapshot.custom_draws.push(CustomDrawItem {
-                        uniforms: DrawUniforms {
-                            model: base_tf.to_cols_array_2d(),
-                            base_color,
-                            metallic_roughness_mat_id: mr_mat,
-                        },
-                        vertex_start: vstart,
-                        vertex_count: vcount,
-                    });
+                    if sm.skin_weights.is_empty() {
+                        let verts_arc = glb_arcs
+                            .entry((rec.prefab.0.clone(), sm_idx))
+                            .or_insert_with(|| Arc::new(sm.vertices.clone()));
+                        snapshot.resident_draws.push(ResidentMeshDraw {
+                            mesh_key: sm.mesh_blake3,
+                            vertices: Arc::clone(verts_arc),
+                            uniforms: DrawUniforms {
+                                model: base_tf.to_cols_array_2d(),
+                                base_color,
+                                metallic_roughness_mat_id: mr_mat,
+                            },
+                            material: if is_selected { None } else { AssetMaterialOverride::from_submesh(sm) },
+                            cast_shadows: sm.material_id != SongMaterialId::OiledLanternPaper as u32
+                                && sm.material_id != SongMaterialId::TacticalOverlayClean as u32,
+                        });
+                    } else {
+                        let (vstart, vcount) = *glb_ranges
+                            .entry((rec.prefab.0.clone(), sm_idx))
+                            .or_insert_with(|| {
+                                let start = snapshot.vertices.len() as u32;
+                                snapshot.vertices.extend_from_slice(&sm.vertices);
+                                (start, sm.vertices.len() as u32)
+                            });
+                        snapshot.custom_draws.push(CustomDrawItem {
+                            uniforms: DrawUniforms {
+                                model: base_tf.to_cols_array_2d(),
+                                base_color,
+                                metallic_roughness_mat_id: mr_mat,
+                            },
+                            vertex_start: vstart,
+                            vertex_count: vcount,
+                        });
+                    }
                 }
             } else {
                 let model = base_tf * Mat4::from_translation(Vec3::new(cx, cy, cz)) * Mat4::from_scale(Vec3::new(sx, sy, sz));

@@ -303,12 +303,13 @@ def _bake_part_colors(part: StagedPart, bvh: BVHTree | None, ground_z: float = 0
             loop[color_layer] = rgba
 
 
-def finalize_and_export_glb(filename: str, split_cutaway_ao: bool = False) -> None:
+def finalize_and_export_glb(filename: str, split_cutaway_ao: bool = False, rig_fn=None) -> None:
     """Bake combined whole-asset BVH AO across staged parts, create Blender objects, and export GLB."""
     bvh_full = _build_combined_bvh(_STAGED_PARTS)
     bvh_lower = _build_combined_bvh([p for p in _STAGED_PARTS if not p.cutaway]) if split_cutaway_ao else bvh_full
 
     total_tris = 0
+    created_objs: list[bpy.types.Object] = []
     for p in _STAGED_PARTS:
         target_bvh = bvh_lower if (split_cutaway_ao and not p.cutaway) else bvh_full
         _bake_part_colors(p, target_bvh, ground_z=0.0, ray_dist=1.6)
@@ -322,7 +323,11 @@ def finalize_and_export_glb(filename: str, split_cutaway_ao: bool = False) -> No
         obj = bpy.data.objects.new(p.name, mesh)
         obj.data.materials.append(p.mat)
         bpy.context.collection.objects.link(obj)
+        created_objs.append(obj)
     _STAGED_PARTS.clear()
+
+    if rig_fn is not None:
+        rig_fn(created_objs)
 
     OUT_DIR.mkdir(parents=True, exist_ok=True)
     out_path = OUT_DIR / filename
@@ -330,7 +335,8 @@ def finalize_and_export_glb(filename: str, split_cutaway_ao: bool = False) -> No
         filepath=str(out_path),
         export_format="GLB",
         export_yup=True,
-        export_apply=True,
+        export_apply=(rig_fn is None),
+        export_skins=(rig_fn is not None),
         export_texcoords=True,
         export_normals=True,
         export_vertex_color="ACTIVE",
@@ -339,8 +345,8 @@ def finalize_and_export_glb(filename: str, split_cutaway_ao: bool = False) -> No
     print(f"  exported {out_path.name:32s} tris={total_tris:5d} size={out_path.stat().st_size:7d} B")
 
 
-def export_glb(filename: str) -> None:
-    finalize_and_export_glb(filename, split_cutaway_ao=False)
+def export_glb(filename: str, rig_fn=None) -> None:
+    finalize_and_export_glb(filename, split_cutaway_ao=False, rig_fn=rig_fn)
 
 
 # ---------------------------------------------------------------------------

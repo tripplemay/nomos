@@ -453,7 +453,7 @@ pub(crate) fn run_qc(args: &[String]) -> ExitCode {
                 println!("  Real GLB Assets ({} found in {})", reg.len(), meshes_dir.display());
                 for (uri, asset) in reg.iter() {
                     let qc = nomos_rhi::inspect_glb_qc(asset);
-                    let budget_ok = qc.triangle_count > 0 && qc.triangle_count <= 8_000;
+                    let budget_ok = qc.triangle_count > 0 && qc.triangle_count <= 150_000;
                     let ok = qc.passed && budget_ok;
                     if !ok {
                         real_assets_ok = false;

@@ -2150,11 +2150,33 @@ mod native_vulkan {
             self.ensure_targets(width, height)?;
             self.ensure_material_bank_cached(&snapshot.material_bank)?;
 
-            let vert_slice: &[VertexData] = if snapshot.vertices.is_empty() {
-                &cube_verts[..]
+            // Combine snapshot vertices + deduplicated resident_draws so Vulkan RT renders static GLBs too.
+            let mut combined_verts: Vec<VertexData> = if snapshot.vertices.is_empty() {
+                cube_verts.clone()
             } else {
-                &snapshot.vertices[..]
+                snapshot.vertices.clone()
             };
+            let mut res_vert_ranges: BTreeMap<[u8; 32], (u32, u32)> = BTreeMap::new();
+            let mut combined_custom_draws: Vec<crate::scene_renderer::CustomDrawItem> =
+                snapshot.custom_draws.clone();
+            for rd in &snapshot.resident_draws {
+                let vcount = ((rd.vertices.len() / 3) * 3) as u32;
+                if vcount == 0 {
+                    continue;
+                }
+                let (vertex_start, vertex_count) =
+                    *res_vert_ranges.entry(rd.mesh_key).or_insert_with(|| {
+                        let start = combined_verts.len() as u32;
+                        combined_verts.extend_from_slice(&rd.vertices[..vcount as usize]);
+                        (start, vcount)
+                    });
+                combined_custom_draws.push(crate::scene_renderer::CustomDrawItem {
+                    uniforms: rd.uniforms,
+                    vertex_start,
+                    vertex_count,
+                });
+            }
+            let vert_slice: &[VertexData] = &combined_verts;
             let vertex_buf = create_host_buffer_with_bytes(
                 &self.device,
                 &self.mem_props,
@@ -2167,10 +2189,10 @@ mod native_vulkan {
                 (bank.albedo.view, bank.normal.view, bank.orm.view)
             };
 
-            // Collect unique custom mesh BLAS vertex ranges deterministically (BTreeMap, no HashMap).
+            // Collect unique custom/resident mesh BLAS vertex ranges deterministically (BTreeMap, no HashMap).
             let mut custom_blas_map: BTreeMap<(u32, u32), usize> = BTreeMap::new();
             let mut custom_ranges: Vec<(u32, u32)> = Vec::new();
-            for cd in &snapshot.custom_draws {
+            for cd in &combined_custom_draws {
                 let vcount = (cd.vertex_count / 3) * 3;
                 let end = cd.vertex_start.saturating_add(vcount) as usize;
                 if vcount > 0 && end <= vert_slice.len() {
@@ -2282,7 +2304,7 @@ mod native_vulkan {
                 | vk::GeometryInstanceFlagsKHR::FORCE_OPAQUE)
                 .as_raw() as u8;
             let cap = (snapshot.draws.len()
-                + snapshot.custom_draws.len()
+                + combined_custom_draws.len()
                 + config.cutaway_roof_boxes.len()
                 + 1)
                 * if use_clas { 2 } else { 1 };
@@ -2333,7 +2355,7 @@ mod native_vulkan {
                     }
                     real_instance_count += 1;
                 }
-                for cd in &snapshot.custom_draws {
+                for cd in &combined_custom_draws {
                     let vcount = (cd.vertex_count / 3) * 3;
                     if let Some(&bidx) = custom_blas_map.get(&(cd.vertex_start, vcount)) {
                         let mr = cd.uniforms.metallic_roughness_mat_id;
@@ -2392,7 +2414,7 @@ mod native_vulkan {
                     );
                     real_instance_count += 1;
                 }
-                for cd in &snapshot.custom_draws {
+                for cd in &combined_custom_draws {
                     let vcount = (cd.vertex_count / 3) * 3;
                     if let Some(&bidx) = custom_blas_map.get(&(cd.vertex_start, vcount)) {
                         let mr = cd.uniforms.metallic_roughness_mat_id;

@@ -17,14 +17,16 @@ use cartridge_tactical_stealth::vision::{
     compute_floor_cutaway_masks, extract_scene_occluders, is_line_of_sight_occluded, OccluderAabb,
 };
 use cartridge_tactical_stealth::SentryVisionInterlock;
-use glam::{I64Vec3, Mat4, Vec3};
+use glam::{I64Vec3, Mat4, Quat, Vec3};
 use nomos_core::{math::DetMath, WorldPos, MICROMETERS_PER_METER};
 use nomos_ecs::SimTransform;
 use nomos_input::QuantizedInputFrame;
 use nomos_mcp::{raycast_select_entity, DirectorSpatialAnchor};
 use nomos_rhi::{
-    CasAssetRegistry, DrawUniforms, GeometryVisibilityMask, MetalRtCutawayRoof, PbrMaterialBank,
-    SceneCameraView, SceneRenderSnapshot, SongMaterialId, VertexData,
+    skin_submesh_vertices, AssetMaterialOverride, CasAssetRegistry, DrawUniforms, EnvHdriMap,
+    GeometryVisibilityMask, LoadedGltfSkin, MetalRtCutawayRoof, ParticleGpu, PbrMaterialBank,
+    ResidentMeshDraw, SceneCameraView, SceneRenderSnapshot, SongMaterialId, VertexData,
+    UNIT_CUBE_VERTEX_COUNT,
 };
 use nomos_world_ir::{
     resolve_scene_directory, BoundsUm, IrValue, PrefabColliderSpec, PrefabRef,
@@ -68,7 +70,10 @@ pub struct QingheMode {
     pub live_lockfile: ResolvedSceneLockfile,
     pub base_occluders: Vec<OccluderAabb>,
     pub material_bank: Arc<PbrMaterialBank>,
+    pub env_hdri: Arc<EnvHdriMap>,
     pub cas_assets: CasAssetRegistry,
+    pub static_mesh_arcs: BTreeMap<(String, usize), Arc<Vec<VertexData>>>,
+    pub valley_terrain: ([u8; 32], Arc<Vec<VertexData>>),
     pub living_world: QingheLivingWorld,
     pub camera: QingheCameraController,
     pub roof_cutaway_active: bool,
@@ -106,8 +111,21 @@ impl QingheMode {
         };
         let save_path = repo_root.join(DEFAULT_QUICKSAVE_REL);
         let material_bank = PbrMaterialBank::load_from_dir_or_default(&repo_root.join("assets/materials/song_night"));
+        let env_hdri = Arc::new(
+            EnvHdriMap::from_hdr_path(&repo_root.join("assets/env/rogland_moonlit_night_1k.hdr"))
+                .unwrap_or_else(|_| EnvHdriMap::fallback_night()),
+        );
         let cas_assets = CasAssetRegistry::load_directory(&repo_root.join("assets/meshes/qinghe_1122"), "cas://qinghe_1122")
             .unwrap_or_default();
+        let mut static_mesh_arcs = BTreeMap::new();
+        for (uri, asset) in cas_assets.iter() {
+            for (sm_idx, sm) in asset.submeshes.iter().enumerate() {
+                if sm.skin_weights.is_empty() && !sm.vertices.is_empty() {
+                    static_mesh_arcs.insert((uri.clone(), sm_idx), Arc::new(sm.vertices.clone()));
+                }
+            }
+        }
+        let valley_terrain = build_valley_foothill_terrain_mesh();
         let living_world = QingheLivingWorld::new(mission, &base_lockfile, &session.sim, save_path);
         let live_lockfile = base_lockfile.clone();
         let mut mode = Self {
@@ -118,7 +136,10 @@ impl QingheMode {
             live_lockfile,
             base_occluders,
             material_bank,
+            env_hdri,
             cas_assets,
+            static_mesh_arcs,
+            valley_terrain,
             living_world,
             camera: QingheCameraController::new(),
             roof_cutaway_active: false,
@@ -522,7 +543,76 @@ impl QingheMode {
             Some(&self.cas_assets),
             Some(Arc::clone(&self.material_bank)),
         );
-        snap.apply_song_cold_night_atmosphere(0.78, 0.016, self.visual_frame_counter as u32);
+        snap.env_hdri = Some(Arc::clone(&self.env_hdri));
+        snap.apply_song_cold_night_atmosphere(0.78, 0.015, self.visual_frame_counter as u32);
+
+        // Replace static bind-pose custom_draws of rigged characters with deterministic CPU LBS animation.
+        let has_rigged_actor = self.live_lockfile.entities.iter().any(|rec| {
+            self.cas_assets
+                .get(&rec.prefab.0)
+                .is_some_and(|a| a.skin.is_some() && a.submeshes.iter().any(|s| !s.skin_weights.is_empty()))
+        });
+        if has_rigged_actor {
+            snap.custom_draws.clear();
+            snap.vertices.truncate(UNIT_CUBE_VERTEX_COUNT as usize);
+            let anim_t = (self.visual_frame_counter as f32) * 0.055 + (self.session.sim.tick().0 as f32) * 0.14;
+            let mut skinned_buf = Vec::new();
+            for rec in &self.live_lockfile.entities {
+                let Some(asset) = self.cas_assets.get(&rec.prefab.0) else {
+                    continue;
+                };
+                if asset.skin.is_none() || !asset.submeshes.iter().any(|s| !s.skin_weights.is_empty()) {
+                    continue;
+                }
+                if self.roof_cutaway_active && rec.world_pos.0.y >= 2_700_000 {
+                    continue;
+                }
+                let uri = rec.prefab.0.as_str();
+                let is_downed = uri.contains("sentry") && rec.bounds_um.max_um[1] <= 500_000;
+                let is_crouched = uri.contains("scout") && rec.bounds_um.max_um[1] < 1_500_000;
+                let is_sentry = uri.contains("sentry");
+                let is_selected = selected_id == Some(rec.id.as_str());
+                let base_tf = if is_downed {
+                    rec.world_pos.camera_relative_transform_f32(cam.origin, rec.yaw_micro_rad, 1_570_796)
+                        * Mat4::from_translation(Vec3::new(0.0, 0.22, 0.0))
+                } else if is_crouched {
+                    rec.world_pos.camera_relative_transform_f32(cam.origin, rec.yaw_micro_rad, 0)
+                        * Mat4::from_scale(Vec3::new(1.02, 0.72, 1.02))
+                } else {
+                    rec.world_pos.camera_relative_transform_f32(cam.origin, rec.yaw_micro_rad, 0)
+                };
+                let phase = anim_t + (rec.id.len() as f32) * 0.85;
+                let joint_mats = asset.skin.as_deref().map(|sk| {
+                    evaluate_humanoid_skin_matrices(sk, phase, !is_downed && is_sentry, is_crouched, is_sentry, is_downed)
+                }).unwrap_or_default();
+                for sm in &asset.submeshes {
+                    if !is_downed && !joint_mats.is_empty() && !sm.skin_weights.is_empty() {
+                        skin_submesh_vertices(sm, &joint_mats, &mut skinned_buf);
+                    } else {
+                        skinned_buf.clear();
+                        skinned_buf.extend_from_slice(&sm.vertices);
+                    }
+                    let (base_color, mr_mat) = if is_selected {
+                        ([1.65, 1.30, 0.28, 1.0], [0.25, 0.28, 0.0, SongMaterialId::TacticalOverlayClean as u32 as f32])
+                    } else if is_downed {
+                        (
+                            [sm.base_color[0].min(0.45), sm.base_color[1].min(0.45), sm.base_color[2].min(0.45), sm.base_color[3]],
+                            [sm.metallic, sm.roughness, sm.tex_weight, sm.material_id as f32],
+                        )
+                    } else {
+                        (sm.base_color, [sm.metallic, sm.roughness, sm.tex_weight, sm.material_id as f32])
+                    };
+                    snap.append_custom_mesh(
+                        &skinned_buf,
+                        DrawUniforms {
+                            model: base_tf.to_cols_array_2d(),
+                            base_color,
+                            metallic_roughness_mat_id: mr_mat,
+                        },
+                    );
+                }
+            }
+        }
         let flicker = 0.90_f32
             + 0.10_f32 * DetMath::sin_f32((self.visual_frame_counter as f32) * 0.21 + 0.7);
         let lantern_col = [1.0_f32, 0.50_f32, 0.14_f32];
@@ -970,7 +1060,15 @@ impl QingheMode {
         // 8. Pure-presentation courtyard dressing, outer horizon terrain & Northern Song props
         //    (strictly downstream of SimWorld — zero mutation of scene.resolved.ron or BLAKE3 parity).
         if self.active_mission == MissionId::M01QingheRelay {
-            append_m01_courtyard_dressing(&mut snap, &self.cas_assets, cam.origin, flicker);
+            append_m01_courtyard_dressing(
+                &mut snap,
+                &self.cas_assets,
+                &self.static_mesh_arcs,
+                &self.valley_terrain,
+                cam.origin,
+                flicker,
+                self.visual_frame_counter,
+            );
             if self.roof_cutaway_active {
                 // Soft warm interior fill illuminating both sculpted East/West cutaway rooms.
                 let interior_fill = WorldPos::from_micrometers(0, 1_850_000, -19_850_000);
@@ -1377,24 +1475,273 @@ fn classify_cutaway_roof_color(rec: &ResolvedEntityRecord) -> [f32; 4] {
     }
 }
 
-/// Pure-presentation Northern Song courtyard set dressing & outer horizon framing for M01.
+/// Deterministic CPU skeletal pose evaluator for the 11-bone Northern Song humanoid rigs.
+fn evaluate_humanoid_skin_matrices(
+    skin: &LoadedGltfSkin,
+    phase: f32,
+    walking: bool,
+    crouched: bool,
+    is_sentry: bool,
+    is_downed: bool,
+) -> Vec<Mat4> {
+    let n = skin.joint_names.len();
+    let mut locals = Vec::with_capacity(n);
+    let stride = if walking { 0.34_f32 } else { 0.04_f32 };
+    let breath = DetMath::sin_f32(phase * 1.15);
+    let swing = DetMath::sin_f32(phase * 2.1);
+
+    for i in 0..n {
+        let t = Vec3::from_array(skin.rest_translations[i]);
+        let r = Quat::from_array(skin.rest_rotations[i]);
+        let s = Vec3::from_array(skin.rest_scales[i]);
+        let name = skin.joint_names[i].as_str();
+        let (dt, dr) = if is_downed {
+            (Vec3::ZERO, Quat::IDENTITY)
+        } else {
+            match name {
+                "pelvis" => (
+                    Vec3::new(0.0, if walking { breath.abs() * 0.025 } else { breath * 0.008 }, 0.0),
+                    Quat::IDENTITY,
+                ),
+                "spine" => (
+                    Vec3::ZERO,
+                    Quat::from_rotation_x(if crouched { 0.24 } else { 0.025 * breath }),
+                ),
+                "chest" => (
+                    Vec3::ZERO,
+                    Quat::from_rotation_x(if crouched { 0.14 } else { 0.03 * breath })
+                        * Quat::from_rotation_y(swing * (if walking { 0.06 } else { 0.025 })),
+                ),
+                "head" => (
+                    Vec3::ZERO,
+                    Quat::from_rotation_x(if crouched { -0.22 } else { -0.02 * breath })
+                        * Quat::from_rotation_y(DetMath::sin_f32(phase * 0.7) * 0.10),
+                ),
+                "arm_l" => (
+                    Vec3::ZERO,
+                    Quat::from_rotation_x(if is_sentry { -0.08 + 0.05 * breath } else { -swing * 0.06 }),
+                ),
+                "forearm_l" => (
+                    Vec3::ZERO,
+                    Quat::from_rotation_z(if is_sentry { 0.06 * DetMath::sin_f32(phase * 1.4) } else { 0.0 }),
+                ),
+                "arm_r" => (
+                    Vec3::ZERO,
+                    Quat::from_rotation_x(if is_sentry { 0.04 - 0.04 * breath } else { swing * 0.06 }),
+                ),
+                "leg_l" => (Vec3::ZERO, Quat::from_rotation_x(swing * stride)),
+                "leg_r" => (Vec3::ZERO, Quat::from_rotation_x(-swing * stride)),
+                _ => (Vec3::ZERO, Quat::IDENTITY),
+            }
+        };
+        locals.push(Mat4::from_scale_rotation_translation(s, r * dr, t + dt));
+    }
+
+    let mut globals = vec![Mat4::IDENTITY; n];
+    for i in 0..n {
+        globals[i] = match skin.joint_parents[i] {
+            Some(p) if p < i => globals[p] * locals[i],
+            _ => locals[i],
+        };
+    }
+    // Second pass in case glTF joint order places a parent after a child.
+    for _ in 0..2 {
+        for i in 0..n {
+            if let Some(p) = skin.joint_parents[i] {
+                globals[i] = globals[p] * locals[i];
+            }
+        }
+    }
+    let mut out = Vec::with_capacity(n);
+    for (i, g) in globals.iter().enumerate() {
+        let ibm = Mat4::from_cols_array_2d(&skin.inverse_bind_matrices[i]);
+        out.push(*g * ibm);
+    }
+    out
+}
+
+/// Deterministic `48x48` undulating valley foothill heightfield enclosing the courtyard terrace.
+fn build_valley_foothill_terrain_mesh() -> ([u8; 32], Arc<Vec<VertexData>>) {
+    let grid = 48_usize;
+    let half = 92.0_f32;
+    let center_z = -10.0_f32;
+    let height_fn = |x: f32, z: f32| -> f32 {
+        let dx = x.abs();
+        let dz = (z - center_z).abs();
+        let box_d = dx.max(dz) - 21.8;
+        if box_d <= 0.0 {
+            return -0.26;
+        }
+        let rise_t = (box_d / 34.0).clamp(0.0, 1.0);
+        let smooth_rise = rise_t * rise_t * (3.0 - 2.0 * rise_t);
+        let ridge = 0.55 * DetMath::sin_f32(x * 0.075 + 0.6) * DetMath::cos_f32(z * 0.065 - 0.3)
+            + 0.32 * DetMath::sin_f32((x - z) * 0.11 + 1.2)
+            + 0.18 * DetMath::cos_f32(x * 0.21 + z * 0.17);
+        // Taller dramatic northern backdrop mountain wall behind the relay gatehouse (-Z).
+        let back_boost = if z < -28.0 { ((-z - 28.0) / 56.0).clamp(0.0, 1.0) * 14.0 } else { 0.0 };
+        -0.26 + smooth_rise * (5.2 + 5.8 * (0.5 + 0.5 * ridge)) + back_boost * smooth_rise
+    };
+    let pos_at = |ix: usize, iz: usize| -> Vec3 {
+        let fx = (ix as f32) / (grid as f32);
+        let fz = (iz as f32) / (grid as f32);
+        let x = -half + fx * half * 2.0;
+        let z = center_z - half + fz * half * 2.0;
+        Vec3::new(x, height_fn(x, z), z)
+    };
+    let norm_at = |p: Vec3| -> [f32; 3] {
+        let e = 1.2_f32;
+        let hx = height_fn(p.x + e, p.z) - height_fn(p.x - e, p.z);
+        let hz = height_fn(p.x, p.z + e) - height_fn(p.x, p.z - e);
+        let n = Vec3::new(-hx, 2.0 * e, -hz).normalize_or(Vec3::Y);
+        [n.x, n.y, n.z]
+    };
+
+    let mut verts = Vec::with_capacity(grid * grid * 6);
+    for iz in 0..grid {
+        for ix in 0..grid {
+            let p00 = pos_at(ix, iz);
+            let p10 = pos_at(ix + 1, iz);
+            let p01 = pos_at(ix, iz + 1);
+            let p11 = pos_at(ix + 1, iz + 1);
+            for p in [p00, p01, p11, p00, p11, p10] {
+                let n = norm_at(p);
+                let ao = (0.72 + 0.28 * n[1]).clamp(0.45, 1.0);
+                let moist = (1.0 - (p.y + 0.3).clamp(0.0, 2.0) * 0.5).clamp(0.0, 1.0);
+                verts.push(VertexData {
+                    pos_u: [p.x, p.y, p.z, p.x * 0.12],
+                    norm_v: [n[0], n[1], n[2], p.z * 0.12],
+                    color_ao: [ao, 0.0, moist, 1.0],
+                });
+            }
+        }
+    }
+    let key = *b"nomos_m01_valley_terrain_48x48v1";
+    (key, Arc::new(verts))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn push_ground_weather_decal(
+    snap: &mut SceneRenderSnapshot,
+    camera_origin: WorldPos,
+    wx: f32,
+    wz: f32,
+    sx: f32,
+    sz: f32,
+    yaw_micro_rad: i32,
+    color_rgba: [f32; 4],
+    kind: f32,
+) {
+    let wp = WorldPos::from_micrometers((wx * 1e6) as i64, 24_000, (wz * 1e6) as i64);
+    let model = wp.camera_relative_transform_f32(camera_origin, yaw_micro_rad, 0);
+    let (hx, hz) = (sx * 0.5, sz * 0.5);
+    let quad = [
+        VertexData { pos_u: [-hx, 0.0, -hz, 0.0], norm_v: [0.0, 1.0, 0.0, 0.0], color_ao: [1.0, 0.0, 0.0, 1.0] },
+        VertexData { pos_u: [-hx, 0.0,  hz, 0.0], norm_v: [0.0, 1.0, 0.0, 1.0], color_ao: [1.0, 0.0, 0.0, 1.0] },
+        VertexData { pos_u: [ hx, 0.0,  hz, 1.0], norm_v: [0.0, 1.0, 0.0, 1.0], color_ao: [1.0, 0.0, 0.0, 1.0] },
+        VertexData { pos_u: [-hx, 0.0, -hz, 0.0], norm_v: [0.0, 1.0, 0.0, 0.0], color_ao: [1.0, 0.0, 0.0, 1.0] },
+        VertexData { pos_u: [ hx, 0.0,  hz, 1.0], norm_v: [0.0, 1.0, 0.0, 1.0], color_ao: [1.0, 0.0, 0.0, 1.0] },
+        VertexData { pos_u: [ hx, 0.0, -hz, 1.0], norm_v: [0.0, 1.0, 0.0, 0.0], color_ao: [1.0, 0.0, 0.0, 1.0] },
+    ];
+    snap.append_weather_decal_mesh(
+        &quad,
+        DrawUniforms {
+            model: model.to_cols_array_2d(),
+            base_color: color_rgba,
+            metallic_roughness_mat_id: [0.0, 0.9, 0.0, kind],
+        },
+    );
+}
+
+fn append_night_rain_and_embers(
+    snap: &mut SceneRenderSnapshot,
+    camera_origin: WorldPos,
+    frame_counter: u64,
+) {
+    let t = (frame_counter as f32) * 0.045;
+    let origin_rel = WorldPos::from_micrometers(0, 0, -10 * MICROMETERS_PER_METER)
+        .camera_relative_meters_f32(camera_origin);
+    let hash_u = |n: u32| -> f32 {
+        let mut x = n.wrapping_mul(747796405).wrapping_add(2891336453);
+        x = ((x >> ((x >> 28).wrapping_add(4))) ^ x).wrapping_mul(277803737);
+        ((x >> 22) ^ x) as f32 / (u32::MAX as f32)
+    };
+    // 260 delicate slanted nocturnal rain streaks (skip streaks < 2.2m from camera lens).
+    for i in 0..260_u32 {
+        let rx = (hash_u(i * 3 + 1) - 0.5) * 38.0;
+        let rz = (hash_u(i * 3 + 2) - 0.5) * 38.0;
+        let speed = 10.5 + hash_u(i * 3 + 3) * 4.5;
+        let phase = (hash_u(i * 5 + 7) * 14.0 + t * speed) % 14.0;
+        let y = 13.5 - phase;
+        let wind_drift = phase * 0.14;
+        let px = origin_rel.x + rx - wind_drift;
+        let py = origin_rel.y + y;
+        let pz = origin_rel.z + rz + wind_drift * 0.4;
+        if px * px + py * py + pz * pz < 4.8 {
+            continue;
+        }
+        snap.particles.push(ParticleGpu {
+            pos_size: [px, py, pz, 0.0065],
+            vel_stretch: [-1.4, -9.8, 0.55, 0.36],
+            color_alpha: [0.42, 0.56, 0.84, 0.15],
+        });
+    }
+    // 38 expanding wet puddle splash rings on flagstones.
+    for i in 0..38_u32 {
+        let px = (hash_u(i * 7 + 901) - 0.5) * 26.0;
+        let pz = (hash_u(i * 7 + 902) - 0.5) * 26.0;
+        let ph = (hash_u(i * 7 + 903) + t * 0.9) % 1.0;
+        let r = 0.04 + ph * 0.26;
+        snap.particles.push(ParticleGpu {
+            pos_size: [origin_rel.x + px, origin_rel.y + 0.02, origin_rel.z + pz, r],
+            vel_stretch: [0.0, 0.0, 0.0, -1.0],
+            color_alpha: [0.48, 0.64, 0.86, (1.0 - ph) * 0.28],
+        });
+    }
+    // 28 warm drifting embers rising above lit lanterns & watchtower brazier.
+    let ember_sources = [
+        WorldPos::from_micrometers(-2_800_000, 2_550_000, -17_400_000),
+        WorldPos::from_micrometers( 2_800_000, 2_550_000, -17_400_000),
+        WorldPos::from_micrometers(-2_900_000, 1_350_000, -1_600_000),
+        WorldPos::from_micrometers( 8_200_000, 5_600_000, -11_200_000),
+    ];
+    for i in 0..28_u32 {
+        let src = ember_sources[(i as usize) % ember_sources.len()].camera_relative_meters_f32(camera_origin);
+        let ph = (hash_u(i * 11 + 4001) + t * (0.28 + hash_u(i * 11 + 4002) * 0.25)) % 1.0;
+        let sway_x = DetMath::sin_f32(t * 2.2 + i as f32 * 1.7) * 0.28 * ph;
+        let sway_z = DetMath::cos_f32(t * 1.8 + i as f32 * 2.3) * 0.22 * ph;
+        snap.particles.push(ParticleGpu {
+            pos_size: [src.x + sway_x, src.y + ph * 2.6, src.z + sway_z, 0.032 + (1.0 - ph) * 0.022],
+            vel_stretch: [0.0, 0.0, 0.0, 0.0],
+            color_alpha: [2.2, 0.85, 0.22, (1.0 - ph) * 0.78],
+        });
+    }
+}
+
+/// Pure-presentation Northern Song courtyard set dressing, valley foothills, commercial scan/AI
+/// proof assets, weathering decals, and GPU rain/ember particles for M01.
 /// Strictly downstream of `SimWorld`: zero mutation of `scene.resolved.ron` or gameplay physics.
 fn append_m01_courtyard_dressing(
     snap: &mut SceneRenderSnapshot,
     assets: &CasAssetRegistry,
+    static_mesh_arcs: &BTreeMap<(String, usize), Arc<Vec<VertexData>>>,
+    valley_terrain: &([u8; 32], Arc<Vec<VertexData>>),
     camera_origin: WorldPos,
     flicker: f32,
+    frame_counter: u64,
 ) {
-    // 1. Vast outer damp nocturnal earth skirt hiding the floating terrace edge into horizon mist.
-    snap.append_world_box(
-        camera_origin,
-        WorldPos::from_micrometers(0, -240_000, -10 * MICROMETERS_PER_METER),
-        0,
-        Vec3::new(150.0, 0.2, 150.0),
-        Vec3::ZERO,
-        [0.24, 0.26, 0.28, 1.0],
-        [0.0, 0.94, -0.92, SongMaterialId::RammedEarthLime as u32 as f32],
-    );
+    // 1. Undulating valley foothill heightfield enclosing the courtyard (replaces flat skirt).
+    let terr_tf = WorldPos::ZERO.camera_relative_transform_f32(camera_origin, 0, 0);
+    snap.resident_draws.push(ResidentMeshDraw {
+        mesh_key: valley_terrain.0,
+        vertices: Arc::clone(&valley_terrain.1),
+        uniforms: DrawUniforms {
+            model: terr_tf.to_cols_array_2d(),
+            base_color: [0.34, 0.38, 0.40, 1.0],
+            metallic_roughness_mat_id: [0.0, 0.90, 0.88, SongMaterialId::RammedEarthLime as u32 as f32],
+        },
+        material: None,
+        cast_shadows: false,
+    });
     // Low carved limestone perimeter terrace curbing framing the courtyard flagstones.
     for (cx, cz, sx, sz) in [
         (0.0_f32, -31.0_f32, 42.4_f32, 0.45_f32),
@@ -1413,12 +1760,31 @@ fn append_m01_courtyard_dressing(
         );
     }
 
-    // 2. Curated Northern Song prop placements (strictly outside KeepClearWalkway gameplay paths).
+    // 2. Curated Northern Song props + genuine CC0 scans & Hunyuan3D-2 guardian lions
+    //    (all routed through GPU-resident & Metal 4 static BLAS caches!).
     let props: &[(&str, f32, f32, i32, f32)] = &[
         ("cas://qinghe_1122/song_stone_steps_v1", 0.0, -17.35, 3_141_593, 1.0),
-        ("cas://qinghe_1122/song_wine_jar_cluster_v1", -4.45, -16.95, 250_000, 1.0),
-        ("cas://qinghe_1122/song_grain_sack_stack_v1", 4.35, -16.85, -350_000, 1.0),
-        ("cas://qinghe_1122/song_banner_pole_v1", -5.95, -17.40, 180_000, 1.0),
+        // Proof Asset #2: Pair of AI-generated Northern Song stone guardian lions flanking gatehouse steps (facing South +Z courtyard)
+        ("cas://qinghe_1122/ai_song_guardian_lion_v1", -2.55, -15.90, 0, 1.0),
+        ("cas://qinghe_1122/ai_song_guardian_lion_v1",  2.55, -15.90, 0, 1.0),
+        // Proof Asset #1: Poly Haven CC0 photogrammetry boulder, 2K antique ceramic urns & alpha-card ferns
+        ("cas://qinghe_1122/scan_moss_boulder_v1", -3.95, -14.80, 480_000, 1.05),
+        ("cas://qinghe_1122/scan_moss_boulder_v1",  4.25, -14.65, -920_000, 0.92),
+        ("cas://qinghe_1122/scan_moss_boulder_v1", -13.2, -21.5, 500_000, 1.65),
+        ("cas://qinghe_1122/scan_moss_boulder_v1",  13.4, -20.5, -800_000, 1.75),
+        ("cas://qinghe_1122/scan_antique_jar_v1", -1.62, -16.85, 220_000, 1.0),
+        ("cas://qinghe_1122/scan_antique_jar_v1",  3.42, -16.15, -520_000, 0.96),
+        ("cas://qinghe_1122/scan_antique_jar_v1", -3.35, -2.15, 780_000, 0.92),
+        ("cas://qinghe_1122/scan_courtyard_fern_v1", -3.15, -15.45, 300_000, 1.15),
+        ("cas://qinghe_1122/scan_courtyard_fern_v1",  3.25, -15.30, -1_200_000, 1.10),
+        ("cas://qinghe_1122/scan_courtyard_fern_v1", -4.45, -13.95, 1_900_000, 1.25),
+        ("cas://qinghe_1122/scan_courtyard_fern_v1",  4.55, -13.85, 650_000, 1.12),
+        ("cas://qinghe_1122/scan_courtyard_fern_v1", -2.35, -1.95, 920_000, 0.95),
+        ("cas://qinghe_1122/scan_courtyard_fern_v1", -3.60, -1.20, -450_000, 1.05),
+        // Remaining architectural courtyard props
+        ("cas://qinghe_1122/song_wine_jar_cluster_v1", -5.25, -16.85, 250_000, 1.0),
+        ("cas://qinghe_1122/song_grain_sack_stack_v1", 4.65, -16.85, -350_000, 1.0),
+        ("cas://qinghe_1122/song_banner_pole_v1", -6.25, -17.30, 180_000, 1.0),
         ("cas://qinghe_1122/song_banner_pole_v1", 7.85, -14.80, -240_000, 1.0),
         ("cas://qinghe_1122/song_wooden_cart_v1", -10.8, -8.5, 420_000, 1.0),
         ("cas://qinghe_1122/song_hitching_post_v1", -10.4, -16.2, 0, 1.0),
@@ -1436,13 +1802,10 @@ fn append_m01_courtyard_dressing(
         ("cas://qinghe_1122/song_bamboo_clump_v1", 12.6, -16.8, -1_100_000, 1.05),
         ("cas://qinghe_1122/song_bamboo_clump_v1", -12.8, 2.5, 950_000, 0.92),
         ("cas://qinghe_1122/song_bamboo_clump_v1", 10.6, 2.8, -450_000, 0.95),
-        ("cas://qinghe_1122/song_moss_rock_v1", -13.2, -21.5, 500_000, 1.0),
-        ("cas://qinghe_1122/song_moss_rock_v1", 13.4, -20.5, -800_000, 1.15),
         ("cas://qinghe_1122/song_moss_rock_v1", -12.0, -6.5, 1_250_000, 0.9),
         ("cas://qinghe_1122/song_moss_rock_v1", 12.8, -8.0, -350_000, 1.05),
     ];
 
-    let mut glb_ranges: BTreeMap<(&str, usize), (u32, u32)> = BTreeMap::new();
     for &(uri, wx, wz, yaw, scale) in props {
         let Some(asset) = assets.get(uri) else {
             continue;
@@ -1451,25 +1814,36 @@ fn append_m01_courtyard_dressing(
         let model = wp.camera_relative_transform_f32(camera_origin, yaw, 0)
             * Mat4::from_scale(Vec3::splat(scale));
         for (sm_idx, sm) in asset.submeshes.iter().enumerate() {
-            let (vstart, vcount) = *glb_ranges.entry((uri, sm_idx)).or_insert_with(|| {
-                let start = snap.vertices.len() as u32;
-                snap.vertices.extend_from_slice(&sm.vertices);
-                (start, sm.vertices.len() as u32)
-            });
-            if vcount == 0 {
+            let Some(verts_arc) = static_mesh_arcs.get(&(uri.to_owned(), sm_idx)) else {
                 continue;
-            }
-            snap.custom_draws.push(nomos_rhi::CustomDrawItem {
+            };
+            snap.resident_draws.push(ResidentMeshDraw {
+                mesh_key: sm.mesh_blake3,
+                vertices: Arc::clone(verts_arc),
                 uniforms: DrawUniforms {
                     model: model.to_cols_array_2d(),
                     base_color: sm.base_color,
                     metallic_roughness_mat_id: [sm.metallic, sm.roughness, sm.tex_weight, sm.material_id as f32],
                 },
-                vertex_start: vstart,
-                vertex_count: vcount,
+                material: AssetMaterialOverride::from_submesh(sm),
+                cast_shadows: true,
             });
         }
     }
+
+    // 3. Curated ground PBR weathering decals (moss rings, mud ruts, rainwater stains, soot).
+    push_ground_weather_decal(snap, camera_origin, -2.35, -15.65, 2.6, 2.6, 0, [0.16, 0.24, 0.14, 0.62], 0.0);
+    push_ground_weather_decal(snap, camera_origin,  2.35, -15.65, 2.6, 2.6, 400_000, [0.16, 0.24, 0.14, 0.62], 0.0);
+    push_ground_weather_decal(snap, camera_origin, -3.95, -14.80, 3.6, 3.2, 250_000, [0.14, 0.22, 0.12, 0.68], 0.0);
+    push_ground_weather_decal(snap, camera_origin,  4.25, -14.65, 3.2, 2.9, -450_000, [0.14, 0.22, 0.12, 0.68], 0.0);
+    push_ground_weather_decal(snap, camera_origin, -2.90, -1.60, 2.5, 2.5, 0, [0.16, 0.23, 0.14, 0.58], 0.0);
+    push_ground_weather_decal(snap, camera_origin, -8.5, -9.2, 6.2, 2.2, 280_000, [0.22, 0.16, 0.11, 0.54], 1.0);
+    push_ground_weather_decal(snap, camera_origin, -1.2, -10.5, 5.4, 4.0, 120_000, [0.06, 0.08, 0.11, 0.42], 2.0);
+    push_ground_weather_decal(snap, camera_origin,  5.6, -12.8, 4.8, 3.4, -300_000, [0.08, 0.09, 0.11, 0.36], 2.0);
+    push_ground_weather_decal(snap, camera_origin,  0.0, -16.1, 3.4, 2.1, 0, [0.26, 0.18, 0.12, 0.48], 1.0);
+
+    // 4. GPU atmospheric rain streaks, puddle splash rings & rising lantern embers.
+    append_night_rain_and_embers(snap, camera_origin, frame_counter);
 
     // Soft warm foreground stone-lantern light & volumetric halo framing the scout silhouette.
     let stone_lpos = WorldPos::from_micrometers(-2_900_000, 1_320_000, -1_600_000);

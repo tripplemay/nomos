@@ -143,20 +143,30 @@ float3 clamp_radiance(float3 c, float max_luma) {
     return max(c, float3(0.0, 0.0, 0.0));
 }
 
-float3 eval_sky_radiance(float3 dir, RtFrameUniforms frame) {
+float2 dir_to_equirect(float3 dir) {
+    float3 d = normalize(dir);
+    float u = frac(atan2(d.x, -d.z) / (2.0 * PI) + 0.5);
+    float v = acos(clamp(d.y, -1.0, 1.0)) / PI;
+    return float2(u, v);
+}
+
+float3 eval_sky_radiance(float3 dir, RtFrameUniforms frame, Texture2D<float4> env_hdri, SamplerState linear_sampler, bool clamp_stars) {
     float t = clamp(dir.y, 0.0, 1.0);
+    float2 euv = dir_to_equirect(dir);
+    float3 hdri = env_hdri.SampleLevel(linear_sampler, euv, clamp_stars ? 3.0 : 0.0).rgb;
+    if (clamp_stars) {
+        hdri = clamp_radiance(hdri, 0.45);
+    } else {
+        hdri = clamp_radiance(hdri, 2.2);
+    }
     float3 horizon = (frame.fog_color_density.w > 0.0) ? frame.sky_horizon_wetness.rgb : float3(0.065, 0.085, 0.135);
     float3 zenith = (frame.fog_color_density.w > 0.0) ? frame.sky_zenith_exposure.rgb : float3(0.24, 0.34, 0.54);
-    float cloud = 0.5 + 0.5 * sin(dir.x * 7.2 + sin(dir.z * 5.3) * 1.4) * cos(dir.z * 6.1 - dir.x * 3.8);
     float3 base_sky = lerp(horizon, zenith, pow(t, 0.65));
-    if (frame.fog_color_density.w > 0.0) {
-        base_sky += float3(0.012, 0.020, 0.036) * smoothstep(0.35, 0.85, cloud) * smoothstep(0.0, 0.35, t);
-    }
     float3 sun_dir = normalize(frame.sun_dir_intensity.xyz);
     float sdot = max(dot(dir, sun_dir), 0.0);
-    float sun_glow = pow(sdot, 42.0) * 0.75 + smoothstep(0.9965, 0.9985, sdot) * 2.2;
+    float sun_glow = pow(sdot, 42.0) * 0.48 + smoothstep(0.9965, 0.9985, sdot) * 1.5;
     float amb = max(frame.sun_color_ambient.w, 0.0);
-    return base_sky * (0.65 + 0.75 * amb) + frame.sun_color_ambient.rgb * sun_glow * 0.55;
+    return hdri * 0.36 + base_sky * (0.42 + 0.42 * amb) + frame.sun_color_ambient.rgb * sun_glow * 0.36;
 }
 
 float distribution_ggx(float n_dot_h, float roughness) {
@@ -221,6 +231,9 @@ HitSurface unpack_triangle_hit(
     Texture2DArray<float4> albedo_array,
     Texture2DArray<float4> normal_array,
     Texture2DArray<float4> orm_array,
+    Texture2DArray<float4> asset_albedo_array,
+    Texture2DArray<float4> asset_normal_array,
+    Texture2DArray<float4> asset_orm_array,
     SamplerState linear_sampler,
     RtFrameUniforms frame,
     uint inst_idx,
@@ -257,58 +270,86 @@ HitSurface unpack_triangle_hit(
         smooth_n = -smooth_n;
     }
 
-    float2 uv_scale = compute_box_uv_scale(
-        inst.model,
-        v0.norm_v.xyz,
-        inst.metallic_roughness_mat_id.z,
-        inst.metallic_roughness_mat_id.w
-    );
+    uint flags = inst.mesh_meta.w & 0xFFFFu;
+    bool use_asset_tex = flags >= 100u;
+    float2 uv0;
+    float2 uv1;
+    float2 uv2;
+    float2 uv;
     uint max_layer = max(frame.light_counts_flags.y, 1u) - 1u;
     uint layer = min(uint(max(inst.metallic_roughness_mat_id.w, 0.0) + 0.5), max_layer);
-    if (inst.metallic_roughness_mat_id.z >= 0.0) {
-        if (layer == 8u) { uv_scale *= 0.36; }
-        else if (layer == 6u) { uv_scale *= 0.50; }
+    float3 tex_rgb;
+    float3 nrm_rgb;
+    float4 orm;
+    float tex_weight;
+    if (use_asset_tex) {
+        uint aslice = flags - 100u;
+        uv0 = float2(v0.pos_u.w, v0.norm_v.w);
+        uv1 = float2(v1.pos_u.w, v1.norm_v.w);
+        uv2 = float2(v2.pos_u.w, v2.norm_v.w);
+        uv = uv0 * w0 + uv1 * w1 + uv2 * w2;
+        float3 auvw = float3(uv, float(aslice));
+        tex_rgb = asset_albedo_array.SampleLevel(linear_sampler, auvw, 0.0).rgb;
+        nrm_rgb = asset_normal_array.SampleLevel(linear_sampler, auvw, 0.0).rgb;
+        orm = asset_orm_array.SampleLevel(linear_sampler, auvw, 0.0);
+        tex_weight = 1.0;
+    } else {
+        float2 uv_scale = compute_box_uv_scale(
+            inst.model,
+            v0.norm_v.xyz,
+            inst.metallic_roughness_mat_id.z,
+            inst.metallic_roughness_mat_id.w
+        );
+        if (inst.metallic_roughness_mat_id.z >= 0.0) {
+            if (layer == 8u) { uv_scale *= 0.36; }
+            else if (layer == 6u) { uv_scale *= 0.50; }
+        }
+        uv0 = float2(v0.pos_u.w, v0.norm_v.w) * uv_scale;
+        uv1 = float2(v1.pos_u.w, v1.norm_v.w) * uv_scale;
+        uv2 = float2(v2.pos_u.w, v2.norm_v.w) * uv_scale;
+        uv = uv0 * w0 + uv1 * w1 + uv2 * w2;
+        float3 uvw = float3(uv, float(layer));
+        tex_weight = saturate(abs(inst.metallic_roughness_mat_id.z));
+        tex_rgb = albedo_array.SampleLevel(linear_sampler, uvw, 0.0).rgb;
+        nrm_rgb = normal_array.SampleLevel(linear_sampler, uvw, 0.0).rgb;
+        orm = orm_array.SampleLevel(linear_sampler, uvw, 0.0);
     }
-    float2 uv0 = float2(v0.pos_u.w, v0.norm_v.w) * uv_scale;
-    float2 uv1 = float2(v1.pos_u.w, v1.norm_v.w) * uv_scale;
-    float2 uv2 = float2(v2.pos_u.w, v2.norm_v.w) * uv_scale;
-    float2 uv = uv0 * w0 + uv1 * w1 + uv2 * w2;
-    float3 uvw = float3(uv, float(layer));
-
-    float tex_weight = saturate(abs(inst.metallic_roughness_mat_id.z));
-    float3 tex_rgb = albedo_array.SampleLevel(linear_sampler, uvw, 0.0).rgb;
-    float3 nrm_rgb = normal_array.SampleLevel(linear_sampler, uvw, 0.0).rgb;
-    float4 orm = orm_array.SampleLevel(linear_sampler, uvw, 0.0);
 
     float3 raw_color = inst.base_color.rgb;
     float3 base_albedo = min(raw_color, float3(1.0, 1.0, 1.0)) * lerp(float3(1.0, 1.0, 1.0), tex_rgb, tex_weight);
     float3 emissive = max(raw_color - float3(1.0, 1.0, 1.0), float3(0.0, 0.0, 0.0)) * 2.5;
     float3 tn = lerp(float3(0.0, 0.0, 1.0), nrm_rgb * 2.0 - 1.0, tex_weight);
-    if (layer == 8u) {
-        tn.x *= 1.45;
-        tn.y *= 1.45;
-    } else if (layer == 6u) {
-        tn.x *= 0.26;
-        tn.y *= 0.26;
-    } else if (layer == 12u) {
-        tn.x *= 0.35;
-        tn.y *= 0.35;
-    } else if (layer == 0u) {
-        tn.x *= 0.70;
-        tn.y *= 0.70;
+    if (!use_asset_tex) {
+        if (layer == 8u) {
+            tn.x *= 1.45;
+            tn.y *= 1.45;
+        } else if (layer == 6u) {
+            tn.x *= 0.26;
+            tn.y *= 0.26;
+        } else if (layer == 12u) {
+            tn.x *= 0.35;
+            tn.y *= 0.35;
+        } else if (layer == 0u) {
+            tn.x *= 0.70;
+            tn.y *= 0.70;
+        }
     }
     float3 n = perturb_normal_from_map(smooth_n, wp0, wp1, wp2, uv0, uv1, uv2, tn);
 
     float4 vcolor = v0.color_ao * w0 + v1.color_ao * w1 + v2.color_ao * w2;
-    float baked_ao = saturate(lerp(0.32, 1.0, vcolor.r));
+    float baked_ao = saturate(lerp(use_asset_tex ? 0.45 : 0.32, 1.0, vcolor.r));
     float edge_wear = saturate(vcolor.g);
     float moisture = saturate(vcolor.b);
     float wetness = saturate(frame.sky_horizon_wetness.w);
 
     float ao = lerp(1.0, orm.r, tex_weight) * baked_ao;
-    float roughness = clamp(lerp(inst.metallic_roughness_mat_id.y, orm.g, tex_weight * 0.72), 0.045, 1.0);
-    float metallic = saturate(lerp(inst.metallic_roughness_mat_id.x, orm.b, tex_weight * 0.55));
-    if (layer != 11u) {
+    float roughness = use_asset_tex
+        ? clamp(inst.metallic_roughness_mat_id.y * orm.g, 0.06, 1.0)
+        : clamp(lerp(inst.metallic_roughness_mat_id.y, orm.g, tex_weight * 0.72), 0.045, 1.0);
+    float metallic = use_asset_tex
+        ? saturate(inst.metallic_roughness_mat_id.x * orm.b)
+        : saturate(lerp(inst.metallic_roughness_mat_id.x, orm.b, tex_weight * 0.55));
+    if (!use_asset_tex && layer != 11u) {
         if (edge_wear > 0.01) {
             base_albedo *= (1.0 + edge_wear * 0.16);
             roughness = max(0.12, roughness - edge_wear * 0.14);
@@ -487,7 +528,11 @@ void cs_hw_raytrace(
     uniform WTexture2D<float> g_out_spec_hit_dist,
     uniform WTexture2D<float> g_out_reactive,
     uniform Texture2DArray<float4> g_normal_array,
-    uniform Texture2DArray<float4> g_orm_array
+    uniform Texture2DArray<float4> g_orm_array,
+    uniform Texture2DArray<float4> g_asset_albedo_array,
+    uniform Texture2DArray<float4> g_asset_normal_array,
+    uniform Texture2DArray<float4> g_asset_orm_array,
+    uniform Texture2D<float4> g_env_hdri
 ) {
     RtFrameUniforms frame = g_frame;
     uint width = frame.frame_dims_masks.x;
@@ -521,12 +566,33 @@ void cs_hw_raytrace(
     primary_ray.TMin = 0.01;
     primary_ray.TMax = max_dist;
 
-    RayQuery<RAY_FLAG_FORCE_OPAQUE> q_primary;
-    q_primary.TraceRayInline(g_tlas, RAY_FLAG_FORCE_OPAQUE, primary_mask, primary_ray);
-    while (q_primary.Proceed()) {}
+    RayQuery<RAY_FLAG_NONE> q_primary;
+    q_primary.TraceRayInline(g_tlas, RAY_FLAG_NONE, primary_mask, primary_ray);
+    while (q_primary.Proceed()) {
+        if (q_primary.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE) {
+            uint ci = q_primary.CandidateInstanceIndex();
+            uint cp = q_primary.CandidatePrimitiveIndex();
+            float2 cb = q_primary.CandidateTriangleBarycentrics();
+            RtInstanceData cinst = g_instances[ci];
+            uint cflags = cinst.mesh_meta.w & 0xFFFFu;
+            if (cflags >= 100u && (cinst.mesh_meta.w & 0x10000u) != 0u) {
+                uint vbase = cinst.mesh_meta.x + cp * 3u;
+                float2 uv0 = float2(g_vertices[vbase + 0u].pos_u.w, g_vertices[vbase + 0u].norm_v.w);
+                float2 uv1 = float2(g_vertices[vbase + 1u].pos_u.w, g_vertices[vbase + 1u].norm_v.w);
+                float2 uv2 = float2(g_vertices[vbase + 2u].pos_u.w, g_vertices[vbase + 2u].norm_v.w);
+                float2 cuv = uv0 * (1.0 - cb.x - cb.y) + uv1 * cb.x + uv2 * cb.y;
+                float ca = g_asset_albedo_array.SampleLevel(g_linear_sampler, float3(cuv, float(cflags - 100u)), 0.0).a;
+                if (ca >= 0.45) {
+                    q_primary.CommitNonOpaqueTriangleHit();
+                }
+            } else {
+                q_primary.CommitNonOpaqueTriangleHit();
+            }
+        }
+    }
 
     if (q_primary.CommittedStatus() != COMMITTED_TRIANGLE_HIT) {
-        float3 sky = eval_sky_radiance(ray_dir, frame) * exposure;
+        float3 sky = eval_sky_radiance(ray_dir, frame, g_env_hdri, g_linear_sampler, false) * exposure;
         g_out_noisy_radiance.Store(tid.xy, float4(sky, 1.0));
         g_out_depth.Store(tid.xy, 1.0);
         g_out_motion.Store(tid.xy, float2(0.0, 0.0));
@@ -545,6 +611,9 @@ void cs_hw_raytrace(
         g_albedo_array,
         g_normal_array,
         g_orm_array,
+        g_asset_albedo_array,
+        g_asset_normal_array,
+        g_asset_orm_array,
         g_linear_sampler,
         frame,
         q_primary.CommittedInstanceIndex(),
@@ -598,6 +667,9 @@ void cs_hw_raytrace(
                 g_albedo_array,
                 g_normal_array,
                 g_orm_array,
+                g_asset_albedo_array,
+                g_asset_normal_array,
+                g_asset_orm_array,
                 g_linear_sampler,
                 frame,
                 q_gi.CommittedInstanceIndex(),
@@ -615,7 +687,7 @@ void cs_hw_raytrace(
             b_direct += clamp_radiance(eval_unshadowed_point_lights_diffuse(bsurf, frame), (fog_density_gi > 0.0) ? 0.45 : 3.2);
             sample_inc = bsurf.emissive * gi_emissive_w + b_direct;
         } else {
-            sample_inc = eval_sky_radiance(gi_dir, frame);
+            sample_inc = eval_sky_radiance(gi_dir, frame, g_env_hdri, g_linear_sampler, true);
         }
         indirect_incoming += clamp_radiance(sample_inc, gi_cap);
     }
@@ -629,7 +701,7 @@ void cs_hw_raytrace(
     float rough_fade = smoothstep(0.55, 0.24, surf.roughness);
     float3 refl_ideal = reflect(ray_dir, surf.normal);
     float spec_hit_dist = 0.0;
-    float3 spec_incoming = eval_sky_radiance(refl_ideal, frame);
+    float3 spec_incoming = eval_sky_radiance(refl_ideal, frame, g_env_hdri, g_linear_sampler, true);
     if (rough_fade > 0.02) {
         float2 u_spec = spatio_temporal_rand2(tid.xy, frame_idx, 3u);
         float3 spec_dir = sample_cone_direction(refl_ideal, surf.roughness * surf.roughness * 0.28, u_spec);
@@ -655,6 +727,9 @@ void cs_hw_raytrace(
                 g_albedo_array,
                 g_normal_array,
                 g_orm_array,
+                g_asset_albedo_array,
+                g_asset_normal_array,
+                g_asset_orm_array,
                 g_linear_sampler,
                 frame,
                 q_spec.CommittedInstanceIndex(),
@@ -673,7 +748,7 @@ void cs_hw_raytrace(
             float3 r_em = clamp_radiance(rsurf.emissive, (fog_density_gi > 0.0) ? 0.55 : 4.2);
             traced_spec = r_em + r_direct;
         } else {
-            traced_spec = eval_sky_radiance(spec_dir, frame);
+            traced_spec = eval_sky_radiance(spec_dir, frame, g_env_hdri, g_linear_sampler, true);
         }
         float spec_cap = (fog_density_gi > 0.0) ? 1.15 : 4.2;
         spec_incoming = lerp(spec_incoming, clamp_radiance(traced_spec, spec_cap), rough_fade);

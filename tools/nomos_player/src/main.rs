@@ -3401,13 +3401,15 @@ fn run_capture_golden_shots(app: &mut PlayerApp, out_dir: &Path) -> Result<(), S
         let path = out_dir.join(fname);
         frame.write_png(&path).map_err(|e| e.to_string())?;
         println!(
-            "[golden-shots] saved {} | non_bg_px={} | draws={} custom={} decals={} halos={}",
+            "[golden-shots] saved {} | non_bg_px={} | draws={} res={} custom={} decals={} wdecals={} parts={}",
             path.display(),
             frame.non_background_pixels,
             snap.draws.len(),
+            snap.resident_draws.len(),
             snap.custom_draws.len(),
             snap.decals.len(),
-            snap.halos.len()
+            snap.weather_decals.len(),
+            snap.particles.len()
         );
         Ok(())
     };
@@ -3476,6 +3478,23 @@ fn run_capture_golden_shots(app: &mut PlayerApp, out_dir: &Path) -> Result<(), S
         "G6_cutaway_interior_closeup.png",
     )?;
 
+    // G7: Commercial Asset Showcase Closeup (AI Guardian Lion + CC0 Boulder + Alpha-Card Ferns + 2K Antique Jar)
+    q.reset();
+    q.roof_cutaway_active = false;
+    q.visual_frame_counter = 28;
+    q.switch_camera_rig(CameraRigMode::FreeFlight);
+    q.camera.free_input.pivot =
+        nomos_core::WorldPos::from_micrometers(-1_150_000, 1_850_000, -10_450_000);
+    q.camera.free_input.yaw_micro_rad = 185_000;
+    q.camera.free_input.pitch_micro_rad = -120_000;
+    save_raster(
+        &mut surf,
+        q,
+        &app.shaders,
+        "GOLDEN G7: COMMERCIAL SCAN AND AI ASSETS",
+        "G7_commercial_assets_closeup.png",
+    )?;
+
     // G5: Apple Metal 4 Hardware RT + MetalFX Temporal Denoiser (firefly-free)
     #[cfg(target_os = "macos")]
     {
@@ -3500,7 +3519,7 @@ fn run_capture_golden_shots(app: &mut PlayerApp, out_dir: &Path) -> Result<(), S
                 .map_err(|e| e.to_string())?;
             last = Some(res);
         }
-        let rt_frame = last.expect("8 RT frames");
+        let rt_frame = last.expect("16 RT frames");
         let hud_canvas = render_hud_canvas(&q.build_hud_state(
             60,
             Some("GOLDEN G5: METAL 4 HW RT + METALFX".to_owned()),
@@ -3519,10 +3538,56 @@ fn run_capture_golden_shots(app: &mut PlayerApp, out_dir: &Path) -> Result<(), S
         let path = out_dir.join("G5_metal_hw_rt_tactical.png");
         comp.write_png(&path).map_err(|e| e.to_string())?;
         println!(
-            "[golden-shots] saved {} | luma_var={:.6}->{:.6}",
+            "[golden-shots] saved {} | luma_var={:.6}->{:.6} | blas={} inst={}",
             path.display(),
             rt_frame.noisy_luma_variance,
-            rt_frame.denoised_luma_variance
+            rt_frame.denoised_luma_variance,
+            rt_frame.blas_count,
+            rt_frame.tlas_instance_count
+        );
+
+        // G8: Commercial Assets Closeup in Apple Metal 4 HW RT (per-asset Texture2DArray + alpha-cutout ferns + HDRI)
+        q.switch_camera_rig(CameraRigMode::FreeFlight);
+        q.camera.free_input.pivot =
+            nomos_core::WorldPos::from_micrometers(-1_150_000, 1_850_000, -10_450_000);
+        q.camera.free_input.yaw_micro_rad = 185_000;
+        q.camera.free_input.pitch_micro_rad = -120_000;
+        let mut last_g8 = None;
+        for f in 0..12_u32 {
+            let (snap, cam) = q.build_snapshot(rt_w, rt_h);
+            let cfg = MetalRtFrameConfig {
+                frame_index: f,
+                reset_history: f == 0,
+                enable_metalfx_denoiser: true,
+                capture_noisy_comparison: false,
+                cutaway_roof_boxes: q.build_cutaway_roof_boxes(cam.origin),
+                ..MetalRtFrameConfig::default()
+            };
+            last_g8 = Some(rt.render_scene(&app.rt_shader, &snap, &cfg).map_err(|e| e.to_string())?);
+        }
+        let g8_frame = last_g8.expect("12 G8 RT frames");
+        let g8_hud = render_hud_canvas(&q.build_hud_state(
+            60,
+            Some("GOLDEN G8: COMMERCIAL ASSETS (METAL 4 RT)".to_owned()),
+            None,
+            true,
+            Some("RT:METAL-HW+FX"),
+        ));
+        let g8_comp = surf
+            .composite_rgba8_with_hud_offscreen(
+                &g8_frame.frame.rgba8,
+                rt_w,
+                rt_h,
+                Some((&g8_hud.pixels, HUD_WIDTH, HUD_HEIGHT)),
+            )
+            .map_err(|e| e.to_string())?;
+        let g8_path = out_dir.join("G8_commercial_assets_rt.png");
+        g8_comp.write_png(&g8_path).map_err(|e| e.to_string())?;
+        println!(
+            "[golden-shots] saved {} | blas={} inst={}",
+            g8_path.display(),
+            g8_frame.blas_count,
+            g8_frame.tlas_instance_count
         );
     }
     Ok(())

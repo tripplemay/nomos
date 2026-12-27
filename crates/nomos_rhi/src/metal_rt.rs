@@ -20,6 +20,8 @@ use objc2::{msg_send, sel, Encode, Encoding};
 use objc2_foundation::{NSArray, NSString};
 use objc2_metal::*;
 
+use crate::env_hdri::EnvHdriMap;
+use crate::gltf_loader::EmbeddedTextureRgba8;
 use crate::material_bank::PbrMaterialBank;
 use crate::scene_renderer::{
     unit_cube_vertices, PointLightGpu, RenderedFrame, SceneRenderSnapshot, VertexData,
@@ -31,6 +33,8 @@ pub use crate::{
     MetalFxDenoiserMode, MetalRtCapabilities, MetalRtCutawayRoof, MetalRtFrameConfig,
     MetalRtRenderedFrame,
 };
+
+const ASSET_RT_TEX_SIZE: u32 = 1024;
 
 #[link(name = "CoreGraphics", kind = "framework")]
 extern "C" {}
@@ -135,6 +139,23 @@ struct CachedRtBank {
     orm: Retained<ProtocolObject<dyn MTLTexture>>,
 }
 
+struct CachedBlas {
+    _vbuf: Retained<ProtocolObject<dyn MTLBuffer>>,
+    blas: Retained<ProtocolObject<dyn MTLAccelerationStructure>>,
+}
+
+struct CachedRtAssetArrays {
+    key_blake3: [u8; 32],
+    albedo: Retained<ProtocolObject<dyn MTLTexture>>,
+    normal: Retained<ProtocolObject<dyn MTLTexture>>,
+    orm: Retained<ProtocolObject<dyn MTLTexture>>,
+}
+
+struct CachedRtEnvHdri {
+    blake3: [u8; 32],
+    tex: Retained<ProtocolObject<dyn MTLTexture>>,
+}
+
 /// Persistent native Apple Silicon Metal 4 Hardware Ray Tracing + MetalFX Denoiser backend.
 pub struct MetalRayTracingBackend {
     device: Retained<ProtocolObject<dyn MTLDevice>>,
@@ -143,6 +164,10 @@ pub struct MetalRayTracingBackend {
     capabilities: MetalRtCapabilities,
     pipelines: Option<CachedRtPipelines>,
     cube_blas: Option<Retained<ProtocolObject<dyn MTLAccelerationStructure>>>,
+    blas_cache: BTreeMap<[u8; 32], CachedBlas>,
+    asset_tex_cache: Option<CachedRtAssetArrays>,
+    env_cache: Option<CachedRtEnvHdri>,
+    fallback_env: EnvHdriMap,
     targets: Option<CachedRtTargets>,
     bank_cache: Option<CachedRtBank>,
     prev_view_proj: Option<[[f32; 4]; 4]>,
@@ -349,7 +374,9 @@ impl MetalRayTracingBackend {
             capabilities: MetalRtCapabilities {
                 device_name, supports_raytracing, supports_metalfx_temporal_denoiser, supports_metal4_fx,
             },
-            pipelines: None, cube_blas: None, targets: None, bank_cache: None, prev_view_proj: None, has_history: false,
+            pipelines: None, cube_blas: None, blas_cache: BTreeMap::new(),
+            asset_tex_cache: None, env_cache: None, fallback_env: EnvHdriMap::fallback_night(),
+            targets: None, bank_cache: None, prev_view_proj: None, has_history: false,
         })
     }
 
@@ -470,9 +497,23 @@ impl MetalRayTracingBackend {
         let cube_blas = self.ensure_cube_blas()?;
         self.ensure_targets(width, height, config.enable_metalfx_denoiser)?;
 
-        let fallback_verts = [VertexData::zeroed()];
-        let vert_slice = if snapshot.vertices.is_empty() { &fallback_verts[..] } else { &snapshot.vertices[..] };
-        let vertex_buf = new_shared_buffer(&self.device, bytemuck::cast_slice(vert_slice), "rt_vertices")?;
+        // Build vertex buffer combining snapshot.vertices + deduplicated resident_draws slices.
+        let mut combined_verts: Vec<VertexData> = if snapshot.vertices.is_empty() {
+            vec![VertexData::zeroed()]
+        } else {
+            snapshot.vertices.clone()
+        };
+        let mut res_vert_ranges: BTreeMap<[u8; 32], (u32, u32)> = BTreeMap::new();
+        for rd in &snapshot.resident_draws {
+            let vcount = ((rd.vertices.len() / 3) * 3) as u32;
+            if vcount == 0 { continue; }
+            res_vert_ranges.entry(rd.mesh_key).or_insert_with(|| {
+                let start = combined_verts.len() as u32;
+                combined_verts.extend_from_slice(&rd.vertices[..vcount as usize]);
+                (start, vcount)
+            });
+        }
+        let vertex_buf = new_shared_buffer(&self.device, bytemuck::cast_slice(&combined_verts), "rt_vertices")?;
 
         let upload_array = |bank: &PbrMaterialBank, data: &[u8]| -> Result<Retained<ProtocolObject<dyn MTLTexture>>, RhiError> {
             let desc = MTLTextureDescriptor::new();
@@ -517,30 +558,166 @@ impl MetalRayTracingBackend {
                 orm: upload_array(bank, &bank.orm_layers_rgba8)?,
             });
         }
+
+        // Upload real equirectangular HDRI mip 0 for Metal 4 RT sky & specular parity.
+        let env_ref: &EnvHdriMap = snapshot.env_hdri.as_deref().unwrap_or(&self.fallback_env);
+        if self.env_cache.as_ref().is_none_or(|e| e.blake3 != env_ref.blake3) {
+            let m0 = &env_ref.mips[0];
+            let edesc = MTLTextureDescriptor::new();
+            edesc.setTextureType(MTLTextureType::Type2D);
+            edesc.setPixelFormat(MTLPixelFormat::RGBA16Float);
+            // SAFETY: HDRI mip 0 dimensions are strictly positive.
+            unsafe {
+                edesc.setWidth(m0.width.max(1) as usize);
+                edesc.setHeight(m0.height.max(1) as usize);
+            }
+            edesc.setStorageMode(MTLStorageMode::Shared);
+            edesc.setUsage(MTLTextureUsage::ShaderRead);
+            let etex = self.device.newTextureWithDescriptor(&edesc)
+                .ok_or_else(|| RhiError::Backend("failed creating Metal RT HDRI texture".to_owned()))?;
+            let bpr = (m0.width as usize) * 8;
+            let region = MTLRegion {
+                origin: MTLOrigin { x: 0, y: 0, z: 0 },
+                size: MTLSize { width: m0.width as usize, height: m0.height as usize, depth: 1 },
+            };
+            // SAFETY: `m0.rgba16f_bytes` contains `width * height * 8` bytes.
+            unsafe {
+                let ptr = NonNull::new(m0.rgba16f_bytes.as_ptr().cast_mut().cast::<c_void>())
+                    .ok_or_else(|| RhiError::Backend("null HDRI ptr".to_owned()))?;
+                etex.replaceRegion_mipmapLevel_withBytes_bytesPerRow(region, 0, ptr, bpr);
+            }
+            self.env_cache = Some(CachedRtEnvHdri { blake3: env_ref.blake3, tex: etex });
+        }
+
+        // Collect unique per-asset PBR material sets used by `resident_draws`.
+        type MatKey = ([u8; 32], [u8; 32], [u8; 32]);
+        let mut mat_slice_map: BTreeMap<MatKey, u32> = BTreeMap::new();
+        let mut mat_sets: Vec<(
+            Option<&EmbeddedTextureRgba8>,
+            Option<&EmbeddedTextureRgba8>,
+            Option<&EmbeddedTextureRgba8>,
+        )> = Vec::new();
+        let mut asset_hasher = blake3::Hasher::new();
+        for rd in &snapshot.resident_draws {
+            let Some(m) = rd.material.as_ref() else { continue; };
+            let k: MatKey = (
+                m.albedo.as_ref().map_or([0; 32], |t| t.blake3),
+                m.normal.as_ref().map_or([0; 32], |t| t.blake3),
+                m.orm.as_ref().map_or([0; 32], |t| t.blake3),
+            );
+            if let Entry::Vacant(e) = mat_slice_map.entry(k) {
+                e.insert(mat_sets.len() as u32);
+                asset_hasher.update(&k.0);
+                asset_hasher.update(&k.1);
+                asset_hasher.update(&k.2);
+                mat_sets.push((m.albedo.as_deref(), m.normal.as_deref(), m.orm.as_deref()));
+            }
+        }
+        let asset_key = *asset_hasher.finalize().as_bytes();
+        if self.asset_tex_cache.as_ref().is_none_or(|c| c.key_blake3 != asset_key) {
+            let slices = mat_sets.len().max(1);
+            let tex_sz = if mat_sets.is_empty() { 4 } else { ASSET_RT_TEX_SIZE };
+            let make_arr = |srgb: bool, pick_fallback: [u8; 4], slot: usize| -> Result<Retained<ProtocolObject<dyn MTLTexture>>, RhiError> {
+                let desc = MTLTextureDescriptor::new();
+                desc.setTextureType(MTLTextureType::Type2DArray);
+                desc.setPixelFormat(if srgb { MTLPixelFormat::RGBA8Unorm_sRGB } else { MTLPixelFormat::RGBA8Unorm });
+                // SAFETY: `tex_sz` and `slices` are strictly positive.
+                unsafe {
+                    desc.setWidth(tex_sz as usize);
+                    desc.setHeight(tex_sz as usize);
+                    desc.setArrayLength(slices);
+                }
+                desc.setStorageMode(MTLStorageMode::Shared);
+                desc.setUsage(MTLTextureUsage::ShaderRead);
+                let tex = self.device.newTextureWithDescriptor(&desc)
+                    .ok_or_else(|| RhiError::Backend("failed creating Metal RT asset Texture2DArray".to_owned()))?;
+                let bpr = (tex_sz * 4) as usize;
+                let bpi = bpr * tex_sz as usize;
+                let region = MTLRegion {
+                    origin: MTLOrigin { x: 0, y: 0, z: 0 },
+                    size: MTLSize { width: tex_sz as usize, height: tex_sz as usize, depth: 1 },
+                };
+                for slice in 0..slices {
+                    let chosen = mat_sets.get(slice).and_then(|s| match slot {
+                        0 => s.0,
+                        1 => s.1,
+                        _ => s.2,
+                    });
+                    let buf: Vec<u8> = match chosen {
+                        Some(img) if img.width == tex_sz && img.height == tex_sz => img.rgba8.clone(),
+                        Some(img) => {
+                            let rgba = image::RgbaImage::from_raw(img.width, img.height, img.rgba8.clone())
+                                .ok_or_else(|| RhiError::Validation("invalid embedded image dims".to_owned()))?;
+                            image::imageops::resize(&rgba, tex_sz, tex_sz, image::imageops::FilterType::Triangle).into_raw()
+                        }
+                        None => pick_fallback.repeat((tex_sz * tex_sz) as usize),
+                    };
+                    // SAFETY: `buf` holds exactly `tex_sz * tex_sz * 4` RGBA8 bytes.
+                    unsafe {
+                        let ptr = NonNull::new(buf.as_ptr().cast_mut().cast::<c_void>())
+                            .ok_or_else(|| RhiError::Backend("null asset tex slice ptr".to_owned()))?;
+                        tex.replaceRegion_mipmapLevel_slice_withBytes_bytesPerRow_bytesPerImage(
+                            region, 0, slice, ptr, bpr, bpi,
+                        );
+                    }
+                }
+                Ok(tex)
+            };
+            self.asset_tex_cache = Some(CachedRtAssetArrays {
+                key_blake3: asset_key,
+                albedo: make_arr(true, [255, 255, 255, 255], 0)?,
+                normal: make_arr(false, [128, 128, 255, 255], 1)?,
+                orm: make_arr(false, [255, 255, 255, 0], 2)?,
+            });
+        }
+
         let bank_tex = self.bank_cache.as_ref().expect("RT material bank cached");
+        let asset_tex = self.asset_tex_cache.as_ref().expect("RT asset tex cached");
+        let env_tex = &self.env_cache.as_ref().expect("RT env HDRI cached").tex;
 
         let cmd_buf = self.queue.commandBuffer().ok_or_else(|| RhiError::Backend("commandBuffer returned None".to_owned()))?;
         let mut blas_list: Vec<Retained<ProtocolObject<dyn MTLAccelerationStructure>>> = vec![cube_blas];
+        let mut resident_blas_idx: BTreeMap<[u8; 32], u32> = BTreeMap::new();
+        let mut missing_res_blas: Vec<([u8; 32], u32, u32)> = Vec::new();
+        for (&mesh_key, &(vstart, vcount)) in &res_vert_ranges {
+            if let Some(cached) = self.blas_cache.get(&mesh_key) {
+                resident_blas_idx.insert(mesh_key, blas_list.len() as u32);
+                blas_list.push(cached.blas.clone());
+            } else {
+                resident_blas_idx.insert(mesh_key, blas_list.len() as u32 + missing_res_blas.len() as u32);
+                missing_res_blas.push((mesh_key, vstart, vcount));
+            }
+        }
+
         let mut custom_blas_map: BTreeMap<(u32, u32), u32> = BTreeMap::new();
         let mut custom_ranges: Vec<(u32, u32)> = Vec::new();
         let mut keepalive_bufs: Vec<Retained<ProtocolObject<dyn MTLBuffer>>> = Vec::new();
 
+        let base_dyn_blas_idx = blas_list.len() as u32 + missing_res_blas.len() as u32;
         for cd in &snapshot.custom_draws {
             let vcount = (cd.vertex_count / 3) * 3;
             let end = cd.vertex_start.saturating_add(vcount) as usize;
             if vcount > 0 && end <= snapshot.vertices.len() {
                 let key = (cd.vertex_start, vcount);
                 if let Entry::Vacant(e) = custom_blas_map.entry(key) {
-                    e.insert(blas_list.len() as u32 + custom_ranges.len() as u32);
+                    e.insert(base_dyn_blas_idx + custom_ranges.len() as u32);
                     custom_ranges.push(key);
                 }
             }
         }
-        if !custom_ranges.is_empty() {
+        if !missing_res_blas.is_empty() || !custom_ranges.is_empty() {
             let blas_enc = cmd_buf.accelerationStructureCommandEncoder()
                 .ok_or_else(|| RhiError::Backend("custom BLAS encoder returned None".to_owned()))?;
+            for (mesh_key, vstart, vcount) in missing_res_blas {
+                let slice = &combined_verts[vstart as usize..(vstart + vcount) as usize];
+                let sub_buf = new_shared_buffer(&self.device, bytemuck::cast_slice(slice), "res_blas_vbuf")?;
+                let (blas, scratch) = build_triangle_blas_on_encoder(&self.device, &blas_enc, &sub_buf, (vcount / 3) as usize)?;
+                blas_list.push(blas.clone());
+                self.blas_cache.insert(mesh_key, CachedBlas { _vbuf: sub_buf, blas });
+                keepalive_bufs.push(scratch);
+            }
             for (vstart, vcount) in custom_ranges {
-                let sub_buf = new_shared_buffer(&self.device, bytemuck::cast_slice(&snapshot.vertices[vstart as usize..(vstart + vcount) as usize]), "custom_blas_vbuf")?;
+                let sub_buf = new_shared_buffer(&self.device, bytemuck::cast_slice(&combined_verts[vstart as usize..(vstart + vcount) as usize]), "custom_blas_vbuf")?;
                 let (blas, scratch) = build_triangle_blas_on_encoder(&self.device, &blas_enc, &sub_buf, (vcount / 3) as usize)?;
                 blas_list.push(blas);
                 keepalive_bufs.push(sub_buf);
@@ -549,21 +726,22 @@ impl MetalRayTracingBackend {
             blas_enc.endEncoding();
         }
 
-        let inst_opts = MTLAccelerationStructureInstanceOptions::Opaque | MTLAccelerationStructureInstanceOptions::DisableTriangleCulling;
+        let opaque_opts = MTLAccelerationStructureInstanceOptions::Opaque | MTLAccelerationStructureInstanceOptions::DisableTriangleCulling;
+        let alpha_opts = MTLAccelerationStructureInstanceOptions::DisableTriangleCulling;
         let std_mask = u32::from(GeometryVisibilityMask::STANDARD_OPAQUE.0);
-        let cap = snapshot.draws.len() + snapshot.custom_draws.len() + config.cutaway_roof_boxes.len() + 1;
+        let cap = snapshot.draws.len() + snapshot.custom_draws.len() + snapshot.resident_draws.len() + config.cutaway_roof_boxes.len() + 1;
         let (mut tlas_descs, mut gpu_instances) = (Vec::with_capacity(cap), Vec::with_capacity(cap));
 
         let mut real_instance_count = 0_u32;
-        let mut push_inst = |model: [[f32; 4]; 4], base_color: [f32; 4], mr_mat: [f32; 4], mask: u32, blas_idx: u32, meta: [u32; 4]| {
+        let mut push_inst = |model: [[f32; 4]; 4], base_color: [f32; 4], mr_mat: [f32; 4], mask: u32, blas_idx: u32, meta: [u32; 4], opts: MTLAccelerationStructureInstanceOptions| {
             tlas_descs.push(MTLAccelerationStructureInstanceDescriptor {
-                transformationMatrix: mat4_to_packed_4x3(model), options: inst_opts, mask,
+                transformationMatrix: mat4_to_packed_4x3(model), options: opts, mask,
                 intersectionFunctionTableOffset: 0, accelerationStructureIndex: blas_idx,
             });
             gpu_instances.push(RtInstanceData { model, base_color, metallic_roughness_mat_id: mr_mat, mesh_meta: meta });
         };
         for d in &snapshot.draws {
-            push_inst(d.uniforms.model, d.uniforms.base_color, d.uniforms.metallic_roughness_mat_id, std_mask, 0, [0, UNIT_CUBE_VERTEX_COUNT, std_mask, 0]);
+            push_inst(d.uniforms.model, d.uniforms.base_color, d.uniforms.metallic_roughness_mat_id, std_mask, 0, [0, UNIT_CUBE_VERTEX_COUNT, std_mask, 0], opaque_opts);
             real_instance_count += 1;
         }
         for cd in &snapshot.custom_draws {
@@ -576,17 +754,40 @@ impl MetalRayTracingBackend {
                 } else {
                     std_mask
                 };
-                push_inst(cd.uniforms.model, cd.uniforms.base_color, mr, mask, bidx, [cd.vertex_start, vcount, mask, 1]);
+                push_inst(cd.uniforms.model, cd.uniforms.base_color, mr, mask, bidx, [cd.vertex_start, vcount, mask, 1], opaque_opts);
                 real_instance_count += 1;
             }
         }
+        for rd in &snapshot.resident_draws {
+            let (Some(&(vstart, vcount)), Some(&bidx)) = (res_vert_ranges.get(&rd.mesh_key), resident_blas_idx.get(&rd.mesh_key)) else {
+                continue;
+            };
+            let (flags, opts) = if let Some(m) = rd.material.as_ref() {
+                let k: MatKey = (
+                    m.albedo.as_ref().map_or([0; 32], |t| t.blake3),
+                    m.normal.as_ref().map_or([0; 32], |t| t.blake3),
+                    m.orm.as_ref().map_or([0; 32], |t| t.blake3),
+                );
+                let slice = mat_slice_map.get(&k).copied().unwrap_or(0);
+                if m.alpha_cutoff > 0.001 {
+                    ((100 + slice) | 0x10000, alpha_opts)
+                } else {
+                    (100 + slice, opaque_opts)
+                }
+            } else {
+                (1, opaque_opts)
+            };
+            let mask = if rd.cast_shadows { std_mask } else { u32::from(GeometryVisibilityMask::PRIMARY_VISIBLE.0) };
+            push_inst(rd.uniforms.model, rd.uniforms.base_color, rd.uniforms.metallic_roughness_mat_id, mask, bidx, [vstart, vcount, mask, flags], opts);
+            real_instance_count += 1;
+        }
         for roof in &config.cutaway_roof_boxes {
             let mask = u32::from(roof.visibility_mask.0);
-            push_inst(roof.model, roof.base_color, [0.0, 0.85, 0.5, 11.0], mask, 0, [0, UNIT_CUBE_VERTEX_COUNT, mask, 2]);
+            push_inst(roof.model, roof.base_color, [0.0, 0.85, 0.5, 11.0], mask, 0, [0, UNIT_CUBE_VERTEX_COUNT, mask, 2], opaque_opts);
             real_instance_count += 1;
         }
         if real_instance_count == 0 {
-            push_inst(Mat4::IDENTITY.to_cols_array_2d(), [0.0; 4], [0.0, 1.0, 0.0, 0.0], 0, 0, [0, UNIT_CUBE_VERTEX_COUNT, 0, 0]);
+            push_inst(Mat4::IDENTITY.to_cols_array_2d(), [0.0; 4], [0.0, 1.0, 0.0, 0.0], 0, 0, [0, UNIT_CUBE_VERTEX_COUNT, 0, 0], opaque_opts);
         }
 
         // SAFETY: `MTLAccelerationStructureInstanceDescriptor` is a `#[repr(C)]` plain struct (64B).
@@ -663,6 +864,10 @@ impl MetalRayTracingBackend {
                 enc.setTexture_atIndex(Some(&targets.reactive), 9);
                 enc.setTexture_atIndex(Some(&bank_tex.normal), 10);
                 enc.setTexture_atIndex(Some(&bank_tex.orm), 11);
+                enc.setTexture_atIndex(Some(&asset_tex.albedo), 12);
+                enc.setTexture_atIndex(Some(&asset_tex.normal), 13);
+                enc.setTexture_atIndex(Some(&asset_tex.orm), 14);
+                enc.setTexture_atIndex(Some(env_tex), 15);
                 enc.setSamplerState_atIndex(Some(&self.sampler), 0);
             }
             enc.dispatchThreads_threadsPerThreadgroup(grid, tg);
@@ -719,17 +924,17 @@ impl MetalRayTracingBackend {
         {
             let enc = cmd_buf.computeCommandEncoder().ok_or_else(|| RhiError::Backend("computeCommandEncoder (tonemap) None".to_owned()))?;
             enc.setComputePipelineState(&pipes.tonemap_pso);
-            // SAFETY: `cs_tonemap_to_rgba8` binds `g_hdr_in` at texture(12) and `g_ldr_out` at texture(13).
+            // SAFETY: `cs_tonemap_to_rgba8` binds `g_hdr_in` at texture(16) and `g_ldr_out` at texture(17).
             unsafe {
-                enc.setTexture_atIndex(Some(final_hdr_tex), 12);
-                enc.setTexture_atIndex(Some(&targets.ldr_denoised), 13);
+                enc.setTexture_atIndex(Some(final_hdr_tex), 16);
+                enc.setTexture_atIndex(Some(&targets.ldr_denoised), 17);
             }
             enc.dispatchThreads_threadsPerThreadgroup(grid, tg);
             if config.capture_noisy_comparison {
                 // SAFETY: Second dispatch tonemaps pre-denoiser radiance for honest A/B comparison.
                 unsafe {
-                    enc.setTexture_atIndex(Some(&targets.noisy_radiance), 12);
-                    enc.setTexture_atIndex(Some(&targets.ldr_noisy), 13);
+                    enc.setTexture_atIndex(Some(&targets.noisy_radiance), 16);
+                    enc.setTexture_atIndex(Some(&targets.ldr_noisy), 17);
                 }
                 enc.dispatchThreads_threadsPerThreadgroup(grid, tg);
             }

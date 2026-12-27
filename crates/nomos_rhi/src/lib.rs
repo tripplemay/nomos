@@ -16,6 +16,7 @@ pub mod backend_vulkan;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod backend_wgpu;
 pub mod distill;
+pub mod env_hdri;
 pub mod gltf_loader;
 pub mod graph;
 pub mod material_bank;
@@ -53,8 +54,11 @@ pub use distill::{
     distill_scene_to_webgpu_bundle, DistilledAssetEntry, DistilledBundleReport,
     WebGpuDistillConfig, KTX2_IDENTIFIER, MESHLETS_BIN_MAGIC, WEBGPU_MAX_BUNDLE_BYTES,
 };
+pub use env_hdri::{EnvHdriMap, EnvHdriMipLevel, ENV_HDRI_MIP_COUNT};
 pub use gltf_loader::{
-    load_glb_from_bytes, CasAssetRegistry, LoadedGltfAsset, LoadedGltfSubmesh,
+    load_glb_from_bytes, skin_submesh_vertices, CasAssetRegistry, EmbeddedTextureRgba8,
+    GltfAlphaMode, LoadedGltfAsset, LoadedGltfSkin, LoadedGltfSubmesh, SkinVertexWeights,
+    MAX_EMBEDDED_TEXTURE_DIM,
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use gltf_loader::{inspect_glb_qc, load_glb_from_path, GlbQcSummary};
@@ -85,9 +89,10 @@ pub use rayquery_gi::{
 };
 pub use scene_renderer::{
     look_at_rh_deterministic, perspective_rh_zero_to_one, procedural_song_timber_albedo_64x64,
-    unit_cube_vertices, CustomDrawItem, DrawUniforms, FrameUniforms, HaloSpriteGpu,
-    PointLightGpu, RenderedFrame, SceneCameraView, SceneDrawItem, SceneRenderSnapshot, VertexData,
-    CLEAR_COLOR_RGBA, MAX_POINT_LIGHTS, UNIT_CUBE_VERTEX_COUNT,
+    unit_cube_vertices, AssetMaterialOverride, CustomDrawItem, DrawUniforms, FrameUniforms,
+    HaloSpriteGpu, ParticleGpu, PointLightGpu, RenderedFrame, ResidentMeshDraw, SceneCameraView,
+    SceneDrawItem, SceneRenderSnapshot, VertexData, CLEAR_COLOR_RGBA, MAX_POINT_LIGHTS,
+    UNIT_CUBE_VERTEX_COUNT,
 };
 pub use shader::{
     validate_spirv_binary, CompiledComputeTriTrack, CompiledMetalHwRtShader, CompiledShaderPair,
