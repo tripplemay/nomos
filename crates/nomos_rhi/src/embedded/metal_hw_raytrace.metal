@@ -484,6 +484,43 @@ float3 fresnel_schlick_0(float cos_theta_0, float3 f0_0)
 }
 
 
+#line 138
+float3 clamp_radiance_0(float3 c_0, float max_luma_0)
+{
+
+#line 139
+    float luma_0 = dot(c_0, float3(0.2125999927520752f, 0.71520000696182251f, 0.072200000286102295f));
+
+#line 139
+    bool _S16;
+    if(luma_0 > max_luma_0)
+    {
+
+#line 140
+        _S16 = luma_0 > 9.9999997473787516e-06f;
+
+#line 140
+    }
+    else
+    {
+
+#line 140
+        _S16 = false;
+
+#line 140
+    }
+
+#line 140
+    if(_S16)
+    {
+
+#line 141
+        return c_0 * float3((max_luma_0 / luma_0)) ;
+    }
+    return max(c_0, float3(0.0f, 0.0f, 0.0f));
+}
+
+
 #line 206
 struct HitSurface_0
 {
@@ -504,22 +541,22 @@ float3 eval_ggx_light_0(const HitSurface_0 thread* surf_0, float3 view_dir_0, fl
 {
 
 #line 387
-    float3 _S16 = surf_0->normal_0;
-    float _S17 = max(dot(surf_0->normal_0, light_dir_0), 0.0f);
-    if(_S17 <= 0.0f)
+    float3 _S17 = surf_0->normal_0;
+    float _S18 = max(dot(surf_0->normal_0, light_dir_0), 0.0f);
+    if(_S18 <= 0.0f)
     {
 
 #line 390
         return float3(0.0f, 0.0f, 0.0f);
     }
     float3 h_1 = normalize(view_dir_0 + light_dir_0);
-    float _S18 = max(dot(_S16, view_dir_0), 9.9999997473787516e-05f);
+    float _S19 = max(dot(_S17, view_dir_0), 9.9999997473787516e-05f);
 
 #line 401
     float3 f_1 = fresnel_schlick_0(max(dot(h_1, view_dir_0), 0.0f), mix(float3(0.039999999105930328f, 0.039999999105930328f, 0.039999999105930328f), surf_0->albedo_0, float3(surf_0->metallic_0) ));
 
 #line 406
-    return ((float3(1.0f)  - f_1) * float3((1.0f - surf_0->metallic_0))  * surf_0->albedo_0 * float3(0.31830987334251404f)  + float3((distribution_ggx_0(max(dot(_S16, h_1), 0.0f), surf_0->roughness_2) * (geometry_schlick_ggx_0(_S18, surf_0->roughness_2) * geometry_schlick_ggx_0(_S17, surf_0->roughness_2))))  * f_1 / float3(max(4.0f * _S18 * _S17, 9.9999997473787516e-05f)) ) * radiance_0 * float3(_S17) ;
+    return ((float3(1.0f)  - f_1) * float3((1.0f - surf_0->metallic_0))  * surf_0->albedo_0 * float3(0.31830987334251404f)  + clamp_radiance_0(float3((distribution_ggx_0(max(dot(_S17, h_1), 0.0f), surf_0->roughness_2) * (geometry_schlick_ggx_0(_S19, surf_0->roughness_2) * geometry_schlick_ggx_0(_S18, surf_0->roughness_2))))  * f_1 / float3(max(4.0f * _S19 * _S18, 9.9999997473787516e-05f)) , 2.2000000476837158f)) * radiance_0 * float3(_S18) ;
 }
 
 
@@ -528,57 +565,20 @@ float3 sample_cosine_hemisphere_0(float3 n_2, float2 u_1)
 {
 
 #line 68
-    float _S19 = u_1.x;
+    float _S20 = u_1.x;
 
 #line 68
-    float r_2 = sqrt(clamp(_S19, 0.0f, 1.0f));
+    float r_2 = sqrt(clamp(_S20, 0.0f, 1.0f));
     float phi_1 = 6.2831854820251465f * u_1.y;
     float x_0 = r_2 * cos(phi_1);
     float y_0 = r_2 * sin(phi_1);
-    float z_0 = sqrt(max(0.0f, 1.0f - _S19));
+    float z_0 = sqrt(max(0.0f, 1.0f - _S20));
     thread float3 t_5;
 
 #line 73
     thread float3 b_2;
     build_onb_0(n_2, &t_5, &b_2);
     return normalize(t_5 * float3(x_0)  + b_2 * float3(y_0)  + n_2 * float3(z_0) );
-}
-
-
-#line 138
-float3 clamp_radiance_0(float3 c_0, float max_luma_0)
-{
-
-#line 139
-    float luma_0 = dot(c_0, float3(0.2125999927520752f, 0.71520000696182251f, 0.072200000286102295f));
-
-#line 139
-    bool _S20;
-    if(luma_0 > max_luma_0)
-    {
-
-#line 140
-        _S20 = luma_0 > 9.9999997473787516e-06f;
-
-#line 140
-    }
-    else
-    {
-
-#line 140
-        _S20 = false;
-
-#line 140
-    }
-
-#line 140
-    if(_S20)
-    {
-
-#line 141
-        return c_0 * float3((max_luma_0 / luma_0)) ;
-    }
-    return max(c_0, float3(0.0f, 0.0f, 0.0f));
 }
 
 

@@ -400,7 +400,7 @@ float3 eval_ggx_light(HitSurface surf, float3 view_dir, float3 light_dir, float3
             * geometry_schlick_ggx(n_dot_l, surf.roughness);
     float3 f = fresnel_schlick(h_dot_v, f0);
 
-    float3 spec = (ndf * g * f) / max(4.0 * n_dot_v * n_dot_l, 1e-4);
+    float3 spec = clamp_radiance((ndf * g * f) / max(4.0 * n_dot_v * n_dot_l, 1e-4), 2.2);
     float3 kd = (1.0 - f) * (1.0 - surf.metallic);
     float3 diffuse = kd * surf.albedo * INV_PI;
     return (diffuse + spec) * radiance * n_dot_l;

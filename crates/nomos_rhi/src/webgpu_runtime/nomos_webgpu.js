@@ -1662,8 +1662,8 @@ class NomosWebGpuRuntime {
     const pillarCol = this.objectiveComplete
       ? [1.65, 1.45, 0.32, 1.0]
       : [0.14 + pulse * 0.12, 1.05 + pulse * 0.55, 0.92 + pulse * 0.48, 1.0];
-    const pillarH = 2.35 + pulse * 0.45;
-    const pillarR = 0.24 + pulse * 0.08;
+    const pillarH = 1.95 + pulse * 0.25;
+    const pillarR = 0.11 + pulse * 0.03;
     const beaconMat = useNightBank ? tacticalMatId : 13.0;
     this.pushWorldBox(cam.origin, OBJECTIVE_POS_UM, 0, pillarR, pillarH, pillarR, 0, pillarH * 0.5, 0, pillarCol, [0.05, 0.25, 0.0, beaconMat]);
     if (useNightBank) {

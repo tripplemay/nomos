@@ -3462,6 +3462,20 @@ fn run_capture_golden_shots(app: &mut PlayerApp, out_dir: &Path) -> Result<(), S
         "G4_roof_cutaway_raster.png",
     )?;
 
+    // G6: Angled 3/4 closeup looking down into BOTH sculpted cutaway gatehouse rooms
+    q.switch_camera_rig(CameraRigMode::FreeFlight);
+    q.camera.free_input.pivot =
+        nomos_core::WorldPos::from_micrometers(4_600_000, 7_600_000, -13_800_000);
+    q.camera.free_input.yaw_micro_rad = 620_000;
+    q.camera.free_input.pitch_micro_rad = -760_000;
+    save_raster(
+        &mut surf,
+        q,
+        &app.shaders,
+        "GOLDEN G6: CUTAWAY INTERIOR",
+        "G6_cutaway_interior_closeup.png",
+    )?;
+
     // G5: Apple Metal 4 Hardware RT + MetalFX Temporal Denoiser (firefly-free)
     #[cfg(target_os = "macos")]
     {

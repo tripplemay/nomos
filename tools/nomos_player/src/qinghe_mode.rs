@@ -671,8 +671,8 @@ impl QingheMode {
                 1.0,
             ]
         };
-        let pillar_h = 2.35_f32 + pulse * 0.45_f32;
-        let pillar_r = 0.24_f32 + pulse * 0.08_f32;
+        let pillar_h = 1.95_f32 + pulse * 0.25_f32;
+        let pillar_r = 0.11_f32 + pulse * 0.03_f32;
         snap.append_world_box(
             cam.origin,
             self.session.objective_pos,
@@ -971,6 +971,18 @@ impl QingheMode {
         //    (strictly downstream of SimWorld — zero mutation of scene.resolved.ron or BLAKE3 parity).
         if self.active_mission == MissionId::M01QingheRelay {
             append_m01_courtyard_dressing(&mut snap, &self.cas_assets, cam.origin, flicker);
+            if self.roof_cutaway_active {
+                // Soft warm interior fill illuminating both sculpted East/West cutaway rooms.
+                let interior_fill = WorldPos::from_micrometers(0, 1_850_000, -19_850_000);
+                snap.push_point_light(interior_fill, cam.origin, 8.6, [1.0, 0.62, 0.26], 8.2 * flicker);
+                snap.push_halo_sprite(
+                    WorldPos::from_micrometers(2_850_000, 1_920_000, -19_950_000),
+                    cam.origin,
+                    0.95,
+                    [1.0, 0.56, 0.18],
+                    0.30 * flicker,
+                );
+            }
         }
 
         (snap, cam)
