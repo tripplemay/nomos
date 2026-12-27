@@ -298,6 +298,10 @@ fn walk_node(
                 .read_tex_coords(0)
                 .map(|tc| tc.into_f32().collect())
                 .unwrap_or_default();
+            let raw_colors: Vec<[f32; 4]> = reader
+                .read_colors(0)
+                .map(|c| c.into_rgba_f32().collect())
+                .unwrap_or_default();
             let indices: Vec<u32> = if let Some(idx_iter) = reader.read_indices() {
                 idx_iter.into_u32().collect()
             } else {
@@ -331,9 +335,16 @@ fn walk_node(
                         .get(local_idx)
                         .copied()
                         .unwrap_or_else(|| triplanar_box_uv(wp, wn));
+                    let color_ao = raw_colors.get(local_idx).copied().unwrap_or_else(|| {
+                        let ao = 0.62 + 0.38 * (wp.y / 0.65).clamp(0.0, 1.0);
+                        let moisture = (1.0 - (wp.y / 0.95).clamp(0.0, 1.0))
+                            * (1.0 - wn.y.abs() * 0.35);
+                        [ao, 0.0, moisture, 1.0]
+                    });
                     verts.push(VertexData {
                         pos_u: [wp.x, wp.y, wp.z, uv[0]],
                         norm_v: [wn.x, wn.y, wn.z, uv[1]],
+                        color_ao,
                     });
                 }
             }

@@ -85,9 +85,9 @@ pub use rayquery_gi::{
 };
 pub use scene_renderer::{
     look_at_rh_deterministic, perspective_rh_zero_to_one, procedural_song_timber_albedo_64x64,
-    unit_cube_vertices, CustomDrawItem, DrawUniforms, FrameUniforms, PointLightGpu, RenderedFrame,
-    SceneCameraView, SceneDrawItem, SceneRenderSnapshot, VertexData, CLEAR_COLOR_RGBA,
-    MAX_POINT_LIGHTS, UNIT_CUBE_VERTEX_COUNT,
+    unit_cube_vertices, CustomDrawItem, DrawUniforms, FrameUniforms, HaloSpriteGpu,
+    PointLightGpu, RenderedFrame, SceneCameraView, SceneDrawItem, SceneRenderSnapshot, VertexData,
+    CLEAR_COLOR_RGBA, MAX_POINT_LIGHTS, UNIT_CUBE_VERTEX_COUNT,
 };
 pub use shader::{
     validate_spirv_binary, CompiledComputeTriTrack, CompiledMetalHwRtShader, CompiledShaderPair,

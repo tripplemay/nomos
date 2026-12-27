@@ -2,6 +2,7 @@ struct VertexData_std430_0
 {
     @align(16) pos_u_0 : vec4<f32>,
     @align(16) norm_v_0 : vec4<f32>,
+    @align(16) color_ao_0 : vec4<f32>,
 };
 
 @binding(2) @group(0) var<storage, read> g_vertices_0 : array<VertexData_std430_0>;
@@ -212,6 +213,7 @@ struct VertexOut_0
     @location(0) world_pos_0 : vec3<f32>,
     @location(1) world_normal_0 : vec3<f32>,
     @location(2) uv_3 : vec2<f32>,
+    @location(3) color_ao_1 : vec4<f32>,
 };
 
 @vertex
@@ -221,11 +223,36 @@ fn vs_main(@builtin(vertex_index) vid_0 : u32) -> VertexOut_0
     var world_p_0 : vec4<f32> = (((vec4<f32>(v_0.pos_u_0.xyz, 1.0f)) * (mat4x4<f32>(g_draw_0.model_0.data_0[i32(0)][i32(0)], g_draw_0.model_0.data_0[i32(1)][i32(0)], g_draw_0.model_0.data_0[i32(2)][i32(0)], g_draw_0.model_0.data_0[i32(3)][i32(0)], g_draw_0.model_0.data_0[i32(0)][i32(1)], g_draw_0.model_0.data_0[i32(1)][i32(1)], g_draw_0.model_0.data_0[i32(2)][i32(1)], g_draw_0.model_0.data_0[i32(3)][i32(1)], g_draw_0.model_0.data_0[i32(0)][i32(2)], g_draw_0.model_0.data_0[i32(1)][i32(2)], g_draw_0.model_0.data_0[i32(2)][i32(2)], g_draw_0.model_0.data_0[i32(3)][i32(2)], g_draw_0.model_0.data_0[i32(0)][i32(3)], g_draw_0.model_0.data_0[i32(1)][i32(3)], g_draw_0.model_0.data_0[i32(2)][i32(3)], g_draw_0.model_0.data_0[i32(3)][i32(3)]))));
     var _S10 : vec3<f32> = v_0.norm_v_0.xyz;
     var uv_scale_0 : vec2<f32> = compute_box_uv_scale_0(mat4x4<f32>(g_draw_0.model_0.data_0[i32(0)][i32(0)], g_draw_0.model_0.data_0[i32(1)][i32(0)], g_draw_0.model_0.data_0[i32(2)][i32(0)], g_draw_0.model_0.data_0[i32(3)][i32(0)], g_draw_0.model_0.data_0[i32(0)][i32(1)], g_draw_0.model_0.data_0[i32(1)][i32(1)], g_draw_0.model_0.data_0[i32(2)][i32(1)], g_draw_0.model_0.data_0[i32(3)][i32(1)], g_draw_0.model_0.data_0[i32(0)][i32(2)], g_draw_0.model_0.data_0[i32(1)][i32(2)], g_draw_0.model_0.data_0[i32(2)][i32(2)], g_draw_0.model_0.data_0[i32(3)][i32(2)], g_draw_0.model_0.data_0[i32(0)][i32(3)], g_draw_0.model_0.data_0[i32(1)][i32(3)], g_draw_0.model_0.data_0[i32(2)][i32(3)], g_draw_0.model_0.data_0[i32(3)][i32(3)]), _S10, g_draw_0.metallic_roughness_mat_id_0.z, g_draw_0.metallic_roughness_mat_id_0.w);
+    var v_layer_0 : u32 = u32(max(g_draw_0.metallic_roughness_mat_id_0.w, 0.0f) + 0.5f);
+    var uv_scale_1 : vec2<f32>;
+    if(((g_draw_0.metallic_roughness_mat_id_0.z) >= 0.0f))
+    {
+        if(v_layer_0 == u32(8))
+        {
+            uv_scale_1 = uv_scale_0 * vec2<f32>(0.36000001430511475f);
+        }
+        else
+        {
+            if(v_layer_0 == u32(6))
+            {
+                uv_scale_1 = uv_scale_0 * vec2<f32>(0.5f);
+            }
+            else
+            {
+                uv_scale_1 = uv_scale_0;
+            }
+        }
+    }
+    else
+    {
+        uv_scale_1 = uv_scale_0;
+    }
     var out_v_0 : VertexOut_0;
     out_v_0.clip_pos_0 = (((world_p_0) * (mat4x4<f32>(g_frame_0.view_proj_0.data_0[i32(0)][i32(0)], g_frame_0.view_proj_0.data_0[i32(1)][i32(0)], g_frame_0.view_proj_0.data_0[i32(2)][i32(0)], g_frame_0.view_proj_0.data_0[i32(3)][i32(0)], g_frame_0.view_proj_0.data_0[i32(0)][i32(1)], g_frame_0.view_proj_0.data_0[i32(1)][i32(1)], g_frame_0.view_proj_0.data_0[i32(2)][i32(1)], g_frame_0.view_proj_0.data_0[i32(3)][i32(1)], g_frame_0.view_proj_0.data_0[i32(0)][i32(2)], g_frame_0.view_proj_0.data_0[i32(1)][i32(2)], g_frame_0.view_proj_0.data_0[i32(2)][i32(2)], g_frame_0.view_proj_0.data_0[i32(3)][i32(2)], g_frame_0.view_proj_0.data_0[i32(0)][i32(3)], g_frame_0.view_proj_0.data_0[i32(1)][i32(3)], g_frame_0.view_proj_0.data_0[i32(2)][i32(3)], g_frame_0.view_proj_0.data_0[i32(3)][i32(3)]))));
     out_v_0.world_pos_0 = world_p_0.xyz;
     out_v_0.world_normal_0 = transform_normal_cofactor_0(mat4x4<f32>(g_draw_0.model_0.data_0[i32(0)][i32(0)], g_draw_0.model_0.data_0[i32(1)][i32(0)], g_draw_0.model_0.data_0[i32(2)][i32(0)], g_draw_0.model_0.data_0[i32(3)][i32(0)], g_draw_0.model_0.data_0[i32(0)][i32(1)], g_draw_0.model_0.data_0[i32(1)][i32(1)], g_draw_0.model_0.data_0[i32(2)][i32(1)], g_draw_0.model_0.data_0[i32(3)][i32(1)], g_draw_0.model_0.data_0[i32(0)][i32(2)], g_draw_0.model_0.data_0[i32(1)][i32(2)], g_draw_0.model_0.data_0[i32(2)][i32(2)], g_draw_0.model_0.data_0[i32(3)][i32(2)], g_draw_0.model_0.data_0[i32(0)][i32(3)], g_draw_0.model_0.data_0[i32(1)][i32(3)], g_draw_0.model_0.data_0[i32(2)][i32(3)], g_draw_0.model_0.data_0[i32(3)][i32(3)]), _S10);
-    out_v_0.uv_3 = vec2<f32>(v_0.pos_u_0.w, v_0.norm_v_0.w) * uv_scale_0;
+    out_v_0.uv_3 = vec2<f32>(v_0.pos_u_0.w, v_0.norm_v_0.w) * uv_scale_1;
+    out_v_0.color_ao_1 = v_0.color_ao_0;
     return out_v_0;
 }
 
@@ -322,61 +349,175 @@ struct pixelInput_0
     @location(0) world_pos_2 : vec3<f32>,
     @location(1) world_normal_1 : vec3<f32>,
     @location(2) uv_5 : vec2<f32>,
+    @location(3) color_ao_2 : vec4<f32>,
 };
 
 @fragment
 fn fs_main( _S19 : pixelInput_0, @builtin(position) clip_pos_1 : vec4<f32>) -> pixelOutput_0
 {
     var mat_0 : MaterialSample_0 = evaluate_material_0(_S19.uv_5, g_draw_0.base_color_0, g_draw_0.metallic_roughness_mat_id_0);
-    var n_2 : vec3<f32> = apply_cotangent_normal_0(_S19.world_pos_2, _S19.uv_5, normalize(_S19.world_normal_1), mat_0.tangent_normal_0);
-    var _S20 : f32 = _S19.uv_5.x;
-    var _S21 : f32 = _S19.uv_5.y;
-    var puddle_1 : f32 = saturate(mat_0.puddle_0 * saturate(g_frame_0.sky_horizon_wetness_0.w) * (0.44999998807907104f + 0.94999998807907104f * smoothstep(0.2800000011920929f, 0.72000002861022949f, 0.5f + 0.5f * sin(_S20 * 1.1499999761581421f + sin(_S21 * 0.93000000715255737f) * 1.2999999523162842f) * cos(_S21 * 1.2699999809265137f - cos(_S20 * 0.88999998569488525f) * 1.1000000238418579f)))) * smoothstep(0.55000001192092896f, 0.85000002384185791f, n_2.y);
+    var base_n_1 : vec3<f32> = normalize(_S19.world_normal_1);
+    var mat_layer_0 : u32 = u32(max(g_draw_0.metallic_roughness_mat_id_0.w, 0.0f) + 0.5f);
+    var _S20 : bool = mat_layer_0 == u32(8);
+    if(_S20)
+    {
+        mat_0.tangent_normal_0[i32(0)] = mat_0.tangent_normal_0[i32(0)] * 1.4500000476837158f;
+        mat_0.tangent_normal_0[i32(1)] = mat_0.tangent_normal_0[i32(1)] * 1.4500000476837158f;
+    }
+    else
+    {
+        if(mat_layer_0 == u32(6))
+        {
+            mat_0.tangent_normal_0[i32(0)] = mat_0.tangent_normal_0[i32(0)] * 0.25999999046325684f;
+            mat_0.tangent_normal_0[i32(1)] = mat_0.tangent_normal_0[i32(1)] * 0.25999999046325684f;
+        }
+    }
+    var n_2 : vec3<f32> = apply_cotangent_normal_0(_S19.world_pos_2, _S19.uv_5, base_n_1, mat_0.tangent_normal_0);
+    var wetness_0 : f32 = saturate(g_frame_0.sky_horizon_wetness_0.w);
+    var _S21 : f32 = max(g_frame_0.fog_color_density_0.w, 0.0f);
+    var edge_wear_0 : f32 = saturate(_S19.color_ao_2.y);
+    var moisture_0 : f32 = saturate(_S19.color_ao_2.z);
+    mat_0.ao_0 = mat_0.ao_0 * saturate(mix(0.31999999284744263f, 1.0f, _S19.color_ao_2.x));
+    var _S22 : bool;
+    if(mat_layer_0 != u32(11))
+    {
+        if((edge_wear_0 > 0.0099999997764825821f))
+        {
+            mat_0.albedo_0 = mat_0.albedo_0 * vec3<f32>((1.0f + edge_wear_0 * 0.15999999642372131f));
+            mat_0.roughness_0 = max(0.11999999731779099f, mat_0.roughness_0 - edge_wear_0 * 0.14000000059604645f);
+        }
+        if((wetness_0 > 0.05000000074505806f))
+        {
+            _S22 = (moisture_0 > 0.0099999997764825821f);
+        }
+        else
+        {
+            _S22 = false;
+        }
+        if(_S22)
+        {
+            var _S23 : f32 = moisture_0 * wetness_0;
+            mat_0.albedo_0 = mix(mat_0.albedo_0, mat_0.albedo_0 * vec3<f32>(0.46000000834465027f, 0.54000002145767212f, 0.43999999761581421f), vec3<f32>((_S23 * 0.64999997615814209f)));
+            mat_0.roughness_0 = mix(mat_0.roughness_0, 0.34000000357627869f, _S23 * 0.44999998807907104f);
+        }
+        if(mat_layer_0 == u32(12))
+        {
+            mat_0.albedo_0 = mat_0.albedo_0 * vec3<f32>(0.36000001430511475f, 0.51999998092651367f, 0.37999999523162842f);
+            mat_0.roughness_0 = clamp(mat_0.roughness_0, 0.68000000715255737f, 0.95999997854232788f);
+        }
+        else
+        {
+            if(_S20)
+            {
+                mat_0.albedo_0 = mat_0.albedo_0 * vec3<f32>(1.2200000286102295f, 1.2799999713897705f, 1.4199999570846558f);
+                mat_0.roughness_0 = clamp(mat_0.roughness_0 * 0.72000002861022949f, 0.23999999463558197f, 0.56000000238418579f);
+            }
+            else
+            {
+                if(mat_layer_0 == u32(6))
+                {
+                    mat_0.roughness_0 = clamp(mat_0.roughness_0, 0.46000000834465027f, 0.72000002861022949f);
+                    mat_0.metallic_0 = min(mat_0.metallic_0, 0.68000000715255737f);
+                }
+            }
+        }
+    }
+    var _S24 : f32 = _S19.uv_5.x;
+    var _S25 : f32 = _S19.uv_5.y;
+    var puddle_1 : f32 = saturate(mat_0.puddle_0 * wetness_0 * (0.44999998807907104f + 0.94999998807907104f * smoothstep(0.2800000011920929f, 0.72000002861022949f, 0.5f + 0.5f * sin(_S24 * 1.1499999761581421f + sin(_S25 * 0.93000000715255737f) * 1.2999999523162842f) * cos(_S25 * 1.2699999809265137f - cos(_S24 * 0.88999998569488525f) * 1.1000000238418579f)))) * smoothstep(0.55000001192092896f, 0.85000002384185791f, n_2.y);
     var n_3 : vec3<f32>;
     if((puddle_1 > 0.0099999997764825821f))
     {
         mat_0.albedo_0 = mat_0.albedo_0 * vec3<f32>(mix(1.0f, 0.51999998092651367f, puddle_1));
         mat_0.roughness_0 = mix(mat_0.roughness_0, 0.064999997615814209f, puddle_1);
-        n_3 = normalize(mix(n_2, vec3<f32>(0.0f, 1.0f, 0.0f), vec3<f32>((puddle_1 * 0.81999999284744263f))));
+        const _S26 : vec3<f32> = vec3<f32>(0.0f, 1.0f, 0.0f);
+        if((puddle_1 > 0.11999999731779099f))
+        {
+            _S22 = (wetness_0 > 0.20000000298023224f);
+        }
+        else
+        {
+            _S22 = false;
+        }
+        if(_S22)
+        {
+            var p_cell_0 : vec2<f32> = _S19.world_pos_2.xz * vec2<f32>(1.3500000238418579f);
+            var r0_0 : f32 = fract(sin(dot(floor(p_cell_0), vec2<f32>(127.09999847412109f, 311.70001220703125f))) * 43758.546875f);
+            var local_0 : vec2<f32> = fract(p_cell_0) - (vec2<f32>(0.30000001192092896f) + vec2<f32>(0.40000000596046448f) * vec2<f32>(r0_0, fract(r0_0 * 17.299999237060547f)));
+            var d_0 : f32 = length(local_0);
+            var phase_0 : f32 = fract(f32(g_frame_0.light_counts_flags_0.w) * 0.15999999642372131f * 0.18000000715255737f + r0_0 * 6.2829999923706055f);
+            var _S27 : f32 = d_0 - phase_0 * 0.55000001192092896f;
+            var ring_0 : f32 = sin(_S27 * 38.0f) * exp(- abs(_S27) * 14.0f) * (1.0f - phase_0);
+            var dir2_0 : vec2<f32>;
+            if((d_0 > 9.9999997473787516e-05f))
+            {
+                dir2_0 = local_0 / vec2<f32>(d_0);
+            }
+            else
+            {
+                dir2_0 = vec2<f32>(0.0f, 0.0f);
+            }
+            n_3 = normalize(vec3<f32>(dir2_0.x * ring_0 * 0.054999999701976776f, 1.0f, dir2_0.y * ring_0 * 0.054999999701976776f));
+        }
+        else
+        {
+            n_3 = _S26;
+        }
+        n_3 = normalize(mix(n_2, n_3, vec3<f32>((puddle_1 * 0.81999999284744263f))));
     }
     else
     {
         n_3 = n_2;
     }
+    var _S28 : bool = (_S21 > 0.0f);
+    if(_S28)
+    {
+        _S22 = mat_layer_0 == u32(0);
+    }
+    else
+    {
+        _S22 = false;
+    }
+    if(_S22)
+    {
+        mat_0.albedo_0 = mix(mat_0.albedo_0, mat_0.albedo_0 * vec3<f32>(0.55000001192092896f, 0.57999998331069946f, 0.62000000476837158f), vec3<f32>((smoothstep(28.0f, 62.0f, length(_S19.world_pos_2.xz - g_frame_0.camera_pos_rel_0.xz)) * 0.44999998807907104f)));
+    }
     var dndu_0 : vec3<f32> = dpdx(n_3);
     var dndv_0 : vec3<f32> = dpdy(n_3);
-    var _S22 : f32 = sqrt(clamp(mat_0.roughness_0 * mat_0.roughness_0 + clamp(0.25f * (dot(dndu_0, dndu_0) + dot(dndv_0, dndv_0)), 0.0f, 0.18000000715255737f), 0.0020250000525265932f, 1.0f));
-    mat_0.roughness_0 = _S22;
+    var _S29 : f32 = sqrt(clamp(mat_0.roughness_0 * mat_0.roughness_0 + clamp(0.55000001192092896f * (dot(dndu_0, dndu_0) + dot(dndv_0, dndv_0)), 0.0f, 0.2800000011920929f), 0.0020250000525265932f, 1.0f));
+    mat_0.roughness_0 = _S29;
     var v_2 : vec3<f32> = normalize(g_frame_0.camera_pos_rel_0.xyz - _S19.world_pos_2);
-    var _S23 : vec3<f32> = eval_ggx_light_0(n_3, v_2, normalize(g_frame_0.sun_dir_intensity_0.xyz), mat_0.albedo_0, mat_0.metallic_0, _S22, g_frame_0.sun_color_0.xyz * vec3<f32>(g_frame_0.sun_dir_intensity_0.w));
-    var _S24 : u32 = min(g_frame_0.light_counts_flags_0.x, u32(16));
+    var _S30 : vec3<f32> = eval_ggx_light_0(n_3, v_2, normalize(g_frame_0.sun_dir_intensity_0.xyz), mat_0.albedo_0, mat_0.metallic_0, _S29, g_frame_0.sun_color_0.xyz * vec3<f32>(g_frame_0.sun_dir_intensity_0.w));
+    var _S31 : u32 = min(g_frame_0.light_counts_flags_0.x, u32(16));
     var i_0 : u32 = u32(0);
-    var direct_0 : vec3<f32> = _S23;
+    var direct_0 : vec3<f32> = _S30;
     loop
     {
-        if((i_0 < _S24))
+        if((i_0 < _S31))
         {
         }
         else
         {
             break;
         }
-        var _S25 : u32 = i_0;
-        var to_l_0 : vec3<f32> = g_frame_0.point_lights_0.data_1[_S25].pos_radius_0.xyz - _S19.world_pos_2;
+        var _S32 : u32 = i_0;
+        var to_l_0 : vec3<f32> = g_frame_0.point_lights_0.data_1[_S32].pos_radius_0.xyz - _S19.world_pos_2;
         var dist_sq_0 : f32 = dot(to_l_0, to_l_0);
-        var _S26 : f32 = max(g_frame_0.point_lights_0.data_1[_S25].pos_radius_0.w, 0.10000000149011612f);
-        if((dist_sq_0 < (_S26 * _S26)))
+        var _S33 : f32 = max(g_frame_0.point_lights_0.data_1[_S32].pos_radius_0.w, 0.10000000149011612f);
+        if((dist_sq_0 < (_S33 * _S33)))
         {
             var dist_0 : f32 = sqrt(max(dist_sq_0, 9.99999997475242708e-07f));
-            var ratio_0 : f32 = dist_0 / _S26;
+            var ratio_0 : f32 = dist_0 / _S33;
             var win_0 : f32 = saturate(1.0f - ratio_0 * ratio_0 * ratio_0 * ratio_0);
-            direct_0 = direct_0 + eval_ggx_light_0(n_3, v_2, to_l_0 / vec3<f32>(dist_0), mat_0.albedo_0, mat_0.metallic_0, mat_0.roughness_0, g_frame_0.point_lights_0.data_1[_S25].color_intensity_0.xyz * vec3<f32>((g_frame_0.point_lights_0.data_1[_S25].color_intensity_0.w * (win_0 * win_0 / (dist_sq_0 + 0.34999999403953552f)))));
+            direct_0 = direct_0 + eval_ggx_light_0(n_3, v_2, to_l_0 / vec3<f32>(dist_0), mat_0.albedo_0, mat_0.metallic_0, mat_0.roughness_0, g_frame_0.point_lights_0.data_1[_S32].color_intensity_0.xyz * vec3<f32>((g_frame_0.point_lights_0.data_1[_S32].color_intensity_0.w * (win_0 * win_0 / (dist_sq_0 + 0.34999999403953552f)))));
         }
         i_0 = i_0 + u32(1);
     }
-    var f_env_0 : vec3<f32> = fresnel_schlick_roughness_0(max(dot(n_3, v_2), 9.9999997473787516e-05f), mix(vec3<f32>(0.039999999105930328f, 0.039999999105930328f, 0.039999999105930328f), mat_0.albedo_0, vec3<f32>(mat_0.metallic_0)), mat_0.roughness_0);
+    var _S34 : f32 = max(dot(n_3, v_2), 9.9999997473787516e-05f);
+    var f_env_0 : vec3<f32> = fresnel_schlick_roughness_0(_S34, mix(vec3<f32>(0.039999999105930328f, 0.039999999105930328f, 0.039999999105930328f), mat_0.albedo_0, vec3<f32>(mat_0.metallic_0)), mat_0.roughness_0);
     var kd_env_0 : vec3<f32> = (vec3<f32>(1.0f) - f_env_0) * vec3<f32>((1.0f - mat_0.metallic_0));
-    var sky_mix_0 : f32 = 0.5f * n_3.y + 0.5f;
+    var _S35 : f32 = n_3.y;
+    var sky_mix_0 : f32 = 0.5f * _S35 + 0.5f;
     var sky_col_0 : vec3<f32>;
     if(((g_frame_0.fog_color_density_0.w) > 0.0f))
     {
@@ -388,17 +529,68 @@ fn fs_main( _S19 : pixelInput_0, @builtin(position) clip_pos_1 : vec4<f32>) -> p
     }
     const ground_col_0 : vec3<f32> = vec3<f32>(0.059999998658895493f, 0.054999999701976776f, 0.05000000074505806f);
     var linear_rgb_0 : vec3<f32> = mat_0.emissive_0 + direct_0 + (mix(ground_col_0, sky_col_0, vec3<f32>(sky_mix_0)) * mat_0.albedo_0 * vec3<f32>(g_frame_0.sun_color_0.w) * kd_env_0 + mix(ground_col_0 * vec3<f32>(1.3999999761581421f), sky_col_0 * vec3<f32>(1.7999999523162842f), vec3<f32>(pow(clamp(0.5f * reflect(- v_2, n_3).y + 0.5f, 0.0f, 1.0f), 0.69999998807907104f))) * f_env_0 * vec3<f32>((1.0f - mat_0.roughness_0 * 0.72000002861022949f)) * vec3<f32>((0.44999998807907104f + 0.55000001192092896f * g_frame_0.sun_color_0.w))) * vec3<f32>(mat_0.ao_0);
-    var _S27 : f32 = max(g_frame_0.fog_color_density_0.w, 0.0f);
-    var linear_rgb_1 : vec3<f32>;
-    if((_S27 > 0.0f))
+    if(_S28)
     {
-        linear_rgb_1 = mix(linear_rgb_0, g_frame_0.fog_color_density_0.xyz, vec3<f32>(saturate((1.0f - exp(- length(_S19.world_pos_2 - g_frame_0.camera_pos_rel_0.xyz) * _S27 * (0.55000001192092896f + 0.44999998807907104f * exp(- max(_S19.world_pos_2.y, 0.0f) * 0.14000000059604645f)))) * 0.85000002384185791f)));
+        if(mat_layer_0 == u32(4))
+        {
+            _S22 = true;
+        }
+        else
+        {
+            _S22 = mat_layer_0 == u32(6);
+        }
+        if(_S22)
+        {
+            _S22 = true;
+        }
+        else
+        {
+            _S22 = mat_layer_0 == u32(7);
+        }
+        if(_S22)
+        {
+            _S22 = true;
+        }
+        else
+        {
+            _S22 = mat_layer_0 == u32(12);
+        }
+        if(_S22)
+        {
+            _S22 = true;
+        }
+        else
+        {
+            _S22 = mat_layer_0 == u32(13);
+        }
+    }
+    else
+    {
+        _S22 = false;
+    }
+    var linear_rgb_1 : vec3<f32>;
+    if(_S22)
+    {
+        var rim_0 : f32 = pow(clamp(1.0f - _S34, 0.0f, 1.0f), 4.5999999046325684f);
+        if(mat_layer_0 == u32(12))
+        {
+            linear_rgb_1 = vec3<f32>(0.029999999329447746f, 0.059999998658895493f, 0.10999999940395355f);
+        }
+        else
+        {
+            linear_rgb_1 = vec3<f32>(0.079999998211860657f, 0.14000000059604645f, 0.2800000011920929f);
+        }
+        linear_rgb_1 = linear_rgb_0 + vec3<f32>(rim_0) * linear_rgb_1 * vec3<f32>((0.34999999403953552f + 0.64999997615814209f * max(_S35, 0.0f)));
     }
     else
     {
         linear_rgb_1 = linear_rgb_0;
     }
-    var _S28 : pixelOutput_0 = pixelOutput_0( vec4<f32>(pow(max(aces_filmic_tonemap_0(linear_rgb_1 * vec3<f32>(max(g_frame_0.sky_zenith_exposure_0.w, 0.0099999997764825821f))), vec3<f32>(0.0f)), vec3<f32>(0.45454543828964233f, 0.45454543828964233f, 0.45454543828964233f)), g_draw_0.base_color_0.w) );
-    return _S28;
+    if(_S28)
+    {
+        linear_rgb_1 = mix(linear_rgb_1, g_frame_0.fog_color_density_0.xyz, vec3<f32>(saturate((1.0f - exp(- length(_S19.world_pos_2 - g_frame_0.camera_pos_rel_0.xyz) * _S21 * (0.55000001192092896f + 0.44999998807907104f * exp(- max(_S19.world_pos_2.y, 0.0f) * 0.14000000059604645f)))) * 0.85000002384185791f)));
+    }
+    var _S36 : pixelOutput_0 = pixelOutput_0( vec4<f32>(pow(max(aces_filmic_tonemap_0(linear_rgb_1 * vec3<f32>(max(g_frame_0.sky_zenith_exposure_0.w, 0.0099999997764825821f))), vec3<f32>(0.0f)), vec3<f32>(0.45454543828964233f, 0.45454543828964233f, 0.45454543828964233f)), g_draw_0.base_color_0.w) );
+    return _S36;
 }
 

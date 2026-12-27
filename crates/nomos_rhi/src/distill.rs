@@ -12,7 +12,9 @@
 //! Hard invariant: total emitted bundle byte footprint MUST satisfy `<= 25 MiB`
 //! (`WEBGPU_MAX_BUNDLE_BYTES`).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
+#[cfg(not(target_arch = "wasm32"))]
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -623,6 +625,24 @@ fn pack_optional_phase_b_webgpu_assets(
             let patrol_uri = format!("{}/jin_heavy_sentry_v1", prefix.trim_end_matches('/'));
             if reg.get(&patrol_uri).is_some() {
                 needed.insert(patrol_uri);
+            }
+            for dressing_stem in [
+                "song_pine_tree_v1",
+                "song_bamboo_clump_v1",
+                "song_moss_rock_v1",
+                "song_wooden_cart_v1",
+                "song_grain_sack_stack_v1",
+                "song_wine_jar_cluster_v1",
+                "song_hitching_post_v1",
+                "song_stone_lantern_v1",
+                "song_banner_pole_v1",
+                "song_barricade_chevaux_v1",
+                "song_stone_steps_v1",
+            ] {
+                let duri = format!("{}/{dressing_stem}", prefix.trim_end_matches('/'));
+                if reg.get(&duri).is_some() {
+                    needed.insert(duri);
+                }
             }
 
             let mut meshes_bin: Vec<u8> = Vec::new();

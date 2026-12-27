@@ -18,9 +18,66 @@ from pathlib import Path
 import bpy
 import bmesh
 from mathutils import Vector, Matrix
+from mathutils.bvhtree import BVHTree
 
 OUT_DIR = Path(os.environ.get("NOMOS_GLB_OUT_DIR", "assets/meshes/qinghe_1122")).resolve()
 UV_METERS = 2.2
+AO_RAYS = 16
+
+
+def _fib_hemisphere_dirs(count: int) -> list[Vector]:
+    dirs = []
+    golden = math.pi * (3.0 - math.sqrt(5.0))
+    for i in range(count):
+        z = (i + 0.5) / count
+        r = math.sqrt(max(0.0, 1.0 - z * z))
+        phi = golden * i
+        dirs.append(Vector((math.cos(phi) * r, math.sin(phi) * r, z)).normalized())
+    return dirs
+
+
+_AO_HEMI_DIRS = _fib_hemisphere_dirs(AO_RAYS)
+
+
+def bake_vertex_ao_dirt(bm: bmesh.types.BMesh, ground_z: float = 0.0) -> None:
+    """Bake geometric BVH occlusion AO (R), sharp-edge wear (G), and ground moisture (B) into COLOR_0."""
+    bm.verts.ensure_lookup_table()
+    bm.normal_update()
+    bvh = BVHTree.FromBMesh(bm, epsilon=1e-4)
+    color_layer = bm.loops.layers.color.verify()
+
+    for v in bm.verts:
+        n = v.normal.normalized() if v.normal.length > 1e-6 else Vector((0.0, 0.0, 1.0))
+        up = Vector((1.0, 0.0, 0.0)) if abs(n.z) > 0.92 else Vector((0.0, 0.0, 1.0))
+        t = n.cross(up).normalized()
+        b = n.cross(t).normalized()
+
+        origin = v.co + n * 0.025
+        hits = 0
+        for d in _AO_HEMI_DIRS:
+            wd = (t * d.x + b * d.y + n * d.z).normalized()
+            loc, _, _, dist = bvh.ray_cast(origin, wd, 1.5)
+            if loc is not None and dist is not None and dist > 0.015:
+                hits += 1
+        ao = max(0.32, min(1.0, 1.0 - 0.62 * (hits / AO_RAYS)))
+
+        # Edge-angle sharpness proxy for subtle worn specular highlight.
+        max_angle = 0.0
+        for e in v.link_edges:
+            if len(e.link_faces) == 2:
+                ang = e.calc_face_angle(0.0)
+                if ang > max_angle:
+                    max_angle = ang
+        wear = max(0.0, min(1.0, (max_angle - 0.65) / 1.05)) * 0.72
+
+        # Ground moisture / moss gradient (strongest near ground z = 0..0.95m).
+        rel_z = max(0.0, v.co.z - ground_z)
+        moist = max(0.0, min(1.0, 1.0 - rel_z / 0.95))
+        moist = moist * moist * (3.0 - 2.0 * moist)
+
+        rgba = (ao, wear, moist, 1.0)
+        for loop in v.link_loops:
+            loop[color_layer] = rgba
 
 
 def clear_scene() -> None:
@@ -80,6 +137,10 @@ def init_materials() -> dict[str, bpy.types.Material]:
             emission_strength=1.25,
         ),
         "crimson_trim": make_mat("vermilion_sash_mat", (0.92, 0.38, 0.30), 0.05, 0.58),
+        "pine": make_mat("dark_pine_foliage_mat", (0.86, 0.96, 0.88), 0.0, 0.84),
+        "hemp": make_mat("hemp_grain_sack_mat", (0.96, 0.92, 0.84), 0.0, 0.92),
+        "ceramic": make_mat("patinated_bronze_ceramic_mat", (0.34, 0.24, 0.16), 0.12, 0.36),
+        "barricade": make_mat("barricade_timber_steel_mat", (0.90, 0.84, 0.76), 0.22, 0.62),
     }
 
 
@@ -101,6 +162,7 @@ def apply_box_uv(bm: bmesh.types.BMesh, uv_meters: float = UV_METERS) -> None:
 def finish_bm(bm: bmesh.types.BMesh, name: str, mat: bpy.types.Material, smooth: bool = False, uv_meters: float = UV_METERS) -> bpy.types.Object:
     bmesh.ops.recalc_face_normals(bm, faces=bm.faces)
     apply_box_uv(bm, uv_meters)
+    bake_vertex_ao_dirt(bm, ground_z=0.0)
     mesh = bpy.data.meshes.new(name)
     bm.to_mesh(mesh)
     bm.free()
@@ -286,6 +348,7 @@ def export_glb(filename: str) -> None:
         export_apply=True,
         export_texcoords=True,
         export_normals=True,
+        export_vertex_color="ACTIVE",
         export_materials="EXPORT",
     )
     print(f"  exported {out_path.name} ({out_path.stat().st_size} bytes)")
@@ -609,8 +672,226 @@ def build_operative_scout() -> None:
     export_glb("operative_scout_v1.glb")
 
 
+# ---------------------------------------------------------------------------
+# VS-2 Courtyard Set-Dressing Props (11 Northern Song Assets)
+# ---------------------------------------------------------------------------
+
+def build_pine_tree() -> None:
+    clear_scene()
+    mats = init_materials()
+    bm_trunk = bmesh.new()
+    # Gnarled crooked mountain pine trunk + branches
+    segs = [
+        ((0.0, 0.0, 0.0), (0.18, 0.06, 1.6), 0.28, 0.21),
+        ((0.18, 0.06, 1.55), (-0.16, 0.12, 3.2), 0.21, 0.16),
+        ((-0.16, 0.12, 3.15), (0.12, -0.08, 4.9), 0.16, 0.10),
+        ((0.12, -0.08, 4.85), (0.0, 0.0, 6.2), 0.10, 0.05),
+    ]
+    for p0, p1, rb, rt in segs:
+        v0, v1 = Vector(p0), Vector(p1)
+        mid = (v0 + v1) * 0.5
+        dv = v1 - v0
+        q = Vector((0, 0, 1)).rotation_difference(dv.normalized()).to_matrix().to_4x4()
+        bm_add_prism(bm_trunk, (mid.x, mid.y, mid.z), rb, rt, dv.length, segs=8, rot=q)
+    for bx, by, bz, rx, ry in [(-0.8, 0.2, 3.0, 0.2, 1.1), (0.9, -0.25, 3.7, -0.2, -1.0), (-0.6, -0.45, 4.5, -0.6, 0.9)]:
+        bm_add_prism(bm_trunk, (bx * 0.5, by * 0.5, bz), 0.08, 0.04, 1.6, segs=6, rot=Matrix.Rotation(rx, 4, "X") @ Matrix.Rotation(ry, 4, "Y"))
+    finish_bm(bm_trunk, "pine_trunk", mats["timber_dark"], smooth=True, uv_meters=1.6)
+
+    bm_fol = bmesh.new()
+    pads = [
+        ((-1.2, 0.3, 3.3), 1.45, 0.42, 0.58),
+        ((1.35, -0.35, 3.95), 1.55, 0.45, 0.62),
+        ((-0.85, -0.7, 4.75), 1.35, 0.38, 0.56),
+        ((0.55, 0.65, 5.15), 1.25, 0.36, 0.54),
+        ((0.0, 0.0, 6.15), 1.40, 0.30, 0.68),
+    ]
+    for pos, rb, rt, h in pads:
+        bm_add_prism(bm_fol, pos, rb, rt, h, segs=10)
+    finish_bm(bm_fol, "pine_canopy", mats["pine"], smooth=True, uv_meters=1.8)
+    export_glb("song_pine_tree_v1.glb")
+
+
+def build_bamboo_clump() -> None:
+    clear_scene()
+    mats = init_materials()
+    bm_stalk = bmesh.new()
+    stalks = [
+        (0.0, 0.0, 4.8, 0.08, 0.06), (0.35, 0.22, 4.2, -0.10, 0.08),
+        (-0.32, 0.18, 5.1, 0.11, -0.05), (0.18, -0.34, 3.9, -0.07, -0.11),
+        (-0.22, -0.28, 4.5, 0.06, 0.09), (0.48, -0.10, 3.6, -0.12, 0.04),
+    ]
+    for sx, sy, h, tx, ty in stalks:
+        rot = Matrix.Rotation(tx, 4, "X") @ Matrix.Rotation(ty, 4, "Y")
+        bm_add_prism(bm_stalk, (sx, sy, h * 0.5), 0.055, 0.032, h, segs=6, rot=rot)
+    finish_bm(bm_stalk, "bamboo_stalks", mats["pine"], smooth=True, uv_meters=1.2)
+
+    bm_leaf = bmesh.new()
+    for sx, sy, h, tx, ty in stalks:
+        dx = math.sin(ty) * h * 0.5
+        dy = -math.sin(tx) * h * 0.5
+        bm_add_prism(bm_leaf, (sx + dx, sy + dy, h - 0.35), 0.62, 0.20, 0.65, segs=7)
+        bm_add_prism(bm_leaf, (sx + dx * 0.7, sy + dy * 0.7, h - 1.15), 0.54, 0.18, 0.45, segs=7)
+    finish_bm(bm_leaf, "bamboo_leaves", mats["pine"], uv_meters=1.4)
+    export_glb("song_bamboo_clump_v1.glb")
+
+
+def build_moss_rock() -> None:
+    clear_scene()
+    mats = init_materials()
+    bm = bmesh.new()
+    bm_add_taper_box(bm, (0.0, 0.0), 0.0, 0.68, (1.55, 1.15), (1.10, 0.82))
+    bm_add_taper_box(bm, (0.35, -0.15), 0.0, 0.96, (0.92, 0.78), (0.48, 0.42))
+    bm_add_taper_box(bm, (-0.42, 0.22), 0.0, 0.44, (0.76, 0.68), (0.46, 0.40))
+    finish_bm(bm, "moss_rock_stone", mats["limestone"], uv_meters=1.4)
+    export_glb("song_moss_rock_v1.glb")
+
+
+def build_wooden_cart() -> None:
+    clear_scene()
+    mats = init_materials()
+    bm_wood = bmesh.new()
+    # Flatbed frame + railings + pulling shafts (+Y forward -> glTF -Z)
+    bm_add_box(bm_wood, (0.0, 0.0, 0.56), (1.05, 1.85, 0.12))
+    for sx in (-0.48, 0.48):
+        bm_add_box(bm_wood, (sx, 0.0, 0.78), (0.08, 1.82, 0.34))
+        bm_add_box(bm_wood, (sx, 1.38, 0.52), (0.07, 1.05, 0.07))
+    # Two spoked wooden wheels
+    for sx in (-0.62, 0.62):
+        bm_add_prism(bm_wood, (sx, 0.0, 0.46), 0.46, 0.46, 0.10, segs=12, rot=Matrix.Rotation(math.pi * 0.5, 4, "Y"))
+    bm_add_prism(bm_wood, (0.0, 0.0, 0.46), 0.06, 0.06, 1.38, segs=8, rot=Matrix.Rotation(math.pi * 0.5, 4, "Y"))
+    finish_bm(bm_wood, "cart_timber_body", mats["crate"], uv_meters=1.4)
+
+    bm_sacks = bmesh.new()
+    bm_add_taper_box(bm_sacks, (-0.18, -0.22), 0.62, 1.08, (0.48, 0.88), (0.36, 0.72))
+    bm_add_taper_box(bm_sacks, (0.20, 0.08), 0.62, 1.04, (0.48, 0.86), (0.38, 0.70))
+    bm_add_taper_box(bm_sacks, (0.0, -0.08), 1.00, 1.36, (0.58, 0.78), (0.42, 0.60))
+    finish_bm(bm_sacks, "cart_grain_sacks", mats["hemp"], smooth=True, uv_meters=1.1)
+    export_glb("song_wooden_cart_v1.glb")
+
+
+def build_grain_sack_stack() -> None:
+    clear_scene()
+    mats = init_materials()
+    bm = bmesh.new()
+    sacks = [
+        ((-0.34, 0.0), 0.0, 0.42, (0.58, 0.96), (0.44, 0.76)),
+        ((0.30, 0.06), 0.0, 0.40, (0.56, 0.92), (0.42, 0.72)),
+        ((-0.02, -0.02), 0.36, 0.76, (0.58, 0.88), (0.40, 0.68)),
+        ((0.06, 0.14), 0.72, 1.06, (0.46, 0.76), (0.32, 0.56)),
+    ]
+    for xy, z0, z1, bxy, txy in sacks:
+        bm_add_taper_box(bm, xy, z0, z1, bxy, txy)
+    finish_bm(bm, "grain_sack_pile", mats["hemp"], smooth=True, uv_meters=1.0)
+    export_glb("song_grain_sack_stack_v1.glb")
+
+
+def build_wine_jar_cluster() -> None:
+    clear_scene()
+    mats = init_materials()
+    bm = bmesh.new()
+    jars = [
+        ((0.0, 0.0), 0.34, 0.46, 0.24, 0.82),
+        ((0.68, 0.26), 0.22, 0.32, 0.16, 0.62),
+        ((-0.58, 0.30), 0.20, 0.28, 0.14, 0.54),
+        ((0.26, -0.58), 0.24, 0.34, 0.16, 0.66),
+    ]
+    for (jx, jy), rb, rm, rt, h in jars:
+        bm_add_prism(bm, (jx, jy, h * 0.28), rb, rm, h * 0.56, segs=10)
+        bm_add_prism(bm, (jx, jy, h * 0.76), rm, rt, h * 0.42, segs=10)
+        bm_add_prism(bm, (jx, jy, h * 0.99), rt * 1.15, rt * 1.08, 0.07, segs=10)
+    finish_bm(bm, "wine_jar_glazed", mats["ceramic"], smooth=True, uv_meters=1.0)
+    export_glb("song_wine_jar_cluster_v1.glb")
+
+
+def build_hitching_post() -> None:
+    clear_scene()
+    mats = init_materials()
+    bm_stone = bmesh.new()
+    bm_add_box(bm_stone, (0.0, 0.0, 0.08), (0.44, 0.44, 0.16))
+    bm_add_taper_box(bm_stone, (0.0, 0.0), 0.16, 1.38, (0.28, 0.28), (0.22, 0.22))
+    bm_add_prism(bm_stone, (0.0, 0.0, 1.50), 0.16, 0.08, 0.24, segs=8)
+    finish_bm(bm_stone, "hitching_pillar_stone", mats["limestone"], uv_meters=1.2)
+
+    bm_trough = bmesh.new()
+    bm_add_box(bm_trough, (1.15, 0.0, 0.28), (1.42, 0.64, 0.44))
+    bm_add_box(bm_trough, (1.15, 0.0, 0.52), (1.50, 0.72, 0.08))
+    finish_bm(bm_trough, "watering_trough_wood", mats["timber_dark"], uv_meters=1.3)
+    export_glb("song_hitching_post_v1.glb")
+
+
+def build_stone_lantern() -> None:
+    clear_scene()
+    mats = init_materials()
+    bm_stone = bmesh.new()
+    bm_add_prism(bm_stone, (0.0, 0.0, 0.12), 0.42, 0.34, 0.24, segs=6)
+    bm_add_prism(bm_stone, (0.0, 0.0, 0.62), 0.18, 0.15, 0.80, segs=6)
+    bm_add_prism(bm_stone, (0.0, 0.0, 1.08), 0.34, 0.28, 0.14, segs=6)
+    # Corner stone posts framing firebox
+    for k in range(4):
+        ang = k * math.pi * 0.5 + math.pi * 0.25
+        bm_add_box(bm_stone, (math.cos(ang) * 0.20, math.sin(ang) * 0.20, 1.32), (0.07, 0.07, 0.36))
+    bm_add_prism(bm_stone, (0.0, 0.0, 1.62), 0.52, 0.18, 0.26, segs=6)
+    bm_add_prism(bm_stone, (0.0, 0.0, 1.82), 0.12, 0.03, 0.18, segs=6)
+    finish_bm(bm_stone, "stone_lantern_body", mats["limestone"], uv_meters=1.2)
+
+    bm_glow = bmesh.new()
+    bm_add_prism(bm_glow, (0.0, 0.0, 1.32), 0.14, 0.14, 0.30, segs=6)
+    finish_bm(bm_glow, "stone_lantern_paper_glow", mats["lantern_glow"])
+    export_glb("song_stone_lantern_v1.glb")
+
+
+def build_banner_pole() -> None:
+    clear_scene()
+    mats = init_materials()
+    bm_stone = bmesh.new()
+    bm_add_prism(bm_stone, (0.0, 0.0, 0.24), 0.42, 0.30, 0.48, segs=8)
+    finish_bm(bm_stone, "banner_base_stone", mats["limestone"], uv_meters=1.2)
+
+    bm_pole = bmesh.new()
+    bm_add_prism(bm_pole, (0.0, 0.0, 2.75), 0.08, 0.055, 5.10, segs=8)
+    bm_add_box(bm_pole, (0.48, 0.0, 4.88), (0.96, 0.07, 0.07))
+    finish_bm(bm_pole, "banner_timber_pole", mats["timber_dark"], smooth=True, uv_meters=1.4)
+
+    bm_tip = bmesh.new()
+    bm_add_prism(bm_tip, (0.0, 0.0, 5.50), 0.07, 0.01, 0.42, segs=6)
+    finish_bm(bm_tip, "banner_bronze_finial", mats["bronze"])
+
+    bm_cloth = bmesh.new()
+    bm_add_box(bm_cloth, (0.48, 0.02, 3.85), (0.76, 0.04, 1.98))
+    bm_add_taper_box(bm_cloth, (0.48, 0.06), 2.48, 2.86, (0.36, 0.04), (0.74, 0.04))
+    finish_bm(bm_cloth, "banner_crimson_cloth", mats["crimson_trim"], uv_meters=1.2)
+    export_glb("song_banner_pole_v1.glb")
+
+
+def build_barricade_chevaux() -> None:
+    clear_scene()
+    mats = init_materials()
+    bm = bmesh.new()
+    bm_add_box(bm, (0.0, 0.0, 0.72), (3.4, 0.16, 0.16))
+    for sx in (-1.35, -0.45, 0.45, 1.35):
+        bm_add_prism(bm, (sx, 0.0, 0.72), 0.065, 0.02, 1.85, segs=6, rot=Matrix.Rotation(0.76, 4, "X"))
+        bm_add_prism(bm, (sx, 0.0, 0.72), 0.065, 0.02, 1.85, segs=6, rot=Matrix.Rotation(-0.76, 4, "X"))
+    finish_bm(bm, "chevaux_timber", mats["barricade"], uv_meters=1.3)
+    export_glb("song_barricade_chevaux_v1.glb")
+
+
+def build_stone_steps() -> None:
+    clear_scene()
+    mats = init_materials()
+    bm = bmesh.new()
+    # Three tiered carved limestone steps + flanking drum piers (抱鼓石)
+    bm_add_box(bm, (0.0, 0.0, 0.07), (4.6, 1.45, 0.14))
+    bm_add_box(bm, (0.0, -0.24, 0.18), (4.2, 1.00, 0.12))
+    bm_add_box(bm, (0.0, -0.48, 0.28), (3.8, 0.56, 0.10))
+    for sx in (-2.05, 2.05):
+        bm_add_box(bm, (sx, 0.22, 0.28), (0.46, 0.78, 0.56))
+        bm_add_prism(bm, (sx, 0.26, 0.68), 0.22, 0.22, 0.30, segs=10, rot=Matrix.Rotation(math.pi * 0.5, 4, "Y"))
+    finish_bm(bm, "gatehouse_stone_steps", mats["limestone"], uv_meters=1.6)
+    export_glb("song_stone_steps_v1.glb")
+
+
 def main() -> None:
-    print(f"Building 12 Northern Song GLB assets into {OUT_DIR} ...")
+    print(f"Building 23 Northern Song GLB assets (12 core + 11 courtyard props) with BVH vertex AO into {OUT_DIR} ...")
     mats = init_materials()
     build_relay_gatehouse(mats)
     build_watchtower(mats, double_eave=False, filename="song_watchtower_v1.glb")
@@ -624,7 +905,19 @@ def main() -> None:
     build_supply_crate()
     build_jin_heavy_sentry()
     build_operative_scout()
-    print("All 12 Northern Song GLB assets exported cleanly.")
+    # VS-2 Courtyard Set-Dressing Props
+    build_pine_tree()
+    build_bamboo_clump()
+    build_moss_rock()
+    build_wooden_cart()
+    build_grain_sack_stack()
+    build_wine_jar_cluster()
+    build_hitching_post()
+    build_stone_lantern()
+    build_banner_pole()
+    build_barricade_chevaux()
+    build_stone_steps()
+    print("All 23 Northern Song GLB assets exported cleanly.")
 
 
 if __name__ == "__main__":

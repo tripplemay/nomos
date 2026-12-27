@@ -248,13 +248,14 @@ function sphereInFrustum(planes, cx, cy, cz, radius) {
 // ============================================================================
 
 function buildUnitCubeVerticesF32() {
-  const out = new Float32Array(UNIT_CUBE_VERTS * 8);
+  const out = new Float32Array(UNIT_CUBE_VERTS * 12);
   let ptr = 0;
   const uv = [[0, 1], [1, 1], [1, 0], [0, 0]];
   const pushFace = (p, n) => {
     for (const idx of [0, 1, 2, 0, 2, 3]) {
       out[ptr++] = p[idx][0]; out[ptr++] = p[idx][1]; out[ptr++] = p[idx][2]; out[ptr++] = uv[idx][0];
       out[ptr++] = n[0];      out[ptr++] = n[1];      out[ptr++] = n[2];      out[ptr++] = uv[idx][1];
+      out[ptr++] = 1.0;       out[ptr++] = 0.0;       out[ptr++] = 0.0;       out[ptr++] = 1.0;
     }
   };
   pushFace([[-0.5, -0.5, 0.5], [0.5, -0.5, 0.5], [0.5, 0.5, 0.5], [-0.5, 0.5, 0.5]], [0, 0, 1]);
@@ -696,7 +697,7 @@ class NomosWebGpuRuntime {
     this.frameStaging = new Float32Array(172); // 688 bytes
     this.frameStagingU32 = new Uint32Array(this.frameStaging.buffer);
     this.drawStaging = null;
-    this.customVertsStaging = new Float32Array(MAX_DYNAMIC_VERTICES * 8);
+    this.customVertsStaging = new Float32Array(MAX_DYNAMIC_VERTICES * 12);
     this.drawQueue = [];
     this.customVertCursor = 0;
     this.prefabMeshes = {};
@@ -1019,12 +1020,12 @@ class NomosWebGpuRuntime {
     });
     this.vertexBuf = device.createBuffer({
       label: "g_vertices",
-      size: (this.dynamicVertBase + MAX_DYNAMIC_VERTICES) * 32,
+      size: (this.dynamicVertBase + MAX_DYNAMIC_VERTICES) * 48,
       usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
     });
     device.queue.writeBuffer(this.vertexBuf, 0, buildUnitCubeVerticesF32());
     if (meshesBuf && meshesBuf.byteLength > 0) {
-      device.queue.writeBuffer(this.vertexBuf, UNIT_CUBE_VERTS * 32, meshesBuf);
+      device.queue.writeBuffer(this.vertexBuf, UNIT_CUBE_VERTS * 48, meshesBuf);
     }
 
     const downsampleMip = (srcRgba, srcW, srcH, isNormal) => {
@@ -1443,7 +1444,7 @@ class NomosWebGpuRuntime {
     const v1 = ny >= 0 ? b : c;
     const v2 = ny >= 0 ? c : b;
     const verts = [[a, 0.5, 0.5], [v1, 1.0, 0.0], [v2, 0.0, 1.0]];
-    let ptr = this.customVertCursor * 8;
+    let ptr = this.customVertCursor * 12;
     for (const [p, u, v] of verts) {
       this.customVertsStaging[ptr++] = p[0];
       this.customVertsStaging[ptr++] = p[1];
@@ -1453,6 +1454,10 @@ class NomosWebGpuRuntime {
       this.customVertsStaging[ptr++] = 1;
       this.customVertsStaging[ptr++] = 0;
       this.customVertsStaging[ptr++] = v;
+      this.customVertsStaging[ptr++] = 1;
+      this.customVertsStaging[ptr++] = 0;
+      this.customVertsStaging[ptr++] = 0;
+      this.customVertsStaging[ptr++] = 1;
     }
     this.customVertCursor += 3;
   }
@@ -1686,6 +1691,51 @@ class NomosWebGpuRuntime {
       if (tr.frames > 1) tr.frames -= 1;
       else this.activeTracer = null;
     }
+
+    // 7. Pure-presentation M01 courtyard dressing & outer horizon earth skirt (Phase B/VS-2 parity).
+    if (useNightBank) {
+      this.pushWorldBox(cam.origin, [0n, -240_000n, -10_000_000n], 0, 150, 0.2, 150, 0, 0, 0, [0.24, 0.26, 0.28, 1.0], [0.0, 0.94, -0.92, 3.0]);
+      for (const [cx, cz, sx, sz] of [[0, -31, 42.4, 0.45], [0, 11, 42.4, 0.45], [-21, -10, 0.45, 42.4], [21, -10, 0.45, 42.4]]) {
+        this.pushWorldBox(cam.origin, [BigInt(Math.round(cx * 1e6)), 10_000n, BigInt(Math.round(cz * 1e6))], 0, sx, 0.16, sz, 0, 0, 0, [0.82, 0.84, 0.86, 1.0], [0.0, 0.82, -0.90, 9.0]);
+      }
+      const props = [
+        ["cas://qinghe_1122/song_stone_steps_v1", 0.0, -17.35, 3_141_593, 1.0],
+        ["cas://qinghe_1122/song_wine_jar_cluster_v1", -4.45, -16.95, 250_000, 1.0],
+        ["cas://qinghe_1122/song_grain_sack_stack_v1", 4.35, -16.85, -350_000, 1.0],
+        ["cas://qinghe_1122/song_banner_pole_v1", -5.95, -17.40, 180_000, 1.0],
+        ["cas://qinghe_1122/song_banner_pole_v1", 7.85, -14.80, -240_000, 1.0],
+        ["cas://qinghe_1122/song_wooden_cart_v1", -10.8, -8.5, 420_000, 1.0],
+        ["cas://qinghe_1122/song_hitching_post_v1", -10.4, -16.2, 0, 1.0],
+        ["cas://qinghe_1122/song_stone_lantern_v1", -2.9, -1.6, 200_000, 1.0],
+        ["cas://qinghe_1122/song_barricade_chevaux_v1", -12.6, -2.5, 650_000, 1.0],
+        ["cas://qinghe_1122/song_barricade_chevaux_v1", 12.2, -3.2, -550_000, 1.0],
+        ["cas://qinghe_1122/song_pine_tree_v1", -14.5, -22.5, 400_000, 1.08],
+        ["cas://qinghe_1122/song_pine_tree_v1", -14.2, -10.5, 1_900_000, 0.96],
+        ["cas://qinghe_1122/song_pine_tree_v1", 14.2, -21.8, -1_200_000, 1.12],
+        ["cas://qinghe_1122/song_pine_tree_v1", 14.8, -7.2, 2_400_000, 1.02],
+        ["cas://qinghe_1122/song_pine_tree_v1", -8.5, -26.5, 800_000, 1.25],
+        ["cas://qinghe_1122/song_pine_tree_v1", 8.2, -26.0, -700_000, 1.22],
+        ["cas://qinghe_1122/song_pine_tree_v1", 1.2, -28.2, 1_450_000, 1.32],
+        ["cas://qinghe_1122/song_bamboo_clump_v1", -11.4, -14.2, 300_000, 1.0],
+        ["cas://qinghe_1122/song_bamboo_clump_v1", 12.6, -16.8, -1_100_000, 1.05],
+        ["cas://qinghe_1122/song_bamboo_clump_v1", -12.8, 2.5, 950_000, 0.92],
+        ["cas://qinghe_1122/song_bamboo_clump_v1", 10.6, 2.8, -450_000, 0.95],
+        ["cas://qinghe_1122/song_moss_rock_v1", -13.2, -21.5, 500_000, 1.0],
+        ["cas://qinghe_1122/song_moss_rock_v1", 13.4, -20.5, -800_000, 1.15],
+        ["cas://qinghe_1122/song_moss_rock_v1", -12.0, -6.5, 1_250_000, 0.9],
+        ["cas://qinghe_1122/song_moss_rock_v1", 12.8, -8.0, -350_000, 1.05],
+      ];
+      for (const [uri, wx, wz, yaw, sc] of props) {
+        const subs = this.prefabMeshes[uri];
+        if (!subs) continue;
+        const wp = [BigInt(Math.round(wx * 1e6)), 0n, BigInt(Math.round(wz * 1e6))];
+        const model = mat4Mul(cameraRelativeTransform(wp, cam.origin, yaw, 0), mat4Scale(sc, sc, sc));
+        for (const sm of subs) {
+          this.pushDraw(model, sm.base_color, [sm.metallic, sm.roughness, sm.tex_weight, sm.material_id], sm.vertex_start, sm.vertex_count);
+        }
+      }
+      this.pushPointLight([-2_900_000n, 1_320_000n, -1_600_000n], cam.origin, 7.6, [1.0, 0.54, 0.16], 6.4 * flicker);
+    }
   }
 
   resolveFpsCamera() {
@@ -1890,7 +1940,7 @@ class NomosWebGpuRuntime {
       this.device.queue.writeBuffer(this.drawBuf, 0, this.drawStaging, 0, (this.drawQueue.length * this.drawStride) / 4);
     }
     if (this.customVertCursor > 0) {
-      this.device.queue.writeBuffer(this.vertexBuf, this.dynamicVertBase * 32, this.customVertsStaging, 0, this.customVertCursor * 8);
+      this.device.queue.writeBuffer(this.vertexBuf, this.dynamicVertBase * 48, this.customVertsStaging, 0, this.customVertCursor * 12);
     }
 
     let colorView;

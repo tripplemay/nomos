@@ -17,8 +17,9 @@ static const float INV_PI = 0.31830988618;
 static const uint MAX_POINT_LIGHTS = 16u;
 
 struct VertexData {
-    float4 pos_u;  // xyz = local position, w = u
-    float4 norm_v; // xyz = local normal,   w = v
+    float4 pos_u;    // xyz = local position, w = u
+    float4 norm_v;   // xyz = local normal,   w = v
+    float4 color_ao; // r = baked_ao, g = edge_wear, b = ground_moisture, a = mask/alpha
 };
 
 struct PointLightGpu {
@@ -174,6 +175,7 @@ struct VertexOut {
     float3 world_pos : TEXCOORD0;
     float3 world_normal : TEXCOORD1;
     float2 uv : TEXCOORD2;
+    float4 color_ao : TEXCOORD3;
 };
 
 [shader("vertex")]
@@ -186,12 +188,18 @@ VertexOut vs_main(uint vid : SV_VertexID) {
         g_draw.metallic_roughness_mat_id.z,
         g_draw.metallic_roughness_mat_id.w
     );
+    uint v_layer = uint(max(g_draw.metallic_roughness_mat_id.w, 0.0) + 0.5);
+    if (g_draw.metallic_roughness_mat_id.z >= 0.0) {
+        if (v_layer == 8u) { uv_scale *= 0.36; }
+        else if (v_layer == 6u) { uv_scale *= 0.50; }
+    }
 
     VertexOut out_v;
     out_v.clip_pos = mul(g_frame.view_proj, world_p);
     out_v.world_pos = world_p.xyz;
     out_v.world_normal = transform_normal_cofactor(g_draw.model, v.norm_v.xyz);
     out_v.uv = float2(v.pos_u.w, v.norm_v.w) * uv_scale;
+    out_v.color_ao = v.color_ao;
     return out_v;
 }
 
@@ -296,8 +304,44 @@ float4 fs_main(VertexOut input) : SV_Target {
     );
 
     float3 base_n = normalize(input.world_normal);
+    uint mat_layer = uint(max(g_draw.metallic_roughness_mat_id.w, 0.0) + 0.5);
+    if (mat_layer == 8u) {
+        mat.tangent_normal.x *= 1.45;
+        mat.tangent_normal.y *= 1.45;
+    } else if (mat_layer == 6u) {
+        mat.tangent_normal.x *= 0.26;
+        mat.tangent_normal.y *= 0.26;
+    }
     float3 n = apply_cotangent_normal(input.world_pos, input.uv, base_n, mat.tangent_normal);
     float wetness = saturate(g_frame.sky_horizon_wetness.w);
+    float fog_density = max(g_frame.fog_color_density.w, 0.0);
+
+    // Baked per-vertex AO (R), edge wear (G), and ground-height moisture/moss (B).
+    float baked_ao = saturate(lerp(0.32, 1.0, input.color_ao.r));
+    float edge_wear = saturate(input.color_ao.g);
+    float moisture = saturate(input.color_ao.b);
+    mat.ao *= baked_ao;
+    if (mat_layer != 11u) {
+        if (edge_wear > 0.01) {
+            mat.albedo *= (1.0 + edge_wear * 0.16);
+            mat.roughness = max(0.12, mat.roughness - edge_wear * 0.14);
+        }
+        if (wetness > 0.05 && moisture > 0.01) {
+            mat.albedo = lerp(mat.albedo, mat.albedo * float3(0.46, 0.54, 0.44), moisture * wetness * 0.65);
+            mat.roughness = lerp(mat.roughness, 0.34, moisture * wetness * 0.45);
+        }
+        if (mat_layer == 12u) {
+            mat.albedo *= float3(0.36, 0.52, 0.38);
+            mat.roughness = clamp(mat.roughness, 0.68, 0.96);
+        } else if (mat_layer == 8u) {
+            mat.albedo *= float3(1.22, 1.28, 1.42);
+            mat.roughness = clamp(mat.roughness * 0.72, 0.24, 0.56);
+        } else if (mat_layer == 6u) {
+            mat.roughness = clamp(mat.roughness, 0.46, 0.72);
+            mat.metallic = min(mat.metallic, 0.68);
+        }
+    }
+
     float macro_pool = 0.5 + 0.5 * sin(input.uv.x * 1.15 + sin(input.uv.y * 0.93) * 1.3)
                                  * cos(input.uv.y * 1.27 - cos(input.uv.x * 0.89) * 1.1);
     float puddle = saturate(mat.puddle * wetness * (0.45 + 0.95 * smoothstep(0.28, 0.72, macro_pool)))
@@ -305,13 +349,34 @@ float4 fs_main(VertexOut input) : SV_Target {
     if (puddle > 0.01) {
         mat.albedo *= lerp(1.0, 0.52, puddle);
         mat.roughness = lerp(mat.roughness, 0.065, puddle);
-        n = normalize(lerp(n, float3(0.0, 1.0, 0.0), puddle * 0.82));
+        float3 puddle_n = float3(0.0, 1.0, 0.0);
+        // Subtle deterministic raindrop puddle ripples driven by frame counter.
+        if (puddle > 0.12 && wetness > 0.2) {
+            float t_anim = float(g_frame.light_counts_flags.w) * 0.16;
+            float2 p_cell = input.world_pos.xz * 1.35;
+            float r0 = frac(sin(dot(floor(p_cell), float2(127.1, 311.7))) * 43758.5453);
+            float2 local = frac(p_cell) - (0.3 + 0.4 * float2(r0, frac(r0 * 17.3)));
+            float d = length(local);
+            float phase = frac(t_anim * 0.18 + r0 * 6.283);
+            float ring = sin((d - phase * 0.55) * 38.0) * exp(-abs(d - phase * 0.55) * 14.0) * (1.0 - phase);
+            float2 dir2 = (d > 1e-4) ? (local / d) : float2(0.0, 0.0);
+            puddle_n = normalize(float3(dir2.x * ring * 0.055, 1.0, dir2.y * ring * 0.055));
+        }
+        n = normalize(lerp(n, puddle_n, puddle * 0.82));
+    }
+
+    // Soft outer courtyard earth/mist transition on wet blue flagstones.
+    if (fog_density > 0.0 && mat_layer == 0u) {
+        float2 courtyard_d = input.world_pos.xz - g_frame.camera_pos_rel.xz;
+        float r_dist = length(courtyard_d);
+        float outer_fade = smoothstep(28.0, 62.0, r_dist);
+        mat.albedo = lerp(mat.albedo, mat.albedo * float3(0.55, 0.58, 0.62), outer_fade * 0.45);
     }
 
     // Screen-space Geometric + Normal-Map Specular Anti-Aliasing (Kaplanyan/Hill).
     float3 dndu = ddx(n);
     float3 dndv = ddy(n);
-    float normal_variance = clamp(0.25 * (dot(dndu, dndu) + dot(dndv, dndv)), 0.0, 0.18);
+    float normal_variance = clamp(0.55 * (dot(dndu, dndu) + dot(dndv, dndv)), 0.0, 0.28);
     mat.roughness = sqrt(clamp(mat.roughness * mat.roughness + normal_variance, 0.002025, 1.0));
 
     float3 v = normalize(g_frame.camera_pos_rel.xyz - input.world_pos);
@@ -365,8 +430,14 @@ float4 fs_main(VertexOut input) : SV_Target {
 
     float3 linear_rgb = mat.emissive + direct + ambient;
 
+    // Subtle cold-moon Fresnel silhouette rim light on dark hero/prop materials.
+    if (fog_density > 0.0 && (mat_layer == 4u || mat_layer == 6u || mat_layer == 7u || mat_layer == 12u || mat_layer == 13u)) {
+        float rim = pow(clamp(1.0 - n_dot_v, 0.0, 1.0), 4.6);
+        float3 rim_col = (mat_layer == 12u) ? float3(0.03, 0.06, 0.11) : float3(0.08, 0.14, 0.28);
+        linear_rgb += rim * rim_col * (0.35 + 0.65 * max(n.y, 0.0));
+    }
+
     // Height-exponential atmospheric mist.
-    float fog_density = max(g_frame.fog_color_density.w, 0.0);
     if (fog_density > 0.0) {
         float cam_dist = length(input.world_pos - g_frame.camera_pos_rel.xyz);
         float height_falloff = exp(-max(input.world_pos.y, 0.0) * 0.14);

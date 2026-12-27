@@ -614,6 +614,7 @@ pub fn generate_subdivided_grid_mesh(
             vertices.push(VertexData {
                 pos_u: [x, 0.0, z, u],
                 norm_v: [0.0, 1.0, 0.0, v],
+                color_ao: [1.0, 0.0, 0.0, 1.0],
             });
         }
     }
@@ -971,7 +972,9 @@ impl ClusterBlasPool {
                         entity_id,
                         max_vertices: MAX_MESHLET_VERTICES as u32,
                         max_triangles: MAX_MESHLET_TRIANGLES as u32,
-                        vertex_buffer_offset: u64::from(m_idx) * (MAX_MESHLET_VERTICES as u64) * 32,
+                        vertex_buffer_offset: u64::from(m_idx)
+                            * (MAX_MESHLET_VERTICES as u64)
+                            * (core::mem::size_of::<VertexData>() as u64),
                         index_buffer_offset: u64::from(m_idx)
                             * (MAX_MESHLET_TRIANGLES as u64)
                             * 3,

@@ -27,12 +27,26 @@ pub const CLEAR_COLOR_RGBA: [f64; 4] = [0.055, 0.075, 0.125, 1.0];
 /// Number of vertices in the built-in unit cube stored at the front of [`SceneRenderSnapshot::vertices`].
 pub const UNIT_CUBE_VERTEX_COUNT: u32 = 36;
 
-/// Vertex-pulled geometry record matching `shaders/pbr_basic.slang` (`32` bytes).
+/// Vertex-pulled geometry record matching `shaders/pbr_basic.slang` (`48` bytes).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]
 pub struct VertexData {
     pub pos_u: [f32; 4],
     pub norm_v: [f32; 4],
+    /// Baked per-vertex weathering (`r = baked_ao`, `g = edge_wear`, `b = ground_moisture`, `a = mask/alpha`).
+    pub color_ao: [f32; 4],
+}
+
+const _: () = assert!(core::mem::size_of::<VertexData>() == 48);
+
+/// Volumetric additive lantern / brazier halo billboard record (`32` bytes).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Pod, Zeroable)]
+pub struct HaloSpriteGpu {
+    /// `xyz` = camera-relative world position (m), `w` = billboard radius (m).
+    pub pos_radius: [f32; 4],
+    /// `rgb` = linear RGB glow color, `w` = glow intensity multiplier.
+    pub color_intensity: [f32; 4],
 }
 
 /// Camera-relative dynamic point light (`32` bytes, WGSL/MSL/SPIR-V 16-byte stride aligned).
@@ -125,6 +139,10 @@ pub struct SceneRenderSnapshot {
     pub material_bank: Arc<PbrMaterialBank>,
     pub draws: Vec<SceneDrawItem>,
     pub custom_draws: Vec<CustomDrawItem>,
+    /// Presentation-only alpha-blended tactical stealth decals (soft vision cones).
+    pub decals: Vec<CustomDrawItem>,
+    /// Presentation-only additive volumetric lantern & brazier halo billboards.
+    pub halos: Vec<HaloSpriteGpu>,
     pub render_graph: CompiledRenderGraph,
 }
 
@@ -225,6 +243,7 @@ pub fn unit_cube_vertices() -> Vec<VertexData> {
             out.push(VertexData {
                 pos_u: [p[idx][0], p[idx][1], p[idx][2], uv[idx][0]],
                 norm_v: [n[0], n[1], n[2], uv[idx][1]],
+                color_ao: [1.0, 0.0, 0.0, 1.0],
             });
         }
     };
@@ -492,6 +511,8 @@ impl SceneRenderSnapshot {
             material_bank,
             draws: Vec::new(),
             custom_draws: Vec::new(),
+            decals: Vec::new(),
+            halos: Vec::new(),
             render_graph: build_forward_render_graph(w, h, albedo_size),
         }
     }
@@ -543,6 +564,35 @@ impl SceneRenderSnapshot {
         let vertex_start = self.vertices.len() as u32;
         self.vertices.extend_from_slice(vertices);
         self.custom_draws.push(CustomDrawItem { uniforms, vertex_start, vertex_count: vertices.len() as u32 });
+    }
+
+    /// Appends alpha-blended presentation-only decal triangles (soft translucent vision cones).
+    pub fn append_decal_mesh(&mut self, vertices: &[VertexData], uniforms: DrawUniforms) {
+        if vertices.is_empty() {
+            return;
+        }
+        let vertex_start = self.vertices.len() as u32;
+        self.vertices.extend_from_slice(vertices);
+        self.decals.push(CustomDrawItem { uniforms, vertex_start, vertex_count: vertices.len() as u32 });
+    }
+
+    /// Appends a camera-relative volumetric additive lantern/brazier halo sprite.
+    pub fn push_halo_sprite(
+        &mut self,
+        world_pos: WorldPos,
+        camera_origin: WorldPos,
+        radius_m: f32,
+        color_rgb: [f32; 3],
+        intensity: f32,
+    ) {
+        if radius_m <= 0.05 || intensity <= 0.0 {
+            return;
+        }
+        let rel = world_pos.camera_relative_meters_f32(camera_origin);
+        self.halos.push(HaloSpriteGpu {
+            pos_radius: [rel.x, rel.y, rel.z, radius_m],
+            color_intensity: [color_rgb[0], color_rgb[1], color_rgb[2], intensity],
+        });
     }
 
     /// Appends a camera-relative oriented box draw item via [`WorldPos::camera_relative_transform_f32`].

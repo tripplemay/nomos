@@ -12,8 +12,9 @@ static const float INV_PI = 0.31830988618;
 static const uint MAX_POINT_LIGHTS = 16u;
 
 struct VertexData {
-    float4 pos_u;  // xyz = local position, w = u
-    float4 norm_v; // xyz = local normal,   w = v
+    float4 pos_u;    // xyz = local position, w = u
+    float4 norm_v;   // xyz = local normal,   w = v
+    float4 color_ao; // r = baked_ao, g = edge_wear, b = ground_moisture, a = mask/alpha
 };
 
 struct PointLightGpu {
@@ -134,15 +135,28 @@ float3 perturb_normal_from_map(
     return normalize(t * tn.x + b * tn.y + base_n * max(tn.z, 0.1));
 }
 
+float3 clamp_radiance(float3 c, float max_luma) {
+    float luma = dot(c, float3(0.2126, 0.7152, 0.0722));
+    if (luma > max_luma && luma > 1e-5) {
+        return c * (max_luma / luma);
+    }
+    return max(c, float3(0.0, 0.0, 0.0));
+}
+
 float3 eval_sky_radiance(float3 dir, RtFrameUniforms frame) {
-    float t = clamp(0.5 * dir.y + 0.5, 0.0, 1.0);
+    float t = clamp(dir.y, 0.0, 1.0);
     float3 horizon = (frame.fog_color_density.w > 0.0) ? frame.sky_horizon_wetness.rgb : float3(0.065, 0.085, 0.135);
     float3 zenith = (frame.fog_color_density.w > 0.0) ? frame.sky_zenith_exposure.rgb : float3(0.24, 0.34, 0.54);
-    float3 base_sky = lerp(horizon, zenith, pow(t, 0.75));
+    float cloud = 0.5 + 0.5 * sin(dir.x * 7.2 + sin(dir.z * 5.3) * 1.4) * cos(dir.z * 6.1 - dir.x * 3.8);
+    float3 base_sky = lerp(horizon, zenith, pow(t, 0.65));
+    if (frame.fog_color_density.w > 0.0) {
+        base_sky += float3(0.012, 0.020, 0.036) * smoothstep(0.35, 0.85, cloud) * smoothstep(0.0, 0.35, t);
+    }
     float3 sun_dir = normalize(frame.sun_dir_intensity.xyz);
-    float sun_glow = pow(max(dot(dir, sun_dir), 0.0), 48.0);
+    float sdot = max(dot(dir, sun_dir), 0.0);
+    float sun_glow = pow(sdot, 42.0) * 0.75 + smoothstep(0.9965, 0.9985, sdot) * 2.2;
     float amb = max(frame.sun_color_ambient.w, 0.0);
-    return (base_sky + frame.sun_color_ambient.rgb * sun_glow * 0.65) * amb;
+    return base_sky * (0.65 + 0.75 * amb) + frame.sun_color_ambient.rgb * sun_glow * 0.55;
 }
 
 float distribution_ggx(float n_dot_h, float roughness) {
@@ -249,13 +263,16 @@ HitSurface unpack_triangle_hit(
         inst.metallic_roughness_mat_id.z,
         inst.metallic_roughness_mat_id.w
     );
+    uint max_layer = max(frame.light_counts_flags.y, 1u) - 1u;
+    uint layer = min(uint(max(inst.metallic_roughness_mat_id.w, 0.0) + 0.5), max_layer);
+    if (inst.metallic_roughness_mat_id.z >= 0.0) {
+        if (layer == 8u) { uv_scale *= 0.36; }
+        else if (layer == 6u) { uv_scale *= 0.50; }
+    }
     float2 uv0 = float2(v0.pos_u.w, v0.norm_v.w) * uv_scale;
     float2 uv1 = float2(v1.pos_u.w, v1.norm_v.w) * uv_scale;
     float2 uv2 = float2(v2.pos_u.w, v2.norm_v.w) * uv_scale;
     float2 uv = uv0 * w0 + uv1 * w1 + uv2 * w2;
-
-    uint max_layer = max(frame.light_counts_flags.y, 1u) - 1u;
-    uint layer = min(uint(max(inst.metallic_roughness_mat_id.w, 0.0) + 0.5), max_layer);
     float3 uvw = float3(uv, float(layer));
 
     float tex_weight = saturate(abs(inst.metallic_roughness_mat_id.z));
@@ -267,19 +284,72 @@ HitSurface unpack_triangle_hit(
     float3 base_albedo = min(raw_color, float3(1.0, 1.0, 1.0)) * lerp(float3(1.0, 1.0, 1.0), tex_rgb, tex_weight);
     float3 emissive = max(raw_color - float3(1.0, 1.0, 1.0), float3(0.0, 0.0, 0.0)) * 2.5;
     float3 tn = lerp(float3(0.0, 0.0, 1.0), nrm_rgb * 2.0 - 1.0, tex_weight);
+    if (layer == 8u) {
+        tn.x *= 1.45;
+        tn.y *= 1.45;
+    } else if (layer == 6u) {
+        tn.x *= 0.26;
+        tn.y *= 0.26;
+    } else if (layer == 12u) {
+        tn.x *= 0.35;
+        tn.y *= 0.35;
+    } else if (layer == 0u) {
+        tn.x *= 0.70;
+        tn.y *= 0.70;
+    }
     float3 n = perturb_normal_from_map(smooth_n, wp0, wp1, wp2, uv0, uv1, uv2, tn);
 
-    float ao = lerp(1.0, orm.r, tex_weight);
+    float4 vcolor = v0.color_ao * w0 + v1.color_ao * w1 + v2.color_ao * w2;
+    float baked_ao = saturate(lerp(0.32, 1.0, vcolor.r));
+    float edge_wear = saturate(vcolor.g);
+    float moisture = saturate(vcolor.b);
+    float wetness = saturate(frame.sky_horizon_wetness.w);
+
+    float ao = lerp(1.0, orm.r, tex_weight) * baked_ao;
     float roughness = clamp(lerp(inst.metallic_roughness_mat_id.y, orm.g, tex_weight * 0.72), 0.045, 1.0);
     float metallic = saturate(lerp(inst.metallic_roughness_mat_id.x, orm.b, tex_weight * 0.55));
+    if (layer != 11u) {
+        if (edge_wear > 0.01) {
+            base_albedo *= (1.0 + edge_wear * 0.16);
+            roughness = max(0.12, roughness - edge_wear * 0.14);
+        }
+        if (wetness > 0.05 && moisture > 0.01) {
+            base_albedo = lerp(base_albedo, base_albedo * float3(0.46, 0.54, 0.44), moisture * wetness * 0.65);
+            roughness = lerp(roughness, 0.34, moisture * wetness * 0.45);
+        }
+        if (layer == 12u) {
+            base_albedo *= float3(0.36, 0.52, 0.38);
+            roughness = clamp(roughness, 0.68, 0.96);
+        } else if (layer == 8u) {
+            base_albedo *= float3(1.22, 1.28, 1.42);
+            roughness = clamp(roughness * 0.72, 0.24, 0.56);
+        } else if (layer == 6u) {
+            roughness = clamp(roughness, 0.46, 0.72);
+            metallic = min(metallic, 0.68);
+        }
+    }
+
     float macro_pool = 0.5 + 0.5 * sin(uv.x * 1.15 + sin(uv.y * 0.93) * 1.3)
                                  * cos(uv.y * 1.27 - cos(uv.x * 0.89) * 1.1);
-    float puddle = saturate(orm.a * tex_weight * saturate(frame.sky_horizon_wetness.w) * (0.45 + 0.95 * smoothstep(0.28, 0.72, macro_pool)))
+    float puddle = saturate(orm.a * tex_weight * wetness * (0.45 + 0.95 * smoothstep(0.28, 0.72, macro_pool)))
                  * smoothstep(0.55, 0.85, n.y);
     if (puddle > 0.01) {
         base_albedo *= lerp(1.0, 0.52, puddle);
         roughness = lerp(roughness, 0.065, puddle);
-        n = normalize(lerp(n, float3(0.0, 1.0, 0.0), puddle * 0.82));
+        float3 puddle_n = float3(0.0, 1.0, 0.0);
+        if (puddle > 0.12 && wetness > 0.2) {
+            float3 hp = ray_origin + ray_dir * hit_t;
+            float t_anim = float(frame.light_counts_flags.w) * 0.16;
+            float2 p_cell = hp.xz * 1.35;
+            float r0 = frac(sin(dot(floor(p_cell), float2(127.1, 311.7))) * 43758.5453);
+            float2 local = frac(p_cell) - (0.3 + 0.4 * float2(r0, frac(r0 * 17.3)));
+            float d = length(local);
+            float phase = frac(t_anim * 0.18 + r0 * 6.283);
+            float ring = sin((d - phase * 0.55) * 38.0) * exp(-abs(d - phase * 0.55) * 14.0) * (1.0 - phase);
+            float2 dir2 = (d > 1e-4) ? (local / d) : float2(0.0, 0.0);
+            puddle_n = normalize(float3(dir2.x * ring * 0.055, 1.0, dir2.y * ring * 0.055));
+        }
+        n = normalize(lerp(n, puddle_n, puddle * 0.82));
     }
 
     HitSurface s;
@@ -501,107 +571,129 @@ void cs_hw_raytrace(
     }
     direct_radiance += eval_direct_point_lights_rt(g_tlas, surf, frame, view_dir, bias_origin, shadow_gi_mask);
 
-    // 2) Hardware 1-Bounce Indirect GI RayQuery
-    float2 u_gi = spatio_temporal_rand2(tid.xy, frame_idx, 2u);
-    float3 gi_dir = sample_cosine_hemisphere(surf.normal, u_gi);
-    RayDesc gi_ray;
-    gi_ray.Origin = bias_origin;
-    gi_ray.Direction = gi_dir;
-    gi_ray.TMin = 0.004;
-    gi_ray.TMax = max_dist;
-
-    RayQuery<RAY_FLAG_FORCE_OPAQUE> q_gi;
-    q_gi.TraceRayInline(g_tlas, RAY_FLAG_FORCE_OPAQUE, shadow_gi_mask, gi_ray);
-    while (q_gi.Proceed()) {}
-
+    // 2) Hardware 1-Bounce Indirect GI RayQuery (4 stratified samples; suppress emissive double-count fireflies)
+    float fog_density_gi = max(frame.fog_color_density.w, 0.0);
+    float gi_cap = (fog_density_gi > 0.0) ? 0.50 : 3.2;
+    float gi_emissive_w = (fog_density_gi > 0.0) ? 0.0 : 1.0;
     float3 indirect_incoming = float3(0.0, 0.0, 0.0);
-    if (q_gi.CommittedStatus() == COMMITTED_TRIANGLE_HIT) {
-        HitSurface bsurf = unpack_triangle_hit(
-            g_vertices,
-            g_instances,
-            g_albedo_array,
-            g_normal_array,
-            g_orm_array,
-            g_linear_sampler,
-            frame,
-            q_gi.CommittedInstanceIndex(),
-            q_gi.CommittedPrimitiveIndex(),
-            q_gi.CommittedTriangleBarycentrics(),
-            bias_origin,
-            gi_dir,
-            q_gi.CommittedRayT()
-        );
-        float3 b_direct = float3(0.0, 0.0, 0.0);
-        float b_ndl = max(dot(bsurf.normal, sun_dir), 0.0);
-        if (b_ndl > 0.0 && !trace_shadow_occluded(g_tlas, bsurf.world_pos + bsurf.geo_normal * 0.012, sun_dir, max_dist, shadow_gi_mask)) {
-            b_direct = (bsurf.albedo * INV_PI) * sun_rad * b_ndl;
+    for (uint s_idx = 0u; s_idx < 4u; ++s_idx) {
+        float2 u_gi = spatio_temporal_rand2(tid.xy, frame_idx, 2u + s_idx * 7u);
+        u_gi.x = clamp((u_gi.x + float(s_idx)) * 0.25, 0.0, 1.0);
+        float3 gi_dir = sample_cosine_hemisphere(surf.normal, u_gi);
+        RayDesc gi_ray;
+        gi_ray.Origin = bias_origin;
+        gi_ray.Direction = gi_dir;
+        gi_ray.TMin = 0.004;
+        gi_ray.TMax = max_dist;
+
+        RayQuery<RAY_FLAG_FORCE_OPAQUE> q_gi;
+        q_gi.TraceRayInline(g_tlas, RAY_FLAG_FORCE_OPAQUE, shadow_gi_mask, gi_ray);
+        while (q_gi.Proceed()) {}
+
+        float3 sample_inc = float3(0.0, 0.0, 0.0);
+        if (q_gi.CommittedStatus() == COMMITTED_TRIANGLE_HIT) {
+            HitSurface bsurf = unpack_triangle_hit(
+                g_vertices,
+                g_instances,
+                g_albedo_array,
+                g_normal_array,
+                g_orm_array,
+                g_linear_sampler,
+                frame,
+                q_gi.CommittedInstanceIndex(),
+                q_gi.CommittedPrimitiveIndex(),
+                q_gi.CommittedTriangleBarycentrics(),
+                bias_origin,
+                gi_dir,
+                q_gi.CommittedRayT()
+            );
+            float3 b_direct = float3(0.0, 0.0, 0.0);
+            float b_ndl = max(dot(bsurf.normal, sun_dir), 0.0);
+            if (b_ndl > 0.0 && !trace_shadow_occluded(g_tlas, bsurf.world_pos + bsurf.geo_normal * 0.012, sun_dir, max_dist, shadow_gi_mask)) {
+                b_direct = (bsurf.albedo * INV_PI) * sun_rad * b_ndl;
+            }
+            b_direct += clamp_radiance(eval_unshadowed_point_lights_diffuse(bsurf, frame), (fog_density_gi > 0.0) ? 0.45 : 3.2);
+            sample_inc = bsurf.emissive * gi_emissive_w + b_direct;
+        } else {
+            sample_inc = eval_sky_radiance(gi_dir, frame);
         }
-        b_direct += eval_unshadowed_point_lights_diffuse(bsurf, frame);
-        indirect_incoming = bsurf.emissive + b_direct;
-    } else {
-        indirect_incoming = eval_sky_radiance(gi_dir, frame);
+        indirect_incoming += clamp_radiance(sample_inc, gi_cap);
     }
+    indirect_incoming *= 0.25;
 
     float3 diff_albedo = surf.albedo * (1.0 - surf.metallic);
     float3 spec_f0 = lerp(float3(0.04, 0.04, 0.04), surf.albedo, surf.metallic);
     float3 gi_radiance = diff_albedo * indirect_incoming * frame.rt_params.y * surf.ao;
 
-    // 3) Hardware Specular Reflection RayQuery
-    float2 u_spec = spatio_temporal_rand2(tid.xy, frame_idx, 3u);
+    // 3) Hardware Specular Reflection RayQuery (tightly roughness-gated; clamp emissive reflection spikes)
+    float rough_fade = smoothstep(0.55, 0.24, surf.roughness);
     float3 refl_ideal = reflect(ray_dir, surf.normal);
-    float3 spec_dir = sample_cone_direction(refl_ideal, surf.roughness * surf.roughness * 0.45, u_spec);
-    if (dot(spec_dir, surf.normal) <= 0.0) {
-        spec_dir = surf.normal;
-    }
-
-    RayDesc spec_ray;
-    spec_ray.Origin = bias_origin;
-    spec_ray.Direction = spec_dir;
-    spec_ray.TMin = 0.004;
-    spec_ray.TMax = max_dist;
-
-    RayQuery<RAY_FLAG_FORCE_OPAQUE> q_spec;
-    q_spec.TraceRayInline(g_tlas, RAY_FLAG_FORCE_OPAQUE, shadow_gi_mask, spec_ray);
-    while (q_spec.Proceed()) {}
-
     float spec_hit_dist = 0.0;
-    float3 spec_incoming = float3(0.0, 0.0, 0.0);
-    if (q_spec.CommittedStatus() == COMMITTED_TRIANGLE_HIT) {
-        spec_hit_dist = q_spec.CommittedRayT();
-        HitSurface rsurf = unpack_triangle_hit(
-            g_vertices,
-            g_instances,
-            g_albedo_array,
-            g_normal_array,
-            g_orm_array,
-            g_linear_sampler,
-            frame,
-            q_spec.CommittedInstanceIndex(),
-            q_spec.CommittedPrimitiveIndex(),
-            q_spec.CommittedTriangleBarycentrics(),
-            bias_origin,
-            spec_dir,
-            spec_hit_dist
-        );
-        float r_ndl = max(dot(rsurf.normal, sun_dir), 0.0);
-        float3 r_direct = float3(0.0, 0.0, 0.0);
-        if (r_ndl > 0.0 && !trace_shadow_occluded(g_tlas, rsurf.world_pos + rsurf.geo_normal * 0.012, sun_dir, max_dist, shadow_gi_mask)) {
-            r_direct = (rsurf.albedo * INV_PI) * sun_rad * r_ndl;
+    float3 spec_incoming = eval_sky_radiance(refl_ideal, frame);
+    if (rough_fade > 0.02) {
+        float2 u_spec = spatio_temporal_rand2(tid.xy, frame_idx, 3u);
+        float3 spec_dir = sample_cone_direction(refl_ideal, surf.roughness * surf.roughness * 0.28, u_spec);
+        if (dot(spec_dir, surf.normal) <= 0.0) {
+            spec_dir = surf.normal;
         }
-        r_direct += eval_unshadowed_point_lights_diffuse(rsurf, frame);
-        spec_incoming = rsurf.emissive + r_direct;
-    } else {
-        spec_incoming = eval_sky_radiance(spec_dir, frame);
+        RayDesc spec_ray;
+        spec_ray.Origin = bias_origin;
+        spec_ray.Direction = spec_dir;
+        spec_ray.TMin = 0.004;
+        spec_ray.TMax = max_dist;
+
+        RayQuery<RAY_FLAG_FORCE_OPAQUE> q_spec;
+        q_spec.TraceRayInline(g_tlas, RAY_FLAG_FORCE_OPAQUE, shadow_gi_mask, spec_ray);
+        while (q_spec.Proceed()) {}
+
+        float3 traced_spec = float3(0.0, 0.0, 0.0);
+        if (q_spec.CommittedStatus() == COMMITTED_TRIANGLE_HIT) {
+            spec_hit_dist = q_spec.CommittedRayT();
+            HitSurface rsurf = unpack_triangle_hit(
+                g_vertices,
+                g_instances,
+                g_albedo_array,
+                g_normal_array,
+                g_orm_array,
+                g_linear_sampler,
+                frame,
+                q_spec.CommittedInstanceIndex(),
+                q_spec.CommittedPrimitiveIndex(),
+                q_spec.CommittedTriangleBarycentrics(),
+                bias_origin,
+                spec_dir,
+                spec_hit_dist
+            );
+            float r_ndl = max(dot(rsurf.normal, sun_dir), 0.0);
+            float3 r_direct = float3(0.0, 0.0, 0.0);
+            if (r_ndl > 0.0 && !trace_shadow_occluded(g_tlas, rsurf.world_pos + rsurf.geo_normal * 0.012, sun_dir, max_dist, shadow_gi_mask)) {
+                r_direct = (rsurf.albedo * INV_PI) * sun_rad * r_ndl;
+            }
+            r_direct += clamp_radiance(eval_unshadowed_point_lights_diffuse(rsurf, frame), (fog_density_gi > 0.0) ? 0.55 : 3.2);
+            float3 r_em = clamp_radiance(rsurf.emissive, (fog_density_gi > 0.0) ? 0.55 : 4.2);
+            traced_spec = r_em + r_direct;
+        } else {
+            traced_spec = eval_sky_radiance(spec_dir, frame);
+        }
+        float spec_cap = (fog_density_gi > 0.0) ? 1.15 : 4.2;
+        spec_incoming = lerp(spec_incoming, clamp_radiance(traced_spec, spec_cap), rough_fade);
     }
 
     float n_dot_v = max(dot(surf.normal, view_dir), 1e-4);
     float3 f_env = fresnel_schlick(n_dot_v, spec_f0);
     float3 spec_radiance = f_env * spec_incoming * (1.0 - surf.roughness * 0.72) * frame.rt_params.y;
 
-    float3 total_radiance = surf.emissive + direct_radiance + gi_radiance + spec_radiance;
+    float direct_cap = (fog_density_gi > 0.0) ? 2.6 : 6.0;
+    float3 total_radiance = surf.emissive + clamp_radiance(direct_radiance, direct_cap) + gi_radiance + spec_radiance;
+    uint mat_layer = uint(max(surf.mat_id, 0.0) + 0.5);
+    float fog_density = max(frame.fog_color_density.w, 0.0);
+    if (fog_density > 0.0 && (mat_layer == 4u || mat_layer == 6u || mat_layer == 7u || mat_layer == 12u || mat_layer == 13u)) {
+        float rim = pow(clamp(1.0 - n_dot_v, 0.0, 1.0), 4.6);
+        float3 rim_col = (mat_layer == 12u) ? float3(0.03, 0.06, 0.11) : float3(0.08, 0.14, 0.28);
+        total_radiance += rim * rim_col * (0.35 + 0.65 * max(surf.normal.y, 0.0));
+    }
 
     // Height-exponential atmospheric mist.
-    float fog_density = max(frame.fog_color_density.w, 0.0);
     if (fog_density > 0.0) {
         float cam_dist = length(surf.world_pos - frame.camera_pos_rel.xyz);
         float height_falloff = exp(-max(surf.world_pos.y, 0.0) * 0.14);
@@ -655,8 +747,34 @@ void cs_tonemap_to_rgba8(
     if (tid.x >= w || tid.y >= h) {
         return;
     }
-    float3 hdr = max(g_hdr_in.Load(int3(tid.xy, 0)).rgb, float3(0.0, 0.0, 0.0));
+    int2 px = int2(tid.xy);
+    int2 max_px = int2(int(w) - 1, int(h) - 1);
+    float3 hdr = max(g_hdr_in.Load(int3(px, 0)).rgb, float3(0.0, 0.0, 0.0));
+
+    // Subtle 5-tap local HDR glow bloom over bright lantern/brazier highlights.
+    float3 bloom = float3(0.0, 0.0, 0.0);
+    const int2 offsets[4] = { int2(-2, 0), int2(2, 0), int2(0, -2), int2(0, 2) };
+    for (int i = 0; i < 4; ++i) {
+        int2 sp = clamp(px + offsets[i], int2(0, 0), max_px);
+        float3 s = max(g_hdr_in.Load(int3(sp, 0)).rgb, float3(0.0, 0.0, 0.0));
+        float l = dot(s, float3(0.2126, 0.7152, 0.0722));
+        float knee = max(l - 0.95, 0.0) / max(l, 1e-4);
+        bloom += s * knee * 0.25;
+    }
+    hdr += bloom * 0.34;
+
+    // Cinematic nocturnal split-toning: cool slate shadows, warm golden lantern highlights.
+    float h_luma = dot(hdr, float3(0.2126, 0.7152, 0.0722));
+    float hi_w = smoothstep(0.18, 1.35, h_luma);
+    hdr *= lerp(float3(0.92, 0.97, 1.07), float3(1.06, 1.01, 0.93), hi_w);
+
+    // Subtle filmic vignette.
+    float2 uv = (float2(tid.xy) + 0.5) / float2(float(w), float(h));
+    float2 d = uv - 0.5;
+    hdr *= (1.0 - saturate(dot(d, d) * 0.48) * 0.14);
+
     float3 mapped = aces_filmic_tonemap(hdr);
     float3 srgb = pow(max(mapped, 0.0), float3(1.0 / 2.2, 1.0 / 2.2, 1.0 / 2.2));
-    g_ldr_out.Store(tid.xy, float4(srgb, 1.0));
+    float dither = (frac(sin(dot(float2(tid.xy), float2(12.9898, 78.233))) * 43758.5453) - 0.5) / 255.0;
+    g_ldr_out.Store(tid.xy, float4(saturate(srgb + dither), 1.0));
 }

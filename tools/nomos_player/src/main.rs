@@ -117,6 +117,7 @@ pub struct PlayerConfig {
     pub smoke_living_world: bool,
     pub smoke_campaign: bool,
     pub headless_rt: bool,
+    pub golden_shots_dir: Option<PathBuf>,
     pub rt_enabled: bool,
     pub rt_pipeline: VulkanRtPipelineMode,
     pub capture_dir: PathBuf,
@@ -135,6 +136,7 @@ impl Default for PlayerConfig {
             smoke_living_world: false,
             smoke_campaign: false,
             headless_rt: false,
+            golden_shots_dir: None,
             rt_enabled: false,
             rt_pipeline: VulkanRtPipelineMode::AutoFrontier,
             capture_dir: PathBuf::from(DEFAULT_CAPTURE_DIR_REL),
@@ -257,6 +259,13 @@ pub fn parse_cli_args(args: &[String]) -> Result<Option<PlayerConfig>, String> {
                     .ok_or_else(|| "missing path after --capture-dir".to_owned())?;
                 cfg.capture_dir = PathBuf::from(val);
                 explicit_capture_dir = true;
+                i += 2;
+            }
+            "--capture-golden-shots" => {
+                let val = args
+                    .get(i + 1)
+                    .ok_or_else(|| "missing path after --capture-golden-shots".to_owned())?;
+                cfg.golden_shots_dir = Some(PathBuf::from(val));
                 i += 2;
             }
             other => {
@@ -3215,6 +3224,15 @@ fn main() -> ExitCode {
             }
         };
     }
+    if let Some(golden_dir) = app.config.golden_shots_dir.clone() {
+        return match run_capture_golden_shots(&mut app, &golden_dir) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => {
+                eprintln!("[golden-shots] FAIL: {err}");
+                ExitCode::FAILURE
+            }
+        };
+    }
 
     if app.config.smoke_living_world {
         return match app.run_headless_smoke_living_world() {
@@ -3347,6 +3365,153 @@ fn main() -> ExitCode {
     }
 
     ExitCode::SUCCESS
+}
+
+/// Renders 5 locked `1280x720` vertical-slice Golden Shots (`G1`–`G5`) of `m01_qinghe_relay`.
+fn run_capture_golden_shots(app: &mut PlayerApp, out_dir: &Path) -> Result<(), String> {
+    std::fs::create_dir_all(out_dir).map_err(|e| e.to_string())?;
+    let (w, h) = (1280_u32, 720_u32);
+    let mut surf = WindowSurfaceBackend::new_offscreen(w, h).map_err(|e| e.to_string())?;
+    let q = &mut app.qinghe;
+    q.reset();
+    q.roof_cutaway_active = false;
+    q.visual_frame_counter = 24;
+
+    let save_raster = |surf: &mut WindowSurfaceBackend,
+                       q: &QingheMode,
+                       shaders: &CompiledShaderPair,
+                       label: &str,
+                       fname: &str|
+     -> Result<(), String> {
+        let (snap, _) = q.build_snapshot(w, h);
+        let hud_canvas = render_hud_canvas(&q.build_hud_state(
+            60,
+            Some(label.to_owned()),
+            None,
+            false,
+            None,
+        ));
+        let frame = surf
+            .render_offscreen_with_hud(
+                shaders,
+                &snap,
+                Some((&hud_canvas.pixels, HUD_WIDTH, HUD_HEIGHT)),
+            )
+            .map_err(|e| e.to_string())?;
+        let path = out_dir.join(fname);
+        frame.write_png(&path).map_err(|e| e.to_string())?;
+        println!(
+            "[golden-shots] saved {} | non_bg_px={} | draws={} custom={} decals={} halos={}",
+            path.display(),
+            frame.non_background_pixels,
+            snap.draws.len(),
+            snap.custom_draws.len(),
+            snap.decals.len(),
+            snap.halos.len()
+        );
+        Ok(())
+    };
+
+    // G1: Tactical overview (sky dome, moon horizon, pines, courtyard props, soft shadows, bloom, decals)
+    q.switch_camera_rig(CameraRigMode::Tactical);
+    save_raster(
+        &mut surf,
+        q,
+        &app.shaders,
+        "GOLDEN G1: TACTICAL OVERVIEW",
+        "G1_tactical_overview.png",
+    )?;
+
+    // G2: Low cinematic gatehouse entrance closeup (showing upturned eaves, lanterns, steps, props & sentry)
+    q.switch_camera_rig(CameraRigMode::FreeFlight);
+    q.camera.free_input.pivot =
+        nomos_core::WorldPos::from_micrometers(3_400_000, 2_550_000, -7_800_000);
+    q.camera.free_input.yaw_micro_rad = 220_000;
+    q.camera.free_input.pitch_micro_rad = 105_000;
+    save_raster(
+        &mut surf,
+        q,
+        &app.shaders,
+        "GOLDEN G2: GATEHOUSE ENTRANCE",
+        "G2_gatehouse_closeup.png",
+    )?;
+
+    // G3: OTS hero scout + warm stone lantern + armored sentry closeup
+    q.switch_camera_rig(CameraRigMode::OverTheShoulder);
+    q.queue_crouch_toggle();
+    q.step_sim_tick(0, 0);
+    q.visual_frame_counter = 26;
+    save_raster(
+        &mut surf,
+        q,
+        &app.shaders,
+        "GOLDEN G3: OTS HERO CLOSEUP",
+        "G3_ots_scout_sentry.png",
+    )?;
+
+    // G4: Roof Cutaway (Raster) — zero floating actors/lanterns/halos
+    q.reset();
+    q.switch_camera_rig(CameraRigMode::Tactical);
+    q.roof_cutaway_active = true;
+    q.visual_frame_counter = 24;
+    save_raster(
+        &mut surf,
+        q,
+        &app.shaders,
+        "GOLDEN G4: ROOF CUTAWAY (NO LEAK)",
+        "G4_roof_cutaway_raster.png",
+    )?;
+
+    // G5: Apple Metal 4 Hardware RT + MetalFX Temporal Denoiser (firefly-free)
+    #[cfg(target_os = "macos")]
+    {
+        q.roof_cutaway_active = false;
+        q.switch_camera_rig(CameraRigMode::Tactical);
+        let mut rt = MetalRayTracingBackend::new_headless().map_err(|e| e.to_string())?;
+        let (rt_w, rt_h) = (640_u32, 360_u32);
+        let mut last = None;
+        q.visual_frame_counter = 24;
+        for f in 0..16_u32 {
+            let (snap, cam) = q.build_snapshot(rt_w, rt_h);
+            let cfg = MetalRtFrameConfig {
+                frame_index: f,
+                reset_history: f == 0,
+                enable_metalfx_denoiser: true,
+                capture_noisy_comparison: f == 15,
+                cutaway_roof_boxes: q.build_cutaway_roof_boxes(cam.origin),
+                ..MetalRtFrameConfig::default()
+            };
+            let res = rt
+                .render_scene(&app.rt_shader, &snap, &cfg)
+                .map_err(|e| e.to_string())?;
+            last = Some(res);
+        }
+        let rt_frame = last.expect("8 RT frames");
+        let hud_canvas = render_hud_canvas(&q.build_hud_state(
+            60,
+            Some("GOLDEN G5: METAL 4 HW RT + METALFX".to_owned()),
+            None,
+            true,
+            Some("RT:METAL-HW+FX"),
+        ));
+        let comp = surf
+            .composite_rgba8_with_hud_offscreen(
+                &rt_frame.frame.rgba8,
+                rt_w,
+                rt_h,
+                Some((&hud_canvas.pixels, HUD_WIDTH, HUD_HEIGHT)),
+            )
+            .map_err(|e| e.to_string())?;
+        let path = out_dir.join("G5_metal_hw_rt_tactical.png");
+        comp.write_png(&path).map_err(|e| e.to_string())?;
+        println!(
+            "[golden-shots] saved {} | luma_var={:.6}->{:.6}",
+            path.display(),
+            rt_frame.noisy_luma_variance,
+            rt_frame.denoised_luma_variance
+        );
+    }
+    Ok(())
 }
 
 #[cfg(test)]

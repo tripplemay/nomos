@@ -612,6 +612,15 @@ impl QingheMode {
                 cone_y_um,
             );
             let identity = Mat4::IDENTITY.to_cols_array_2d();
+            // Soft translucent radial gradient fan decal (rendered in HDR alpha-blend pass).
+            snap.append_decal_mesh(
+                &_fan_verts,
+                DrawUniforms {
+                    model: identity,
+                    base_color: [fill_color[0], fill_color[1], fill_color[2], 0.13],
+                    metallic_roughness_mat_id: [0.0, 0.72, 0.0, SongMaterialId::TacticalOverlayClean as u32 as f32],
+                },
+            );
             snap.append_custom_mesh(
                 &grid_verts,
                 DrawUniforms {
@@ -629,7 +638,7 @@ impl QingheMode {
                 },
             );
 
-            // Warm oiled-paper sentry hand-lantern box (whitebox only) + dynamic patrol light pool.
+            // Warm oiled-paper sentry hand-lantern box (whitebox only) + dynamic patrol light pool + soft halo.
             let _ = idx;
             if self.cas_assets.get("cas://qinghe_1122/jin_heavy_sentry_v1").is_none() {
                 snap.append_world_box(
@@ -642,8 +651,9 @@ impl QingheMode {
                     [0.02, 0.32, 0.80, SongMaterialId::OiledLanternPaper as u32 as f32],
                 );
             }
-            let hand_light_pos = local_to_world_pos(tf.position, tf.yaw_micro_rad, Vec3::new(0.0, 1.45, -0.55));
+            let hand_light_pos = local_to_world_pos(tf.position, tf.yaw_micro_rad, Vec3::new(-0.28, 1.15, -0.42));
             snap.push_point_light(hand_light_pos, cam.origin, 7.5, lantern_col, 7.2 * flicker);
+            snap.push_halo_sprite(hand_light_pos, cam.origin, 0.72, [1.0, 0.56, 0.18], 0.22 * flicker);
         }
 
         // 3. Pulsing emerald/cyan infiltration objective pillar at relay_gatehouse (0, 0, -18 m)
@@ -900,6 +910,7 @@ impl QingheMode {
                         }
                         let lpos = local_to_world_pos(rec.world_pos, rec.yaw_micro_rad, off);
                         snap.push_point_light(lpos, cam.origin, 13.5, lantern_col, 16.5 * flicker);
+                        snap.push_halo_sprite(lpos, cam.origin, 1.35, [1.0, 0.56, 0.18], 0.34 * flicker);
                     }
                 }
                 // Warm watchtower brazier housing & firelight on lit watchtowers.
@@ -919,8 +930,9 @@ impl QingheMode {
                                 [0.08, 0.55, 0.72, SongMaterialId::CharredBrazierEmber as u32 as f32],
                             );
                         }
-                        let bpos = local_to_world_pos(rec.world_pos, rec.yaw_micro_rad, Vec3::new(-sx * 0.35, sy + 0.45, 0.0));
+                        let bpos = local_to_world_pos(rec.world_pos, rec.yaw_micro_rad, Vec3::new(-sx * 0.35, sy + 0.70, 0.0));
                         snap.push_point_light(bpos, cam.origin, 14.5, lantern_col, 18.0 * flicker);
+                        snap.push_halo_sprite(bpos, cam.origin, 1.75, [1.0, 0.44, 0.10], 0.46 * flicker);
                     }
                 }
             } else if uri.contains("granary_roof") && !self.roof_cutaway_active && !has_glb {
@@ -951,7 +963,14 @@ impl QingheMode {
                     );
                 }
                 snap.push_point_light(rec.world_pos, cam.origin, 13.0, lantern_col, 15.5 * glow_pulse);
+                snap.push_halo_sprite(rec.world_pos, cam.origin, 1.20, [1.0, 0.56, 0.18], 0.32 * glow_pulse);
             }
+        }
+
+        // 8. Pure-presentation courtyard dressing, outer horizon terrain & Northern Song props
+        //    (strictly downstream of SimWorld — zero mutation of scene.resolved.ron or BLAKE3 parity).
+        if self.active_mission == MissionId::M01QingheRelay {
+            append_m01_courtyard_dressing(&mut snap, &self.cas_assets, cam.origin, flicker);
         }
 
         (snap, cam)
@@ -1205,13 +1224,14 @@ pub fn build_sentry_vision_cone_mesh_at_y(
     let mut fan_verts = Vec::with_capacity(sectors * 3);
     let mut rim_verts = Vec::with_capacity((sectors + 2) * 6);
 
-    let push_up_tri = |out: &mut Vec<VertexData>, a: Vec3, b: Vec3, c: Vec3| {
+    let push_up_tri = |out: &mut Vec<VertexData>, a: Vec3, b: Vec3, c: Vec3, aa: f32, ab: f32, ac: f32| {
         let n = (b - a).cross(c - a);
-        let (v1, v2) = if n.y >= 0.0 { (b, c) } else { (c, b) };
-        for (p, uv) in [(a, [0.5, 0.5]), (v1, [1.0, 0.0]), (v2, [0.0, 1.0])] {
+        let (v1, v2, a1, a2) = if n.y >= 0.0 { (b, c, ab, ac) } else { (c, b, ac, ab) };
+        for (p, uv, alpha) in [(a, [0.5, 0.5], aa), (v1, [1.0, 0.0], a1), (v2, [0.0, 1.0], a2)] {
             out.push(VertexData {
                 pos_u: [p.x, p.y, p.z, uv[0]],
                 norm_v: [0.0, 1.0, 0.0, uv[1]],
+                color_ao: [1.0, 0.0, 0.0, alpha],
             });
         }
     };
@@ -1228,21 +1248,21 @@ pub fn build_sentry_vision_cone_mesh_at_y(
         let b = p0 + lift + perp;
         let c = p1 + lift + perp;
         let d = p1 + lift - perp;
-        push_up_tri(out, a, b, c);
-        push_up_tri(out, a, c, d);
+        push_up_tri(out, a, b, c, 1.0, 1.0, 1.0);
+        push_up_tri(out, a, c, d, 1.0, 1.0, 1.0);
     };
 
     for i in 0..sectors {
         let p0 = endpoints_rel[i];
         let p1 = endpoints_rel[i + 1];
-        push_up_tri(&mut fan_verts, origin_rel, p0, p1);
-        push_edge_ribbon(&mut rim_verts, p0, p1, 0.08);
+        push_up_tri(&mut fan_verts, origin_rel, p0, p1, 0.90, 0.24, 0.24);
+        push_edge_ribbon(&mut rim_verts, p0, p1, 0.065);
     }
 
     // Left and right radial boundary edges
     if let (Some(&first), Some(&last)) = (endpoints_rel.first(), endpoints_rel.last()) {
-        push_edge_ribbon(&mut rim_verts, origin_rel, first, 0.08);
-        push_edge_ribbon(&mut rim_verts, origin_rel, last, 0.08);
+        push_edge_ribbon(&mut rim_verts, origin_rel, first, 0.065);
+        push_edge_ribbon(&mut rim_verts, origin_rel, last, 0.065);
     }
 
     (fan_verts, rim_verts)
@@ -1295,6 +1315,7 @@ pub fn build_sentry_vision_tactical_grid_at_y(
             out.push(VertexData {
                 pos_u: [p.x, p.y, p.z, uv[0]],
                 norm_v: [0.0, 1.0, 0.0, uv[1]],
+                color_ao: [1.0, 0.0, 0.0, 1.0],
             });
         }
     };
@@ -1342,4 +1363,104 @@ fn classify_cutaway_roof_color(rec: &ResolvedEntityRecord) -> [f32; 4] {
     } else {
         [0.50, 0.42, 0.34, 1.0]
     }
+}
+
+/// Pure-presentation Northern Song courtyard set dressing & outer horizon framing for M01.
+/// Strictly downstream of `SimWorld`: zero mutation of `scene.resolved.ron` or gameplay physics.
+fn append_m01_courtyard_dressing(
+    snap: &mut SceneRenderSnapshot,
+    assets: &CasAssetRegistry,
+    camera_origin: WorldPos,
+    flicker: f32,
+) {
+    // 1. Vast outer damp nocturnal earth skirt hiding the floating terrace edge into horizon mist.
+    snap.append_world_box(
+        camera_origin,
+        WorldPos::from_micrometers(0, -240_000, -10 * MICROMETERS_PER_METER),
+        0,
+        Vec3::new(150.0, 0.2, 150.0),
+        Vec3::ZERO,
+        [0.24, 0.26, 0.28, 1.0],
+        [0.0, 0.94, -0.92, SongMaterialId::RammedEarthLime as u32 as f32],
+    );
+    // Low carved limestone perimeter terrace curbing framing the courtyard flagstones.
+    for (cx, cz, sx, sz) in [
+        (0.0_f32, -31.0_f32, 42.4_f32, 0.45_f32),
+        (0.0, 11.0, 42.4, 0.45),
+        (-21.0, -10.0, 0.45, 42.4),
+        (21.0, -10.0, 0.45, 42.4),
+    ] {
+        snap.append_world_box(
+            camera_origin,
+            WorldPos::from_micrometers((cx * 1e6) as i64, 10_000, (cz * 1e6) as i64),
+            0,
+            Vec3::new(sx, 0.16, sz),
+            Vec3::ZERO,
+            [0.82, 0.84, 0.86, 1.0],
+            [0.0, 0.82, -0.90, SongMaterialId::CarvedLimestone as u32 as f32],
+        );
+    }
+
+    // 2. Curated Northern Song prop placements (strictly outside KeepClearWalkway gameplay paths).
+    let props: &[(&str, f32, f32, i32, f32)] = &[
+        ("cas://qinghe_1122/song_stone_steps_v1", 0.0, -17.35, 3_141_593, 1.0),
+        ("cas://qinghe_1122/song_wine_jar_cluster_v1", -4.45, -16.95, 250_000, 1.0),
+        ("cas://qinghe_1122/song_grain_sack_stack_v1", 4.35, -16.85, -350_000, 1.0),
+        ("cas://qinghe_1122/song_banner_pole_v1", -5.95, -17.40, 180_000, 1.0),
+        ("cas://qinghe_1122/song_banner_pole_v1", 7.85, -14.80, -240_000, 1.0),
+        ("cas://qinghe_1122/song_wooden_cart_v1", -10.8, -8.5, 420_000, 1.0),
+        ("cas://qinghe_1122/song_hitching_post_v1", -10.4, -16.2, 0, 1.0),
+        ("cas://qinghe_1122/song_stone_lantern_v1", -2.9, -1.6, 200_000, 1.0),
+        ("cas://qinghe_1122/song_barricade_chevaux_v1", -12.6, -2.5, 650_000, 1.0),
+        ("cas://qinghe_1122/song_barricade_chevaux_v1", 12.2, -3.2, -550_000, 1.0),
+        ("cas://qinghe_1122/song_pine_tree_v1", -14.5, -22.5, 400_000, 1.08),
+        ("cas://qinghe_1122/song_pine_tree_v1", -14.2, -10.5, 1_900_000, 0.96),
+        ("cas://qinghe_1122/song_pine_tree_v1", 14.2, -21.8, -1_200_000, 1.12),
+        ("cas://qinghe_1122/song_pine_tree_v1", 14.8, -7.2, 2_400_000, 1.02),
+        ("cas://qinghe_1122/song_pine_tree_v1", -8.5, -26.5, 800_000, 1.25),
+        ("cas://qinghe_1122/song_pine_tree_v1", 8.2, -26.0, -700_000, 1.22),
+        ("cas://qinghe_1122/song_pine_tree_v1", 1.2, -28.2, 1_450_000, 1.32),
+        ("cas://qinghe_1122/song_bamboo_clump_v1", -11.4, -14.2, 300_000, 1.0),
+        ("cas://qinghe_1122/song_bamboo_clump_v1", 12.6, -16.8, -1_100_000, 1.05),
+        ("cas://qinghe_1122/song_bamboo_clump_v1", -12.8, 2.5, 950_000, 0.92),
+        ("cas://qinghe_1122/song_bamboo_clump_v1", 10.6, 2.8, -450_000, 0.95),
+        ("cas://qinghe_1122/song_moss_rock_v1", -13.2, -21.5, 500_000, 1.0),
+        ("cas://qinghe_1122/song_moss_rock_v1", 13.4, -20.5, -800_000, 1.15),
+        ("cas://qinghe_1122/song_moss_rock_v1", -12.0, -6.5, 1_250_000, 0.9),
+        ("cas://qinghe_1122/song_moss_rock_v1", 12.8, -8.0, -350_000, 1.05),
+    ];
+
+    let mut glb_ranges: BTreeMap<(&str, usize), (u32, u32)> = BTreeMap::new();
+    for &(uri, wx, wz, yaw, scale) in props {
+        let Some(asset) = assets.get(uri) else {
+            continue;
+        };
+        let wp = WorldPos::from_micrometers((wx * 1e6) as i64, 0, (wz * 1e6) as i64);
+        let model = wp.camera_relative_transform_f32(camera_origin, yaw, 0)
+            * Mat4::from_scale(Vec3::splat(scale));
+        for (sm_idx, sm) in asset.submeshes.iter().enumerate() {
+            let (vstart, vcount) = *glb_ranges.entry((uri, sm_idx)).or_insert_with(|| {
+                let start = snap.vertices.len() as u32;
+                snap.vertices.extend_from_slice(&sm.vertices);
+                (start, sm.vertices.len() as u32)
+            });
+            if vcount == 0 {
+                continue;
+            }
+            snap.custom_draws.push(nomos_rhi::CustomDrawItem {
+                uniforms: DrawUniforms {
+                    model: model.to_cols_array_2d(),
+                    base_color: sm.base_color,
+                    metallic_roughness_mat_id: [sm.metallic, sm.roughness, sm.tex_weight, sm.material_id as f32],
+                },
+                vertex_start: vstart,
+                vertex_count: vcount,
+            });
+        }
+    }
+
+    // Soft warm foreground stone-lantern light & volumetric halo framing the scout silhouette.
+    let stone_lpos = WorldPos::from_micrometers(-2_900_000, 1_320_000, -1_600_000);
+    snap.push_point_light(stone_lpos, camera_origin, 7.6, [1.0, 0.54, 0.16], 6.4 * flicker);
+    snap.push_halo_sprite(stone_lpos, camera_origin, 1.30, [1.0, 0.56, 0.18], 0.44 * flicker);
 }

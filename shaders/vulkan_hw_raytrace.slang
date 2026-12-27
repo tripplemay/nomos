@@ -18,8 +18,9 @@ static const float INV_PI = 0.31830988618;
 static const uint MAX_POINT_LIGHTS = 16u;
 
 struct VertexData {
-    float4 pos_u;  // xyz = local position, w = u
-    float4 norm_v; // xyz = local normal,   w = v
+    float4 pos_u;    // xyz = local position, w = u
+    float4 norm_v;   // xyz = local normal,   w = v
+    float4 color_ao; // r = baked_ao, g = edge_wear, b = ground_moisture, a = mask/alpha
 };
 
 struct PointLightGpu {
@@ -292,12 +293,20 @@ HitSurface unpack_triangle_hit(
     float3 tn = lerp(float3(0.0, 0.0, 1.0), nrm_rgb * 2.0 - 1.0, tex_weight);
     float3 n = perturb_normal_from_map(smooth_n, wp0, wp1, wp2, uv0, uv1, uv2, tn);
 
-    float ao = lerp(1.0, orm.r, tex_weight);
+    float4 vcolor = v0.color_ao * w0 + v1.color_ao * w1 + v2.color_ao * w2;
+    float baked_ao = saturate(lerp(0.32, 1.0, vcolor.r));
+    float moisture = saturate(vcolor.b);
+    float wetness = saturate(frame.sky_horizon_wetness.w);
+    float ao = lerp(1.0, orm.r, tex_weight) * baked_ao;
     float roughness = clamp(lerp(inst.metallic_roughness_mat_id.y, orm.g, tex_weight * 0.72), 0.045, 1.0);
     float metallic = saturate(lerp(inst.metallic_roughness_mat_id.x, orm.b, tex_weight * 0.55));
+    if (layer != 11u && wetness > 0.05 && moisture > 0.01) {
+        base_albedo = lerp(base_albedo, base_albedo * float3(0.46, 0.54, 0.44), moisture * wetness * 0.65);
+        roughness = lerp(roughness, 0.34, moisture * wetness * 0.45);
+    }
     float macro_pool = 0.5 + 0.5 * sin(uv.x * 1.15 + sin(uv.y * 0.93) * 1.3)
                                  * cos(uv.y * 1.27 - cos(uv.x * 0.89) * 1.1);
-    float puddle = saturate(orm.a * tex_weight * saturate(frame.sky_horizon_wetness.w) * (0.45 + 0.95 * smoothstep(0.28, 0.72, macro_pool)))
+    float puddle = saturate(orm.a * tex_weight * wetness * (0.45 + 0.95 * smoothstep(0.28, 0.72, macro_pool)))
                  * smoothstep(0.55, 0.85, n.y);
     if (puddle > 0.01) {
         base_albedo *= lerp(1.0, 0.52, puddle);
@@ -572,6 +581,10 @@ void cs_hw_raytrace(
         indirect_incoming = eval_sky_radiance(gi_dir, frame);
     }
 
+    float indirect_luma = dot(indirect_incoming, float3(0.2126, 0.7152, 0.0722));
+    if (indirect_luma > 3.2) {
+        indirect_incoming *= (3.2 / indirect_luma);
+    }
     float3 diff_albedo = surf.albedo * (1.0 - surf.metallic);
     float3 spec_f0 = lerp(float3(0.04, 0.04, 0.04), surf.albedo, surf.metallic);
     float3 gi_radiance = diff_albedo * indirect_incoming * frame.rt_params.y * surf.ao;
@@ -625,6 +638,10 @@ void cs_hw_raytrace(
         spec_incoming = eval_sky_radiance(spec_dir, frame);
     }
 
+    float spec_luma = dot(spec_incoming, float3(0.2126, 0.7152, 0.0722));
+    if (spec_luma > 4.2) {
+        spec_incoming *= (4.2 / spec_luma);
+    }
     float n_dot_v = max(dot(surf.normal, view_dir), 1e-4);
     float3 f_env = fresnel_schlick(n_dot_v, spec_f0);
     float3 spec_radiance = f_env * spec_incoming * (1.0 - surf.roughness * 0.72) * frame.rt_params.y;
