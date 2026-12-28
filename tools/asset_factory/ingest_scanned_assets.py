@@ -85,17 +85,51 @@ def _decimate_obj(obj: bpy.types.Object, target_tris: int) -> None:
     bpy.ops.object.modifier_apply(modifier=mod.name)
 
 
+def _weld_uv_seams_watertight(obj: bpy.types.Object, merge_dist: float = 1e-4) -> tuple[int, int]:
+    """Welds coincident UV-seam vertices while preserving per-loop UV0 and fills tiny pinholes."""
+    bm = bmesh.new()
+    bm.from_mesh(obj.data)
+    bnd_before = sum(1 for e in bm.edges if e.is_boundary)
+    bmesh.ops.remove_doubles(bm, verts=bm.verts[:], dist=merge_dist)
+    bnd_edges = [e for e in bm.edges if e.is_boundary]
+    if bnd_edges:
+        bmesh.ops.holes_fill(bm, edges=bnd_edges, sides=16)
+        ngons = [f for f in bm.faces if len(f.verts) > 3]
+        if ngons:
+            bmesh.ops.triangulate(bm, faces=ngons)
+    bnd_after = sum(1 for e in bm.edges if e.is_boundary)
+    bm.to_mesh(obj.data)
+    bm.free()
+    if obj.data.color_attributes:
+        obj.data.color_attributes.active_color_index = 0
+        obj.data.color_attributes.render_color_index = 0
+    obj.data.update()
+    print(f"  [weld] boundary edges: {bnd_before} -> {bnd_after}")
+    return bnd_before, bnd_after
+
+
 def _clean_degenerate_tris(obj: bpy.types.Object, recalc_normals: bool = True) -> None:
     bm = bmesh.new()
     bm.from_mesh(obj.data)
     bmesh.ops.triangulate(bm, faces=bm.faces[:])
     bmesh.ops.dissolve_degenerate(bm, dist=1e-5, edges=bm.edges[:])
-    # Drop any zero-area sliver triangles that could trip `inspect_glb_qc`.
-    bad_faces = [f for f in bm.faces if f.calc_area() < 1e-7]
+    # Preserve watertightness when recalc_normals=False (tiny sliver removal must not punch cracks).
+    area_eps = 1e-7 if recalc_normals else 1e-9
+    bad_faces = [f for f in bm.faces if f.calc_area() < area_eps]
     if bad_faces:
         bmesh.ops.delete(bm, geom=bad_faces, context="FACES")
+        if not recalc_normals:
+            bnd_edges = [e for e in bm.edges if e.is_boundary]
+            if bnd_edges:
+                bmesh.ops.holes_fill(bm, edges=bnd_edges, sides=16)
+                ngons = [f for f in bm.faces if len(f.verts) > 3]
+                if ngons:
+                    bmesh.ops.triangulate(bm, faces=ngons)
     if recalc_normals:
         bmesh.ops.recalc_face_normals(bm, faces=bm.faces[:])
+    else:
+        bnd_final = sum(1 for e in bm.edges if e.is_boundary)
+        print(f"  [clean] final boundary edges: {bnd_final}")
     bm.to_mesh(obj.data)
     bm.free()
     if obj.data.color_attributes:
@@ -673,10 +707,10 @@ def _ingest_native_pbr_lion(obj: bpy.types.Object, lion_glb: Path, stone_roughne
                 occ_img = _find_linked_tex_image(n.inputs["Occlusion"])
                 break
 
-    print(f"  [lion-v36] native PBR detected ({lion_glb.name}) -> preserving UV0 & textures (rough_floor={stone_roughness_floor:.2f})")
-    _decimate_obj(obj, 38000)
-    # Preserve upstream outward winding on UV-split multi-island glTFs (recalc_face_normals
-    # misorients open disconnected islands, causing back-face culling holes in Raster).
+    print(f"  [lion-v36] native PBR detected ({lion_glb.name}) -> welding UV seams, preserving UV0 & textures (rough_floor={stone_roughness_floor:.2f})")
+    _weld_uv_seams_watertight(obj, merge_dist=1e-4)
+    _decimate_obj(obj, 48000)
+    # Preserve upstream outward winding on welded multi-island glTFs and avoid opening cracks.
     _clean_degenerate_tris(obj, recalc_normals=False)
     _ground_and_center([obj], target_height=1.52, sink_z=0.01)
 
