@@ -31,6 +31,7 @@ use crate::scene_renderer::{
 use crate::shader::CompiledShaderPair;
 use crate::{RhiBackendTrack, RhiError};
 
+const MOON_CASCADE_COUNT: usize = 2;
 const SHADOW_MAP_SIZE: u32 = 2048;
 const LOCAL_SHADOW_SIZE: u32 = 512;
 const LOCAL_SHADOW_COUNT: usize = 4;
@@ -39,11 +40,11 @@ const BLOOM_LEVELS: usize = 4;
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
 struct ShadowUniforms {
-    light_view_proj: [[f32; 4]; 4],
-    shadow_params: [f32; 4], // x = inv_map_size, y = bias, z = inv_local_size, w = enabled
+    moon_vp: [[[f32; 4]; 4]; MOON_CASCADE_COUNT],
+    shadow_params: [f32; 4], // x = inv_moon_sz, y = near_depth_bias, z = far_depth_bias, w = enabled
     local_view_proj: [[[f32; 4]; 4]; LOCAL_SHADOW_COUNT],
     local_light_indices: [u32; 4], // index into frame.point_lights or 0xFFFFFFFF if unused
-    local_light_params: [f32; 4],  // x = active_count as f32, y = local_bias, z = pad, w = pad
+    local_light_params: [f32; 4],  // x = active_count as f32, y = local_bias, z = inv_local_size, w = pad
 }
 
 #[repr(C)]
@@ -184,36 +185,51 @@ fn fs_gtao(in: AoOut) -> @location(0) vec4<f32> {
     if (dot(n, v) < 0.0) { n = -n; }
 
     let dist = max(-p0.z, 0.35);
-    let radius_m = g_ao.params.z;
-    let screen_r = clamp((radius_m * g_ao.proj[1].y * 0.5 * f32(dims.y)) / dist, 3.0, 38.0);
+    let near_r = 0.28;
+    let far_r = g_ao.params.z;
+    let proj_scale = g_ao.proj[1].y * 0.5 * f32(dims.y) / dist;
+    let sr_near = clamp(near_r * proj_scale, 2.0, 18.0);
+    let sr_far = clamp(far_r * proj_scale, 4.0, 38.0);
     let hash = fract(sin(dot(in.clip_pos.xy, vec2<f32>(12.9898, 78.233))) * 43758.5453);
     let rot = hash * 6.2831853;
 
-    var occ = 0.0;
+    var occ_near = 0.0;
+    var occ_far = 0.0;
     let n_dirs = 4;
-    let n_steps = 3;
     for (var i = 0; i < n_dirs; i++) {
         let ang = rot + f32(i) * 1.5707963;
         let dir2 = vec2<f32>(cos(ang), sin(ang));
-        var max_h = 0.0;
-        for (var s = 1; s <= n_steps; s++) {
-            let frac = f32(s) / f32(n_steps);
-            let off = vec2<i32>(dir2 * (screen_r * frac * frac + 1.5));
-            let sp = px + off;
+        var mh_n = 0.0;
+        for (var s = 1; s <= 2; s++) {
+            let f = f32(s) * 0.5;
+            let sp = px + vec2<i32>(dir2 * (sr_near * f + 1.0));
             let sd = load_depth(sp, dims);
             if (sd >= 0.9999) { continue; }
-            let ps = view_pos_at(sp, dims);
-            let delta = ps - p0;
+            let delta = view_pos_at(sp, dims) - p0;
             let dl = length(delta);
-            if (dl > 0.03 && dl < radius_m * 1.85) {
-                let fall = 1.0 - saturate(dl / (radius_m * 1.85));
-                let h = max(dot(n, delta / dl) - 0.14, 0.0) * fall;
-                max_h = max(max_h, h);
+            if (dl > 0.015 && dl < near_r * 1.9) {
+                let fall = 1.0 - saturate(dl / (near_r * 1.9));
+                mh_n = max(mh_n, max(dot(n, delta / dl) - 0.12, 0.0) * fall);
             }
         }
-        occ += max_h;
+        var mh_f = 0.0;
+        for (var s = 1; s <= 2; s++) {
+            let f = f32(s) * 0.5;
+            let sp = px + vec2<i32>(dir2 * (sr_far * f * f + 2.0));
+            let sd = load_depth(sp, dims);
+            if (sd >= 0.9999) { continue; }
+            let delta = view_pos_at(sp, dims) - p0;
+            let dl = length(delta);
+            if (dl > 0.04 && dl < far_r * 1.85) {
+                let fall = 1.0 - saturate(dl / (far_r * 1.85));
+                mh_f = max(mh_f, max(dot(n, delta / dl) - 0.14, 0.0) * fall);
+            }
+        }
+        occ_near += mh_n;
+        occ_far += mh_f;
     }
-    let ao = clamp(1.0 - (occ / f32(n_dirs)) * g_ao.params.w, 0.28, 1.0);
+    let occ = (occ_near * 0.58 + occ_far * 0.42) / f32(n_dirs);
+    let ao = clamp(1.0 - occ * g_ao.params.w, 0.22, 1.0);
     return vec4<f32>(ao, ao, ao, 1.0);
 }
 "#;
@@ -365,17 +381,17 @@ struct FrameU {
     point_lights: array<PointLightGpu, 16>,
 };
 struct ShadowU {
-    light_vp: mat4x4<f32>,
-    shadow_params: vec4<f32>, // x = inv_moon_sz, y = moon_bias, z = inv_local_sz, w = enabled
+    moon_vp: array<mat4x4<f32>, 2>,
+    shadow_params: vec4<f32>, // x = inv_moon_sz, y = near_depth_bias, z = far_depth_bias, w = enabled
     local_vp: array<mat4x4<f32>, 4>,
     local_indices: vec4<u32>,
-    local_params: vec4<f32>,  // x = active_count, y = local_bias
+    local_params: vec4<f32>,  // x = active_count, y = local_bias, z = inv_local_sz
 };
 struct DrawU { model: mat4x4<f32>, base_color: vec4<f32>, mr_mat: vec4<f32> };
 
 @group(0) @binding(0) var<uniform> g_frame: FrameU;
 @group(0) @binding(1) var<uniform> g_shadow: ShadowU;
-@group(0) @binding(2) var g_shadow_map: texture_depth_2d;
+@group(0) @binding(2) var g_shadow_map: texture_depth_2d_array;
 @group(0) @binding(3) var g_shadow_smp: sampler_comparison;
 @group(0) @binding(4) var g_local_shadow_arr: texture_depth_2d_array;
 @group(0) @binding(5) var g_env_hdri: texture_2d<f32>;
@@ -432,28 +448,39 @@ fn eval_light(n: vec3<f32>, v: vec3<f32>, l: vec3<f32>, alb: vec3<f32>, met: f32
     let diff = (1.0 - f) * (1.0 - met) * alb * INV_PI;
     return (diff + spec) * rad * ndl;
 }
-fn sample_shadow_pcf(world_pos: vec3<f32>, n: vec3<f32>) -> f32 {
-    let biased_wp = world_pos + n * 0.055;
-    let lc = g_shadow.light_vp * vec4<f32>(biased_wp, 1.0);
+fn sample_moon_cascade(layer: i32, vp: mat4x4<f32>, world_pos: vec3<f32>, n: vec3<f32>, normal_bias: f32, depth_bias: f32) -> vec2<f32> {
+    let biased_wp = world_pos + n * normal_bias;
+    let lc = vp * vec4<f32>(biased_wp, 1.0);
     let ndc = lc.xyz / max(abs(lc.w), 1e-6);
     let suv = vec2<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
-    let ref_z = clamp(ndc.z - g_shadow.shadow_params.y, 0.0, 1.0);
-    let in_b = suv.x >= 0.0 && suv.x <= 1.0 && suv.y >= 0.0 && suv.y <= 1.0 && ndc.z >= 0.0 && ndc.z <= 1.0;
-    let texel = g_shadow.shadow_params.x * 1.35;
-    let s0 = textureSampleCompareLevel(g_shadow_map, g_shadow_smp, suv + vec2<f32>(-1.0, -1.0) * texel, ref_z);
-    let s1 = textureSampleCompareLevel(g_shadow_map, g_shadow_smp, suv + vec2<f32>( 0.0, -1.0) * texel, ref_z);
-    let s2 = textureSampleCompareLevel(g_shadow_map, g_shadow_smp, suv + vec2<f32>( 1.0, -1.0) * texel, ref_z);
-    let s3 = textureSampleCompareLevel(g_shadow_map, g_shadow_smp, suv + vec2<f32>(-1.0,  0.0) * texel, ref_z);
-    let s4 = textureSampleCompareLevel(g_shadow_map, g_shadow_smp, suv, ref_z);
-    let s5 = textureSampleCompareLevel(g_shadow_map, g_shadow_smp, suv + vec2<f32>( 1.0,  0.0) * texel, ref_z);
-    let s6 = textureSampleCompareLevel(g_shadow_map, g_shadow_smp, suv + vec2<f32>(-1.0,  1.0) * texel, ref_z);
-    let s7 = textureSampleCompareLevel(g_shadow_map, g_shadow_smp, suv + vec2<f32>( 0.0,  1.0) * texel, ref_z);
-    let s8 = textureSampleCompareLevel(g_shadow_map, g_shadow_smp, suv + vec2<f32>( 1.0,  1.0) * texel, ref_z);
+    let edge = min(min(suv.x, 1.0 - suv.x), min(suv.y, 1.0 - suv.y));
+    let in_b = edge >= 0.01 && ndc.z >= 0.0 && ndc.z <= 1.0;
+    let ref_z = clamp(ndc.z - depth_bias, 0.0, 1.0);
+    let texel = g_shadow.shadow_params.x * 1.15;
+    let s0 = textureSampleCompareLevel(g_shadow_map, g_shadow_smp, suv + vec2<f32>(-1.0, -1.0) * texel, layer, ref_z);
+    let s1 = textureSampleCompareLevel(g_shadow_map, g_shadow_smp, suv + vec2<f32>( 0.0, -1.0) * texel, layer, ref_z);
+    let s2 = textureSampleCompareLevel(g_shadow_map, g_shadow_smp, suv + vec2<f32>( 1.0, -1.0) * texel, layer, ref_z);
+    let s3 = textureSampleCompareLevel(g_shadow_map, g_shadow_smp, suv + vec2<f32>(-1.0,  0.0) * texel, layer, ref_z);
+    let s4 = textureSampleCompareLevel(g_shadow_map, g_shadow_smp, suv, layer, ref_z);
+    let s5 = textureSampleCompareLevel(g_shadow_map, g_shadow_smp, suv + vec2<f32>( 1.0,  0.0) * texel, layer, ref_z);
+    let s6 = textureSampleCompareLevel(g_shadow_map, g_shadow_smp, suv + vec2<f32>(-1.0,  1.0) * texel, layer, ref_z);
+    let s7 = textureSampleCompareLevel(g_shadow_map, g_shadow_smp, suv + vec2<f32>( 0.0,  1.0) * texel, layer, ref_z);
+    let s8 = textureSampleCompareLevel(g_shadow_map, g_shadow_smp, suv + vec2<f32>( 1.0,  1.0) * texel, layer, ref_z);
     let pcf = (s0 + s1 + s2 + s3 + s4 * 2.0 + s5 + s6 + s7 + s8) * 0.1;
-    return mix(1.0, select(1.0, pcf, in_b), g_shadow.shadow_params.w);
+    let cov = select(0.0, smoothstep(0.02, 0.10, edge), in_b);
+    return vec2<f32>(select(1.0, pcf, in_b), cov);
+}
+fn sample_shadow_pcf(world_pos: vec3<f32>, n: vec3<f32>) -> f32 {
+    let c0 = sample_moon_cascade(0, g_shadow.moon_vp[0], world_pos, n, 0.012, g_shadow.shadow_params.y);
+    if (c0.y >= 0.999) {
+        return mix(1.0, c0.x, g_shadow.shadow_params.w);
+    }
+    let c1 = sample_moon_cascade(1, g_shadow.moon_vp[1], world_pos, n, 0.048, g_shadow.shadow_params.z);
+    let vis = mix(c1.x, c0.x, c0.y);
+    return mix(1.0, vis, g_shadow.shadow_params.w);
 }
 fn sample_local_shadow(slot: u32, world_pos: vec3<f32>, n: vec3<f32>) -> f32 {
-    let biased = world_pos + n * 0.04;
+    let biased = world_pos + n * 0.018;
     let lc = g_shadow.local_vp[slot] * vec4<f32>(biased, 1.0);
     if (lc.w <= 0.1) { return 1.0; }
     let ndc = lc.xyz / lc.w;
@@ -462,7 +489,7 @@ fn sample_local_shadow(slot: u32, world_pos: vec3<f32>, n: vec3<f32>) -> f32 {
         return 1.0;
     }
     let ref_z = clamp(ndc.z - g_shadow.local_params.y, 0.0, 1.0);
-    let t = g_shadow.shadow_params.z * 1.25;
+    let t = g_shadow.local_params.z * 1.15;
     let s0 = textureSampleCompareLevel(g_local_shadow_arr, g_shadow_smp, suv + vec2<f32>(-t, -t), i32(slot), ref_z);
     let s1 = textureSampleCompareLevel(g_local_shadow_arr, g_shadow_smp, suv + vec2<f32>( t, -t), i32(slot), ref_z);
     let s2 = textureSampleCompareLevel(g_local_shadow_arr, g_shadow_smp, suv + vec2<f32>(-t,  t), i32(slot), ref_z);
@@ -766,6 +793,21 @@ fn fs_asset(in: VOut, @builtin(front_facing) is_front: bool) -> @location(0) vec
     var tn = nrm_s * 2.0 - 1.0;
     tn.x *= g_mat.params.y;
     tn.y *= g_mat.params.y;
+    let is_foliage = g_mat.params.z > 0.5 && g_mat.params.x > 0.001;
+    let cam_dist = length(g_frame.camera_pos_rel.xyz - in.world_pos);
+    let pre_rough = clamp(g_draw.mr_mat.y * orm.g, 0.06, 1.0);
+    let pre_met = saturate(g_draw.mr_mat.x * orm.b);
+    if (!is_foliage && pre_rough >= 0.72 && pre_met < 0.08 && cam_dist < 8.5) {
+        // Distance-faded RNM micro-granite crystal & chisel grain (zero distant glitter).
+        let fade = 1.0 - smoothstep(2.0, 8.5, cam_dist);
+        let q = in.world_pos * 48.0;
+        let gx = vnoise(q.yz + vec2<f32>(3.1, 7.4)) - vnoise(q.yz - vec2<f32>(0.5, 0.5));
+        let gy = vnoise(q.xz + vec2<f32>(11.7, 2.3)) - vnoise(q.xz - vec2<f32>(0.5, 0.5));
+        let micro_n = normalize(vec3<f32>(gx * 0.16 * fade, gy * 0.16 * fade, 1.0));
+        let rt = vec3<f32>(tn.xy, tn.z + 1.0);
+        let ru = vec3<f32>(-micro_n.xy, micro_n.z);
+        tn = normalize(rt * (dot(rt, ru) / max(rt.z, 1e-4)) - ru);
+    }
     var n = perturb_normal(base_n, in.world_pos, in.uv, tn);
 
     let wetness = saturate(g_frame.sky_horizon_wetness.w);
@@ -775,10 +817,9 @@ fn fs_asset(in: VOut, @builtin(front_facing) is_front: bool) -> @location(0) vec
     let ao = orm.r * saturate(mix(0.20, 1.0, in.color_ao.r));
     let wear = saturate(in.color_ao.g);
     let moist = saturate(in.color_ao.b);
-    var rough = clamp(g_draw.mr_mat.y * orm.g, 0.06, 1.0);
-    let met = saturate(g_draw.mr_mat.x * orm.b);
+    var rough = pre_rough;
+    let met = pre_met;
 
-    let is_foliage = g_mat.params.z > 0.5 && g_mat.params.x > 0.001;
     if (!is_foliage && wear > 0.01) {
         alb *= (1.0 + wear * 0.24);
         rough = clamp(rough + wear * 0.06, 0.06, 0.98);
@@ -1054,7 +1095,96 @@ fn fs_tm(in: POut) -> @location(0) vec4<f32> {
     let mapped = aces(hdr);
     let srgb = pow(max(mapped, vec3<f32>(0.0)), vec3<f32>(1.0 / 2.2));
     let dither = (fract(sin(dot(in.clip_pos.xy, vec2<f32>(12.9898, 78.233))) * 43758.5453) - 0.5) / 255.0;
-    return vec4<f32>(saturate(srgb + dither), 1.0);
+    let out_rgb = saturate(srgb + dither);
+    let fxaa_luma = dot(out_rgb, vec3<f32>(0.299, 0.587, 0.114));
+    return vec4<f32>(out_rgb, fxaa_luma);
+}
+"#;
+
+const FXAA_WGSL: &str = r#"
+struct PostU { texel_size: vec4<f32> };
+@group(0) @binding(0) var ldr_tex: texture_2d<f32>;
+@group(0) @binding(1) var lin_smp: sampler;
+@group(0) @binding(2) var<uniform> g_post: PostU;
+struct POut { @builtin(position) clip_pos: vec4<f32>, @location(0) uv: vec2<f32> };
+@vertex
+fn vs_fxaa(@builtin(vertex_index) vid: u32) -> POut {
+    var pos = vec2<f32>(-1.0, 1.0);
+    if (vid == 0u) { pos = vec2<f32>(-1.0, -3.0); } else if (vid == 1u) { pos = vec2<f32>(3.0, 1.0); }
+    return POut(vec4<f32>(pos, 0.0, 1.0), vec2<f32>((pos.x + 1.0) * 0.5, (1.0 - pos.y) * 0.5));
+}
+fn sample_luma(uv: vec2<f32>) -> vec4<f32> {
+    return textureSampleLevel(ldr_tex, lin_smp, uv, 0.0);
+}
+@fragment
+fn fs_fxaa(in: POut) -> @location(0) vec4<f32> {
+    let inv = g_post.texel_size.xy;
+    let uv = in.uv;
+    let cM = sample_luma(uv);
+    let lM = cM.a;
+    let lN = sample_luma(uv + vec2<f32>(0.0, -inv.y)).a;
+    let lS = sample_luma(uv + vec2<f32>(0.0,  inv.y)).a;
+    let lE = sample_luma(uv + vec2<f32>( inv.x, 0.0)).a;
+    let lW = sample_luma(uv + vec2<f32>(-inv.x, 0.0)).a;
+    let range_min = min(lM, min(min(lN, lS), min(lE, lW)));
+    let range_max = max(lM, max(max(lN, lS), max(lE, lW)));
+    let range = range_max - range_min;
+    if (range < max(0.0312, range_max * 0.0625)) {
+        return vec4<f32>(cM.rgb, 1.0);
+    }
+    let lNW = sample_luma(uv + vec2<f32>(-inv.x, -inv.y)).a;
+    let lNE = sample_luma(uv + vec2<f32>( inv.x, -inv.y)).a;
+    let lSW = sample_luma(uv + vec2<f32>(-inv.x,  inv.y)).a;
+    let lSE = sample_luma(uv + vec2<f32>( inv.x,  inv.y)).a;
+    let lNS = lN + lS;
+    let lEW = lE + lW;
+    let lCornersH = abs((-2.0 * lW) + lNW + lSW) + abs((-2.0 * lM) + lNS) * 2.0 + abs((-2.0 * lE) + lNE + lSE);
+    let lCornersV = abs((-2.0 * lN) + lNW + lNE) + abs((-2.0 * lM) + lEW) * 2.0 + abs((-2.0 * lS) + lSW + lSE);
+    let is_horz = lCornersH >= lCornersV;
+    let step_len = select(inv.x, inv.y, is_horz);
+    let l1 = select(lW, lN, is_horz);
+    let l2 = select(lE, lS, is_horz);
+    let g1 = abs(l1 - lM);
+    let g2 = abs(l2 - lM);
+    let is_1_steepest = g1 >= g2;
+    let grad_scaled = 0.25 * max(g1, g2);
+    let signed_step = select(step_len, -step_len, is_1_steepest);
+    let l_local_avg = 0.5 * (select(l2, l1, is_1_steepest) + lM);
+
+    var cur_uv = uv;
+    if (is_horz) { cur_uv.y += signed_step * 0.5; } else { cur_uv.x += signed_step * 0.5; }
+    let offset = select(vec2<f32>(0.0, inv.y), vec2<f32>(inv.x, 0.0), is_horz);
+    var uv1 = cur_uv - offset;
+    var uv2 = cur_uv + offset;
+    var l_end1 = sample_luma(uv1).a - l_local_avg;
+    var l_end2 = sample_luma(uv2).a - l_local_avg;
+    var reached1 = abs(l_end1) >= grad_scaled;
+    var reached2 = abs(l_end2) >= grad_scaled;
+    for (var i = 0; i < 6; i++) {
+        if (!reached1) { uv1 -= offset * 1.5; l_end1 = sample_luma(uv1).a - l_local_avg; reached1 = abs(l_end1) >= grad_scaled; }
+        if (!reached2) { uv2 += offset * 1.5; l_end2 = sample_luma(uv2).a - l_local_avg; reached2 = abs(l_end2) >= grad_scaled; }
+        if (reached1 && reached2) { break; }
+    }
+    let d1 = select(uv.y - uv1.y, uv.x - uv1.x, is_horz);
+    let d2 = select(uv2.y - uv.y, uv2.x - uv.x, is_horz);
+    let is_dir1 = d1 < d2;
+    let d_min = min(d1, d2);
+    let edge_len = max(d1 + d2, 1e-5);
+    let l_end_near = select(l_end2, l_end1, is_dir1);
+    let correct_var = (l_end_near < 0.0) != ((lM - l_local_avg) < 0.0);
+    var px_off = select(0.0, 0.5 - d_min / edge_len, correct_var);
+
+    // Sub-pixel aliasing filter (0.75 strength for razor-clean hair/window edges).
+    let l_avg = (2.0 * (lNS + lEW) + (lNW + lNE + lSW + lSE)) * (1.0 / 12.0);
+    let sub1 = clamp(abs(l_avg - lM) / max(range, 1e-5), 0.0, 1.0);
+    let sub2 = (-2.0 * sub1 + 3.0) * sub1 * sub1;
+    let sub_off = sub2 * sub2 * 0.75;
+    let final_off = max(px_off, sub_off);
+
+    var final_uv = uv;
+    if (is_horz) { final_uv.y += final_off * signed_step; } else { final_uv.x += final_off * signed_step; }
+    let aa_rgb = sample_luma(final_uv).rgb;
+    return vec4<f32>(aa_rgb, 1.0);
 }
 "#;
 
@@ -1136,7 +1266,8 @@ pub struct WindowSurfaceBackend {
     adapter_name: String,
     backend_name: String,
     depth_view: TextureView,
-    shadow_view: TextureView,
+    moon_shadow_array_view: TextureView,
+    moon_shadow_layer_views: [TextureView; MOON_CASCADE_COUNT],
     local_shadow_array_view: TextureView,
     local_shadow_layer_views: [TextureView; LOCAL_SHADOW_COUNT],
     shadow_sampler: Sampler,
@@ -1154,6 +1285,7 @@ pub struct WindowSurfaceBackend {
     gtao_raw_cache: Option<CachedTex>,
     gtao_blur_cache: Option<CachedTex>,
     bloom_cache: Vec<CachedTex>,
+    ldr_aa_cache: Option<CachedTex>,
     pbr_pipe: Option<CachedPipe>,
     shadow_pipe: CachedPipe,
     shadow_alpha_pipe: CachedPipe,
@@ -1172,6 +1304,7 @@ pub struct WindowSurfaceBackend {
     bloom_pipe: CachedPipe,
     bloom_up_pipe: CachedPipe,
     tm_pipe: Option<CachedPipe>,
+    fxaa_pipe: Option<CachedPipe>,
     hud_pipe: Option<CachedPipe>,
     blit_pipe: Option<CachedPipe>,
 }
@@ -1347,6 +1480,16 @@ fn build_tm_pipe(device: &Device, fmt: TextureFormat) -> CachedPipe {
     ])
 }
 
+fn build_fxaa_pipe(device: &Device, fmt: TextureFormat) -> CachedPipe {
+    let ubo = BindingType::Buffer { ty: BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None };
+    let tex = BindingType::Texture { sample_type: TextureSampleType::Float { filterable: true }, view_dimension: TextureViewDimension::D2, multisampled: false };
+    let smp = BindingType::Sampler(SamplerBindingType::Filtering);
+    build_quad_pipe(device, "nomos_surface_fxaa", FXAA_WGSL, "vs_fxaa", "fs_fxaa", fmt, None, &[
+        bgl(0, ShaderStages::FRAGMENT, tex), bgl(1, ShaderStages::FRAGMENT, smp),
+        bgl(2, ShaderStages::FRAGMENT, ubo),
+    ])
+}
+
 fn upload_1x1(device: &Device, queue: &Queue, label: &str, format: TextureFormat, rgba: [u8; 4]) -> TextureView {
     let (tex, view) = tex_2d(device, label, 1, 1, format, TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST);
     queue.write_texture(
@@ -1503,21 +1646,30 @@ fn compute_shadow_uniforms(snapshot: &SceneRenderSnapshot) -> ShadowUniforms {
     let sun_dir = Vec3::new(sd[0], sd[1], sd[2]).normalize_or(Vec3::Y);
     let view = Mat4::from_cols_array_2d(&snapshot.view_matrix);
     let cam_fwd = -Vec3::new(view.x_axis.z, view.y_axis.z, view.z_axis.z).normalize_or(Vec3::NEG_Z);
-    let mut center = cam_fwd * 18.0_f32;
-    center.y = center.y.clamp(-10.0, 2.0);
-    let half_ext = 34.0_f32;
+    let cam_pos = Vec3::from_slice(&snapshot.frame_uniforms.camera_pos_rel[0..3]);
     let up = if sun_dir.cross(Vec3::Y).length_squared() > 1e-4 { Vec3::Y } else { Vec3::Z };
-    let eye = center + sun_dir * 45.0;
-    let lview = Mat4::look_at_rh(eye, center, up);
-    let c_ls = lview.transform_point3(center);
-    let texel_world = (half_ext * 2.0) / (SHADOW_MAP_SIZE as f32);
-    let snap_x = (c_ls.x / texel_world).round() * texel_world;
-    let snap_y = (c_ls.y / texel_world).round() * texel_world;
-    let lproj = Mat4::orthographic_rh(
-        snap_x - half_ext, snap_x + half_ext,
-        snap_y - half_ext, snap_y + half_ext,
-        1.0, 120.0,
-    );
+
+    let build_cascade = |dist_ahead: f32, half_ext: f32, y_min: f32, y_max: f32| -> [[f32; 4]; 4] {
+        let mut center = cam_pos + cam_fwd * dist_ahead;
+        center.y = center.y.clamp(y_min, y_max);
+        let eye = center + sun_dir * 45.0;
+        let lview = Mat4::look_at_rh(eye, center, up);
+        let c_ls = lview.transform_point3(center);
+        let texel_world = (half_ext * 2.0) / (SHADOW_MAP_SIZE as f32);
+        let snap_x = (c_ls.x / texel_world).round() * texel_world;
+        let snap_y = (c_ls.y / texel_world).round() * texel_world;
+        let lproj = Mat4::orthographic_rh(
+            snap_x - half_ext, snap_x + half_ext,
+            snap_y - half_ext, snap_y + half_ext,
+            1.0, 120.0,
+        );
+        (lproj * lview).to_cols_array_2d()
+    };
+    // Cascade 0: close hero zone (~9.3 mm/texel); Cascade 1: courtyard (~33.2 mm/texel).
+    let moon_vp = [
+        build_cascade(6.0, 9.5, -4.0, 2.5),
+        build_cascade(18.0, 34.0, -10.0, 2.0),
+    ];
 
     // Pick top 4 brightest dynamic point lights for real 512x512x4 Depth32Float local shadows.
     let pl_cnt = (snapshot.frame_uniforms.light_counts_flags[0] as usize).min(16);
@@ -1553,11 +1705,11 @@ fn compute_shadow_uniforms(snapshot: &SceneRenderSnapshot) -> ShadowUniforms {
     }
 
     ShadowUniforms {
-        light_view_proj: (lproj * lview).to_cols_array_2d(),
-        shadow_params: [1.0 / (SHADOW_MAP_SIZE as f32), 0.0009, 1.0 / (LOCAL_SHADOW_SIZE as f32), 1.0],
+        moon_vp,
+        shadow_params: [1.0 / (SHADOW_MAP_SIZE as f32), 0.00045, 0.0009, 1.0],
         local_view_proj,
         local_light_indices,
-        local_light_params: [active_local as f32, 0.0022, 0.0, 0.0],
+        local_light_params: [active_local as f32, 0.0011, 1.0 / (LOCAL_SHADOW_SIZE as f32), 0.0],
     }
 }
 
@@ -1587,7 +1739,25 @@ impl WindowSurfaceBackend {
         };
 
         let depth_view = tex_2d(&device, "nomos_surface_depth", w, h, TextureFormat::Depth32Float, TextureUsages::RENDER_ATTACHMENT | TextureUsages::TEXTURE_BINDING).1;
-        let shadow_view = tex_2d(&device, "nomos_shadow_map", SHADOW_MAP_SIZE, SHADOW_MAP_SIZE, TextureFormat::Depth32Float, TextureUsages::RENDER_ATTACHMENT | TextureUsages::TEXTURE_BINDING).1;
+        let moon_shadow_tex = device.create_texture(&TextureDescriptor {
+            label: Some("nomos_moon_shadow_arr"),
+            size: Extent3d { width: SHADOW_MAP_SIZE, height: SHADOW_MAP_SIZE, depth_or_array_layers: MOON_CASCADE_COUNT as u32 },
+            mip_level_count: 1, sample_count: 1, dimension: TextureDimension::D2,
+            format: TextureFormat::Depth32Float,
+            usage: TextureUsages::RENDER_ATTACHMENT | TextureUsages::TEXTURE_BINDING,
+            view_formats: &[], texture_binding_view_dimension: Some(TextureViewDimension::D2Array),
+        });
+        let moon_shadow_array_view = moon_shadow_tex.create_view(&TextureViewDescriptor {
+            dimension: Some(TextureViewDimension::D2Array), ..Default::default()
+        });
+        let moon_shadow_layer_views = std::array::from_fn(|i| {
+            moon_shadow_tex.create_view(&TextureViewDescriptor {
+                dimension: Some(TextureViewDimension::D2),
+                base_array_layer: i as u32,
+                array_layer_count: Some(1),
+                ..Default::default()
+            })
+        });
 
         let local_shadow_tex = device.create_texture(&TextureDescriptor {
             label: Some("nomos_local_shadow_arr"),
@@ -1703,7 +1873,7 @@ impl WindowSurfaceBackend {
             entries: &[
                 bgl(0, ShaderStages::VERTEX_FRAGMENT, ubo),
                 bgl(1, ShaderStages::FRAGMENT, ubo),
-                bgl(2, ShaderStages::FRAGMENT, tex_depth),
+                bgl(2, ShaderStages::FRAGMENT, tex_depth_arr),
                 bgl(3, ShaderStages::FRAGMENT, smp_c),
                 bgl(4, ShaderStages::FRAGMENT, tex_depth_arr),
                 bgl(5, ShaderStages::FRAGMENT, tex_2d_t),
@@ -1785,21 +1955,22 @@ impl WindowSurfaceBackend {
 
         let hud_pipe = Some(build_hud_pipe(&device, target_format));
         let blit_pipe = Some(build_blit_pipe(&device, target_format));
-        let tm_pipe = Some(build_tm_pipe(&device, target_format));
+        let tm_pipe = Some(build_tm_pipe(&device, TextureFormat::Rgba8Unorm));
+        let fxaa_pipe = Some(build_fxaa_pipe(&device, target_format));
 
         Ok(Self {
             device, queue, surface, surface_config, target_format, width: w, height: h,
             adapter_name: info.name, backend_name: format!("{:?}", info.backend),
-            depth_view, shadow_view, local_shadow_array_view, local_shadow_layer_views,
+            depth_view, moon_shadow_array_view, moon_shadow_layer_views, local_shadow_array_view, local_shadow_layer_views,
             shadow_sampler, albedo_sampler, hud_sampler, fallback_tex,
             bank_cache: None, env_cache: None, fallback_env: Arc::new(EnvHdriMap::fallback_night()),
             mesh_cache: BTreeMap::new(), asset_tex_cache: BTreeMap::new(),
-            hud_cache: None, frame_cache: None, hdr_cache: None, gtao_raw_cache: None, gtao_blur_cache: None, bloom_cache: Vec::new(),
+            hud_cache: None, frame_cache: None, hdr_cache: None, gtao_raw_cache: None, gtao_blur_cache: None, bloom_cache: Vec::new(), ldr_aa_cache: None,
             pbr_pipe: None, shadow_pipe, shadow_alpha_pipe,
             depth_pre_pipe, depth_pre_alpha_pipe, gtao_pipe, gtao_blur_pipe,
             sky_pipe, hdr_pbr_pipe, hdr_asset_pipe, hdr_asset_ds_pipe,
             weather_decal_pipe, decal_pipe, halo_pipe, particle_pipe, bloom_pipe, bloom_up_pipe,
-            tm_pipe, hud_pipe, blit_pipe,
+            tm_pipe, fxaa_pipe, hud_pipe, blit_pipe,
         })
     }
 
@@ -1848,6 +2019,8 @@ impl WindowSurfaceBackend {
                 bw = (bw / 2).max(1);
                 bh = (bh / 2).max(1);
             }
+            let (lt, lv) = tex_2d(&self.device, "nomos_ldr_aa_src", w, h, TextureFormat::Rgba8Unorm, TextureUsages::RENDER_ATTACHMENT | TextureUsages::TEXTURE_BINDING);
+            self.ldr_aa_cache = Some(CachedTex { w, h, tex: lt, view: lv });
         }
     }
 
@@ -1908,8 +2081,11 @@ impl WindowSurfaceBackend {
         target_w: u32, target_h: u32, fmt: TextureFormat, snapshot: &SceneRenderSnapshot, hud_rgba8: Option<(&[u8], u32, u32)>,
     ) -> Result<(usize, bool), RhiError> {
         self.ensure_hdr_gtao_and_bloom(target_w, target_h);
-        if self.tm_pipe.as_ref().is_none_or(|c| c.fmt != fmt) {
-            self.tm_pipe = Some(build_tm_pipe(&self.device, fmt));
+        if self.tm_pipe.as_ref().is_none_or(|c| c.fmt != TextureFormat::Rgba8Unorm) {
+            self.tm_pipe = Some(build_tm_pipe(&self.device, TextureFormat::Rgba8Unorm));
+        }
+        if self.fxaa_pipe.as_ref().is_none_or(|c| c.fmt != fmt) {
+            self.fxaa_pipe = Some(build_fxaa_pipe(&self.device, fmt));
         }
 
         let fallback = [VertexData::zeroed()];
@@ -1918,7 +2094,13 @@ impl WindowSurfaceBackend {
         let fbuf = self.device.create_buffer_init(&BufferInitDescriptor { label: Some("nomos_frame"), contents: bytemuck::bytes_of(&snapshot.frame_uniforms), usage: BufferUsages::UNIFORM });
         let shadow_u = compute_shadow_uniforms(snapshot);
         let sbuf = self.device.create_buffer_init(&BufferInitDescriptor { label: Some("nomos_shadow_u"), contents: bytemuck::bytes_of(&shadow_u), usage: BufferUsages::UNIFORM });
-        let moon_mat_buf = self.device.create_buffer_init(&BufferInitDescriptor { label: Some("nomos_moon_vp"), contents: bytemuck::bytes_of(&shadow_u.light_view_proj), usage: BufferUsages::UNIFORM });
+        let moon_mat_bufs: [Buffer; MOON_CASCADE_COUNT] = std::array::from_fn(|i| {
+            self.device.create_buffer_init(&BufferInitDescriptor {
+                label: Some("nomos_moon_vp"),
+                contents: bytemuck::bytes_of(&shadow_u.moon_vp[i]),
+                usage: BufferUsages::UNIFORM,
+            })
+        });
         let cam_vp_buf = self.device.create_buffer_init(&BufferInitDescriptor { label: Some("nomos_cam_vp"), contents: bytemuck::bytes_of(&snapshot.frame_uniforms.view_proj), usage: BufferUsages::UNIFORM });
         let local_mat_bufs: [Buffer; LOCAL_SHADOW_COUNT] = std::array::from_fn(|i| {
             self.device.create_buffer_init(&BufferInitDescriptor {
@@ -2077,8 +2259,10 @@ impl WindowSurfaceBackend {
             }
         };
 
-        // Pass 0A: Directional Moonlight Shadow Map.
-        encode_depth_pass(encoder, "nomos_pass_shadow_moon", &self.shadow_view, &moon_mat_buf, false, &self.shadow_pipe, &self.shadow_alpha_pipe);
+        // Pass 0A: 2-Cascade Directional Moonlight Shadow Map (near hero 9.3mm/texel + far courtyard 33.2mm/texel).
+        for c_idx in 0..MOON_CASCADE_COUNT {
+            encode_depth_pass(encoder, "nomos_pass_shadow_moon", &self.moon_shadow_layer_views[c_idx], &moon_mat_bufs[c_idx], false, &self.shadow_pipe, &self.shadow_alpha_pipe);
+        }
 
         // Pass 0B: 4 Local Lantern Shadow Maps (512x512x4 Depth32Float; skips bulb cores).
         let active_local = shadow_u.local_light_params[0] as usize;
@@ -2203,7 +2387,7 @@ impl WindowSurfaceBackend {
                 entries: &[
                     BindGroupEntry { binding: 0, resource: fbuf.as_entire_binding() },
                     BindGroupEntry { binding: 1, resource: sbuf.as_entire_binding() },
-                    BindGroupEntry { binding: 2, resource: BindingResource::TextureView(&self.shadow_view) },
+                    BindGroupEntry { binding: 2, resource: BindingResource::TextureView(&self.moon_shadow_array_view) },
                     BindGroupEntry { binding: 3, resource: BindingResource::Sampler(&self.shadow_sampler) },
                     BindGroupEntry { binding: 4, resource: BindingResource::TextureView(&self.local_shadow_array_view) },
                     BindGroupEntry { binding: 5, resource: BindingResource::TextureView(env_view) },
@@ -2443,7 +2627,8 @@ impl WindowSurfaceBackend {
             bp.draw(0..3, 0..1);
         }
 
-        // Pass 6B: Cinematic Tonemap (HDR + Bloom + Split-Toning + ACES + Vignette).
+        // Pass 6B: Cinematic Tonemap (HDR + Bloom + Split-Toning + ACES + Vignette + luma in .a -> ldr_aa_cache).
+        let ldr_aa_view = &self.ldr_aa_cache.as_ref().expect("ldr_aa cached").view;
         {
             let tm = self.tm_pipe.as_ref().expect("tm cached");
             let pu = PostUniforms { texel_size: [1.0 / (target_w as f32), 1.0 / (target_h as f32), 0.16, 0.0] };
@@ -2460,7 +2645,7 @@ impl WindowSurfaceBackend {
             let mut tp = encoder.begin_render_pass(&RenderPassDescriptor {
                 label: Some("nomos_pass_tonemap"),
                 color_attachments: &[Some(RenderPassColorAttachment {
-                    view: color_view, depth_slice: None, resolve_target: None,
+                    view: ldr_aa_view, depth_slice: None, resolve_target: None,
                     ops: Operations { load: LoadOp::Clear(Color::BLACK), store: StoreOp::Store },
                 })],
                 depth_stencil_attachment: None, timestamp_writes: None, occlusion_query_set: None, multiview_mask: None,
@@ -2468,6 +2653,32 @@ impl WindowSurfaceBackend {
             tp.set_pipeline(&tm.pipe);
             tp.set_bind_group(0, &bg, &[]);
             tp.draw(0..3, 0..1);
+        }
+
+        // Pass 6C: FXAA 3.11 Edge Anti-Aliasing (ldr_aa_cache -> color_view before sharp HUD pass).
+        {
+            let fxaa = self.fxaa_pipe.as_ref().expect("fxaa cached");
+            let pu = PostUniforms { texel_size: [1.0 / (target_w as f32), 1.0 / (target_h as f32), 0.0, 0.0] };
+            let pbuf = self.device.create_buffer_init(&BufferInitDescriptor { label: Some("nomos_fxaa_u"), contents: bytemuck::bytes_of(&pu), usage: BufferUsages::UNIFORM });
+            let bg = self.device.create_bind_group(&BindGroupDescriptor {
+                label: Some("nomos_fxaa_bg"), layout: &fxaa.bgl,
+                entries: &[
+                    BindGroupEntry { binding: 0, resource: BindingResource::TextureView(ldr_aa_view) },
+                    BindGroupEntry { binding: 1, resource: BindingResource::Sampler(&self.hud_sampler) },
+                    BindGroupEntry { binding: 2, resource: pbuf.as_entire_binding() },
+                ],
+            });
+            let mut fp = encoder.begin_render_pass(&RenderPassDescriptor {
+                label: Some("nomos_pass_fxaa"),
+                color_attachments: &[Some(RenderPassColorAttachment {
+                    view: color_view, depth_slice: None, resolve_target: None,
+                    ops: Operations { load: LoadOp::Clear(Color::BLACK), store: StoreOp::Store },
+                })],
+                depth_stencil_attachment: None, timestamp_writes: None, occlusion_query_set: None, multiview_mask: None,
+            });
+            fp.set_pipeline(&fxaa.pipe);
+            fp.set_bind_group(0, &bg, &[]);
+            fp.draw(0..3, 0..1);
         }
 
         // Pass 7: Crisp 2D HUD Alpha-Composite.

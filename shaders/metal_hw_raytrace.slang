@@ -350,6 +350,15 @@ HitSurface unpack_triangle_hit(
         ? saturate(inst.metallic_roughness_mat_id.x * orm.b)
         : saturate(lerp(inst.metallic_roughness_mat_id.x, orm.b, tex_weight * 0.55));
     if (use_asset_tex) {
+        if (roughness >= 0.72 && metallic < 0.08 && hit_t < 8.5) {
+            float fade = 1.0 - smoothstep(2.0, 8.5, hit_t);
+            float3 hp_det = ray_origin + ray_dir * hit_t;
+            float3 q = hp_det * 48.0;
+            float gx = sin(q.y * 1.7 + cos(q.z * 2.3)) * cos(q.z * 1.9 - sin(q.y * 1.3));
+            float gy = cos(q.x * 2.1 - sin(q.z * 1.5)) * sin(q.z * 1.7 + cos(q.x * 1.1));
+            float3 mn = normalize(float3(gx * 0.085 * fade, gy * 0.085 * fade, 1.0));
+            n = normalize(n + float3(mn.x, 0.0, mn.y) * 0.28);
+        }
         if (edge_wear > 0.01) {
             base_albedo *= (1.0 + edge_wear * 0.24);
             roughness = clamp(roughness + edge_wear * 0.06, 0.06, 0.98);

@@ -44,8 +44,9 @@ def _ground_and_center(objs: list[bpy.types.Object], target_height: float | None
     min_v = Vector((1e9, 1e9, 1e9))
     max_v = Vector((-1e9, -1e9, -1e9))
     for o in objs:
-        for corner in o.bound_box:
-            wc = o.matrix_world @ Vector(corner)
+        mw = o.matrix_world
+        for v in o.data.vertices:
+            wc = mw @ v.co
             min_v.x = min(min_v.x, wc.x)
             min_v.y = min(min_v.y, wc.y)
             min_v.z = min(min_v.z, wc.z)
@@ -62,6 +63,7 @@ def _ground_and_center(objs: list[bpy.types.Object], target_height: float | None
         o.location.z -= min_v.z
         if abs(scale - 1.0) > 1e-4:
             o.scale = o.scale * scale
+            o.location = o.location * scale
     _apply_transforms(objs)
     if abs(sink_z) > 1e-5:
         for o in objs:
@@ -73,7 +75,7 @@ def _decimate_obj(obj: bpy.types.Object, target_tris: int) -> None:
     cur_tris = sum(max(0, len(p.vertices) - 2) for p in obj.data.polygons)
     if cur_tris <= target_tris or cur_tris <= 0:
         return
-    ratio = max(0.05, min(1.0, target_tris / float(cur_tris)))
+    ratio = max(0.01, min(1.0, target_tris / float(cur_tris)))
     mod = obj.modifiers.new(name="Decimate", type="DECIMATE")
     mod.ratio = ratio
     mod.use_collapse_triangulate = True
@@ -260,6 +262,38 @@ def ingest_antique_jar() -> None:
         o.data.materials.clear()
         o.data.materials.append(mat)
     _export_glb("scan_antique_jar_v1.glb", jpeg_quality=86)
+
+
+def ingest_stone_statue() -> None:
+    _reset_scene()
+    src = RAW_DIR / "concrete_cat_statue"
+    bpy.ops.import_scene.gltf(filepath=str(src / "concrete_cat_statue.gltf"))
+    objs = _mesh_objs()
+    _ground_and_center(objs, target_height=1.18, sink_z=0.008)
+    for o in objs:
+        _clean_degenerate_tris(o)
+        o.name = "scan_stone_statue"
+        mat = bpy.data.materials.new("scan_stone_statue_mat")
+        tex = src / "textures"
+        diff_p = tex / "concrete_cat_statue_diff_1536.jpg"
+        arm_p = tex / "concrete_cat_statue_arm_1536.jpg"
+        nor_p = tex / "concrete_cat_statue_nor_gl_1536.jpg"
+        if not (diff_p.exists() and arm_p.exists() and nor_p.exists()):
+            diff_p = tex / "concrete_cat_statue_diff_2k.jpg"
+            arm_p = tex / "concrete_cat_statue_arm_2k.jpg"
+            nor_p = tex / "concrete_cat_statue_nor_gl_2k.jpg"
+        _wire_pbr_textures(
+            mat,
+            diff_p,
+            arm_p,
+            nor_p,
+            double_sided=True,
+            zero_metallic=True,
+            normal_strength=1.0,
+        )
+        o.data.materials.clear()
+        o.data.materials.append(mat)
+    _export_glb("scan_stone_statue_v1.glb", jpeg_quality=86)
 
 
 def ingest_fern() -> None:
@@ -528,7 +562,53 @@ def _keep_largest_island(obj: bpy.types.Object) -> None:
     bm.free()
 
 
+def _make_bake_target_image(name: str, size: int) -> bpy.types.Image:
+    if name in bpy.data.images:
+        bpy.data.images.remove(bpy.data.images[name])
+    img = bpy.data.images.new(name, width=size, height=size, alpha=False, float_buffer=True)
+    img.colorspace_settings.name = "Non-Color"
+    return img
+
+
+def _save_raw_png16(img: bpy.types.Image, out_path: Path, scene: bpy.types.Scene) -> None:
+    scene.render.image_settings.file_format = "PNG"
+    scene.render.image_settings.color_depth = "16"
+    scene.render.image_settings.color_mode = "RGB"
+    scene.view_settings.view_transform = "Raw"
+    scene.view_settings.look = "None"
+    img.save_render(str(out_path), scene=scene)
+
+
+def _assign_emit_material(obj: bpy.types.Object, builder) -> bpy.types.Material:
+    mat = bpy.data.materials.new(f"_tmp_bake_{obj.name}")
+    mat.use_nodes = True
+    nt = mat.node_tree
+    nt.nodes.clear()
+    out = nt.nodes.new("ShaderNodeOutputMaterial")
+    emit = nt.nodes.new("ShaderNodeEmission")
+    nt.links.new(emit.outputs["Emission"], out.inputs["Surface"])
+    builder(nt, emit)
+    obj.data.materials.clear()
+    obj.data.materials.append(mat)
+    return mat
+
+
+def _bake_selected_to_active(hp: bpy.types.Object, lp: bpy.types.Object, lp_tex_node, img: bpy.types.Image, bake_type: str, samples: int, scene: bpy.types.Scene, normal_space: str = "TANGENT") -> None:
+    scene.cycles.samples = samples
+    lp_tex_node.image = img
+    lp.data.materials[0].node_tree.nodes.active = lp_tex_node
+    bpy.ops.object.select_all(action="DESELECT")
+    hp.select_set(True)
+    lp.select_set(True)
+    bpy.context.view_layer.objects.active = lp
+    kwargs = {"type": bake_type, "margin": 16, "use_clear": True}
+    if bake_type == "NORMAL":
+        kwargs["normal_space"] = normal_space
+    bpy.ops.object.bake(**kwargs)
+
+
 def ingest_ai_lion(lion_glb: Path) -> None:
+    import json, subprocess
     _reset_scene()
     bpy.ops.import_scene.gltf(filepath=str(lion_glb))
     objs = _mesh_objs()
@@ -540,54 +620,175 @@ def ingest_ai_lion(lion_glb: Path) -> None:
     bpy.context.view_layer.objects.active = objs[0]
     if len(objs) > 1:
         bpy.ops.object.join()
-    obj = _mesh_objs()[0]
-    obj.name = "ai_song_guardian_lion"
-    _apply_transforms([obj])
-    _keep_largest_island(obj)
-    _decimate_obj(obj, 28000)
-    _clean_degenerate_tris(obj)
-    _ground_and_center([obj], target_height=1.52, sink_z=0.01)
-    _bake_bvh_vertex_colors(obj, ray_count=24, ray_dist=0.55)
+    hp = _mesh_objs()[0]
+    hp.name = "ai_song_guardian_lion_hp"
+    _apply_transforms([hp])
+    _keep_largest_island(hp)
+    _ground_and_center([hp], target_height=1.52, sink_z=0.01)
+    for p in hp.data.polygons:
+        p.use_smooth = True
 
-    has_embedded_tex = any(
-        (m and m.use_nodes and any(n.type == "TEX_IMAGE" and n.image is not None for n in m.node_tree.nodes))
-        for m in obj.data.materials
+    hp_tris = sum(max(0, len(p.vertices) - 2) for p in hp.data.polygons)
+    print(f"  [lion-a2] high-poly sculpt kept intact: {hp_tris} tris ({lion_glb.name})")
+
+    # Duplicate high-poly -> low-poly game mesh (~38K tris) with unique non-overlapping UV0.
+    lp = hp.copy()
+    lp.data = hp.data.copy()
+    lp.name = "ai_song_guardian_lion"
+    bpy.context.scene.collection.objects.link(lp)
+    _decimate_obj(lp, 38000)
+    _clean_degenerate_tris(lp)
+    while lp.data.uv_layers:
+        lp.data.uv_layers.remove(lp.data.uv_layers[0])
+    lp.data.uv_layers.new(name="UVMap")
+    bpy.ops.object.select_all(action="DESELECT")
+    lp.select_set(True)
+    bpy.context.view_layer.objects.active = lp
+    bpy.ops.object.mode_set(mode="EDIT")
+    bpy.ops.mesh.select_all(action="SELECT")
+    bpy.ops.uv.smart_project(angle_limit=1.32, island_margin=0.006)
+    bpy.ops.object.mode_set(mode="OBJECT")
+
+    # Compute exact bounding box of high-poly for lossless 16-bit PNG world-pos encoding.
+    bmin = Vector((1e9, 1e9, 1e9))
+    bmax = Vector((-1e9, -1e9, -1e9))
+    for corner in hp.bound_box:
+        wc = hp.matrix_world @ Vector(corner)
+        bmin.x, bmin.y, bmin.z = min(bmin.x, wc.x), min(bmin.y, wc.y), min(bmin.z, wc.z)
+        bmax.x, bmax.y, bmax.z = max(bmax.x, wc.x), max(bmax.y, wc.y), max(bmax.z, wc.z)
+    bsize = Vector((max(bmax.x - bmin.x, 1e-4), max(bmax.y - bmin.y, 1e-4), max(bmax.z - bmin.z, 1e-4)))
+
+    bake_dir = RAW_DIR / "lion_a2_bake"
+    bake_dir.mkdir(parents=True, exist_ok=True)
+    (bake_dir / "bake_meta.json").write_text(
+        json.dumps({"bmin": [bmin.x, bmin.y, bmin.z], "bmax": [bmax.x, bmax.y, bmax.z]}, indent=2),
+        encoding="utf-8",
     )
-    if not has_embedded_tex:
-        print("  [lion] shape-only Hunyuan3D-2mini GLB -> BVH AO/convex wear + Box UVs + Poly Haven rock_01 granite PBR")
-        _apply_box_project_uvs(obj, tiles_per_meter=1.35)
-        ph_dir = RAW_DIR / "polyhaven_granite"
-        diff_p = ph_dir / "rock_01_diff_prep_1k.jpg"
-        arm_p = ph_dir / "rock_01_arm_prep_1k.jpg"
-        nor_p = ph_dir / "rock_01_nor_prep_1k.jpg"
-        if not (diff_p.exists() and arm_p.exists() and nor_p.exists()):
-            raise RuntimeError(f"Missing preprocessed Poly Haven rock_01 maps in {ph_dir}")
-        mat = bpy.data.materials.new("ai_song_guardian_lion_granite_mat")
-        _wire_pbr_textures(
-            mat,
-            diff_p,
-            arm_p,
-            nor_p,
-            double_sided=False,
-            zero_metallic=True,
-            normal_strength=0.85,
-        )
-        obj.data.materials.clear()
-        obj.data.materials.append(mat)
-    else:
-        print("  [lion] preserving embedded painted PBR textures!")
-    _export_glb_with_vc("ai_song_guardian_lion_v1.glb", jpeg_quality=86)
+
+    # Configure Blender Cycles CPU selected-to-active 2K baking.
+    scene = bpy.context.scene
+    scene.render.engine = "CYCLES"
+    scene.cycles.device = "CPU"
+    scene.cycles.use_denoising = False
+    scene.render.bake.use_selected_to_active = True
+    scene.render.bake.cage_extrusion = 0.018
+    scene.render.bake.max_ray_distance = 0.05
+    scene.render.bake.margin = 16
+    scene.render.bake.margin_type = "EXTEND"
+    scene.render.bake.use_clear = True
+
+    lp_mat = bpy.data.materials.new("_lp_bake_target")
+    lp_mat.use_nodes = True
+    lp_nt = lp_mat.node_tree
+    lp_tex = lp_nt.nodes.new("ShaderNodeTexImage")
+    lp.data.materials.clear()
+    lp.data.materials.append(lp_mat)
+
+    bake_size = 2048
+    print("  [lion-a2] baking 2K Tangent Normal from high-poly -> low-poly ...")
+    img_nrm = _make_bake_target_image("lion_hp_normal_2k", bake_size)
+    _bake_selected_to_active(hp, lp, lp_tex, img_nrm, "NORMAL", 4, scene)
+    _save_raw_png16(img_nrm, bake_dir / "lion_hp_normal_2k.png", scene)
+
+    print("  [lion-a2] baking 2K Cycles Ray-Traced AO (distance=0.55m) ...")
+    def _build_ao(nt, emit):
+        ao = nt.nodes.new("ShaderNodeAmbientOcclusion")
+        ao.samples = 16
+        ao.inputs["Distance"].default_value = 0.55
+        nt.links.new(ao.outputs["AO"], emit.inputs["Color"])
+    _assign_emit_material(hp, _build_ao)
+    img_ao = _make_bake_target_image("lion_hp_ao_2k", bake_size)
+    _bake_selected_to_active(hp, lp, lp_tex, img_ao, "EMIT", 2, scene)
+    _save_raw_png16(img_ao, bake_dir / "lion_hp_ao_2k.png", scene)
+
+    print("  [lion-a2] baking 2K World Position (16-bit PNG bbox-normalized) ...")
+    def _build_wpos(nt, emit):
+        geom = nt.nodes.new("ShaderNodeNewGeometry")
+        sub = nt.nodes.new("ShaderNodeVectorMath")
+        sub.operation = "SUBTRACT"
+        sub.inputs[1].default_value = (bmin.x, bmin.y, bmin.z)
+        div = nt.nodes.new("ShaderNodeVectorMath")
+        div.operation = "DIVIDE"
+        div.inputs[1].default_value = (bsize.x, bsize.y, bsize.z)
+        nt.links.new(geom.outputs["Position"], sub.inputs[0])
+        nt.links.new(sub.outputs["Vector"], div.inputs[0])
+        nt.links.new(div.outputs["Vector"], emit.inputs["Color"])
+    _assign_emit_material(hp, _build_wpos)
+    img_wp = _make_bake_target_image("lion_hp_wpos_2k", bake_size)
+    _bake_selected_to_active(hp, lp, lp_tex, img_wp, "EMIT", 1, scene)
+    _save_raw_png16(img_wp, bake_dir / "lion_hp_wpos_2k.png", scene)
+
+    print("  [lion-a2] baking 2K World Normal (16-bit PNG) ...")
+    def _build_wnrm(nt, emit):
+        geom = nt.nodes.new("ShaderNodeNewGeometry")
+        mad = nt.nodes.new("ShaderNodeVectorMath")
+        mad.operation = "MULTIPLY_ADD"
+        mad.inputs[1].default_value = (0.5, 0.5, 0.5)
+        mad.inputs[2].default_value = (0.5, 0.5, 0.5)
+        nt.links.new(geom.outputs["Normal"], mad.inputs[0])
+        nt.links.new(mad.outputs["Vector"], emit.inputs["Color"])
+    _assign_emit_material(hp, _build_wnrm)
+    img_wn = _make_bake_target_image("lion_hp_wnrm_2k", bake_size)
+    _bake_selected_to_active(hp, lp, lp_tex, img_wn, "EMIT", 1, scene)
+    _save_raw_png16(img_wn, bake_dir / "lion_hp_wnrm_2k.png", scene)
+
+    # Drop high-poly before exporting low-poly game mesh.
+    bpy.data.objects.remove(hp, do_unlink=True)
+
+    # Synthesize final 1536px multi-scale weathered Song granite PBR trio with system python3.
+    synth_script = Path(__file__).resolve().parent / "bake_lion_pbr.py"
+    ph_dir = RAW_DIR / "polyhaven_granite"
+    subprocess.run(["python3", str(synth_script), str(bake_dir), str(ph_dir), "1536"], check=True)
+
+    # Set linear FLOAT_COLOR COLOR_0 = (1.0, 0.0, 0.0, 1.0): 2K ARM.R carries exact Cycles AO,
+    # and 2K unique albedo/ARM carries pixel-level edge wear & basal moss (avoiding double-darkening).
+    while lp.data.color_attributes:
+        lp.data.color_attributes.remove(lp.data.color_attributes[0])
+    bm = bmesh.new()
+    bm.from_mesh(lp.data)
+    cl = bm.loops.layers.float_color.new("Col")
+    for f in bm.faces:
+        for loop in f.loops:
+            loop[cl] = (1.0, 0.0, 0.0, 1.0)
+    bm.to_mesh(lp.data)
+    bm.free()
+    if lp.data.color_attributes:
+        lp.data.color_attributes.active_color_index = 0
+        lp.data.color_attributes.render_color_index = 0
+    lp.data.update()
+
+    mat = bpy.data.materials.new("ai_song_guardian_lion_granite_a2_mat")
+    _wire_pbr_textures(
+        mat,
+        bake_dir / "lion_a2_diff.jpg",
+        bake_dir / "lion_a2_arm.jpg",
+        bake_dir / "lion_a2_nor.jpg",
+        double_sided=False,
+        zero_metallic=True,
+        normal_strength=1.0,
+    )
+    lp.data.materials.clear()
+    lp.data.materials.append(mat)
+    _export_glb_with_vc("ai_song_guardian_lion_v1.glb", jpeg_quality=88)
 
 
 def main() -> None:
     args = sys.argv[sys.argv.index("--") + 1:] if "--" in sys.argv else []
     only_lion = "--only-lion" in args
+    only_statue = "--only-statue" in args
+    if only_statue:
+        print("Ingesting Poly Haven CC0 stone statue (concrete_cat_statue) -> assets/meshes/qinghe_1122/ ...")
+        ingest_stone_statue()
+        return
     if not only_lion:
         print("Ingesting Poly Haven CC0 commercial scans -> assets/meshes/qinghe_1122/ ...")
         ingest_boulder()
         ingest_antique_jar()
         ingest_fern()
-    lion_path = RAW_DIR / "ai_lion_raw.glb"
+        ingest_stone_statue()
+    lion_path = RAW_DIR / "ai_lion_a2_raw.glb"
+    if not lion_path.exists():
+        lion_path = RAW_DIR / "ai_lion_raw.glb"
     if "--lion" in args:
         idx = args.index("--lion")
         lion_path = Path(args[idx + 1]).resolve()

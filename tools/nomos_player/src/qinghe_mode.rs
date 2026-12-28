@@ -77,6 +77,7 @@ pub struct QingheMode {
     pub living_world: QingheLivingWorld,
     pub camera: QingheCameraController,
     pub roof_cutaway_active: bool,
+    pub hide_tactical_overlays: bool,
     pub paused: bool,
     pub selected_anchor: Option<SelectedAnchorInfo>,
     pub active_tracer: Option<ActiveTracer>,
@@ -143,6 +144,7 @@ impl QingheMode {
             living_world,
             camera: QingheCameraController::new(),
             roof_cutaway_active: false,
+            hide_tactical_overlays: false,
             paused: false,
             selected_anchor: None,
             active_tracer: None,
@@ -169,6 +171,7 @@ impl QingheMode {
         self.base_lockfile = base_lockfile;
         self.roof_cutaway_active = false;
         self.paused = false;
+        self.hide_tactical_overlays = false;
         self.selected_anchor = None;
         self.active_tracer = None;
         self.pending_crouch = false;
@@ -224,6 +227,7 @@ impl QingheMode {
         self.living_world
             .reset(&self.base_lockfile, &self.session.sim);
         self.paused = false;
+        self.hide_tactical_overlays = false;
         self.selected_anchor = None;
         self.active_tracer = None;
         self.pending_crouch = false;
@@ -683,50 +687,52 @@ impl QingheMode {
                     AlertState::Suspicious => 60_000,
                     AlertState::Alarmed => 120_000,
                 };
-            let (_fan_verts, rim_verts) = build_sentry_vision_cone_mesh_at_y(
-                tf.position,
-                tf.yaw_micro_rad,
-                vis,
-                &self.session.occluders,
-                cam.origin,
-                VISION_CONE_SECTORS,
-                cone_y_um,
-            );
-            let grid_verts = build_sentry_vision_tactical_grid_at_y(
-                tf.position,
-                tf.yaw_micro_rad,
-                vis,
-                &self.session.occluders,
-                cam.origin,
-                VISION_CONE_SECTORS,
-                cone_y_um,
-            );
-            let identity = Mat4::IDENTITY.to_cols_array_2d();
-            // Soft translucent radial gradient fan decal (rendered in HDR alpha-blend pass).
-            snap.append_decal_mesh(
-                &_fan_verts,
-                DrawUniforms {
-                    model: identity,
-                    base_color: [fill_color[0], fill_color[1], fill_color[2], 0.13],
-                    metallic_roughness_mat_id: [0.0, 0.72, 0.0, SongMaterialId::TacticalOverlayClean as u32 as f32],
-                },
-            );
-            snap.append_custom_mesh(
-                &grid_verts,
-                DrawUniforms {
-                    model: identity,
-                    base_color: fill_color,
-                    metallic_roughness_mat_id: [0.0, 0.62, 0.0, SongMaterialId::TacticalOverlayClean as u32 as f32],
-                },
-            );
-            snap.append_custom_mesh(
-                &rim_verts,
-                DrawUniforms {
-                    model: identity,
-                    base_color: edge_color,
-                    metallic_roughness_mat_id: [0.0, 0.35, 0.0, SongMaterialId::TacticalOverlayClean as u32 as f32],
-                },
-            );
+            if !self.hide_tactical_overlays {
+                let (_fan_verts, rim_verts) = build_sentry_vision_cone_mesh_at_y(
+                    tf.position,
+                    tf.yaw_micro_rad,
+                    vis,
+                    &self.session.occluders,
+                    cam.origin,
+                    VISION_CONE_SECTORS,
+                    cone_y_um,
+                );
+                let grid_verts = build_sentry_vision_tactical_grid_at_y(
+                    tf.position,
+                    tf.yaw_micro_rad,
+                    vis,
+                    &self.session.occluders,
+                    cam.origin,
+                    VISION_CONE_SECTORS,
+                    cone_y_um,
+                );
+                let identity = Mat4::IDENTITY.to_cols_array_2d();
+                // Soft translucent radial gradient fan decal (rendered in HDR alpha-blend pass).
+                snap.append_decal_mesh(
+                    &_fan_verts,
+                    DrawUniforms {
+                        model: identity,
+                        base_color: [fill_color[0], fill_color[1], fill_color[2], 0.13],
+                        metallic_roughness_mat_id: [0.0, 0.72, 0.0, SongMaterialId::TacticalOverlayClean as u32 as f32],
+                    },
+                );
+                snap.append_custom_mesh(
+                    &grid_verts,
+                    DrawUniforms {
+                        model: identity,
+                        base_color: fill_color,
+                        metallic_roughness_mat_id: [0.0, 0.62, 0.0, SongMaterialId::TacticalOverlayClean as u32 as f32],
+                    },
+                );
+                snap.append_custom_mesh(
+                    &rim_verts,
+                    DrawUniforms {
+                        model: identity,
+                        base_color: edge_color,
+                        metallic_roughness_mat_id: [0.0, 0.35, 0.0, SongMaterialId::TacticalOverlayClean as u32 as f32],
+                    },
+                );
+            }
 
             // Warm oiled-paper sentry hand-lantern box (whitebox only) + dynamic patrol light pool + soft halo.
             let _ = idx;
@@ -1764,18 +1770,20 @@ fn append_m01_courtyard_dressing(
     //    (all routed through GPU-resident & Metal 4 static BLAS caches!).
     let props: &[(&str, f32, f32, i32, f32)] = &[
         ("cas://qinghe_1122/song_stone_steps_v1", 0.0, -17.35, 3_141_593, 1.0),
-        // Proof Asset #2: Pair of AI-generated Northern Song stone guardian lions flanking gatehouse steps (facing South +Z courtyard)
+        // Proof Asset #2 (A2): Pair of upgraded AI-generated Northern Song stone guardian lions (facing South +Z courtyard)
         ("cas://qinghe_1122/ai_song_guardian_lion_v1", -2.55, -15.90, 0, 1.0),
         ("cas://qinghe_1122/ai_song_guardian_lion_v1",  2.55, -15.90, 0, 1.0),
-        // Proof Asset #1: Poly Haven CC0 photogrammetry boulder, 2K antique ceramic urns & alpha-card ferns
-        ("cas://qinghe_1122/scan_moss_boulder_v1", -3.95, -14.80, 480_000, 1.05),
+        // Proof Asset #1 (A1): True Poly Haven CC0 photogrammetry stone statue placed cleanly beside left lion (1.25m apart, zero clipping)
+        ("cas://qinghe_1122/scan_stone_statue_v1", -3.80, -15.95, 220_000, 1.0),
+        // Proof Asset #1: Poly Haven CC0 photogrammetry boulder (shifted outward so lion paw/ball is completely clear), 2K ceramic urns & alpha-card ferns
+        ("cas://qinghe_1122/scan_moss_boulder_v1", -5.55, -14.55, 480_000, 1.05),
         ("cas://qinghe_1122/scan_moss_boulder_v1",  4.25, -14.65, -920_000, 0.92),
         ("cas://qinghe_1122/scan_moss_boulder_v1", -13.2, -21.5, 500_000, 1.65),
         ("cas://qinghe_1122/scan_moss_boulder_v1",  13.4, -20.5, -800_000, 1.75),
         ("cas://qinghe_1122/scan_antique_jar_v1", -1.62, -16.85, 220_000, 1.0),
         ("cas://qinghe_1122/scan_antique_jar_v1",  3.42, -16.15, -520_000, 0.96),
         ("cas://qinghe_1122/scan_antique_jar_v1", -3.35, -2.15, 780_000, 0.92),
-        ("cas://qinghe_1122/scan_courtyard_fern_v1", -3.15, -15.45, 300_000, 1.15),
+        ("cas://qinghe_1122/scan_courtyard_fern_v1", -4.95, -15.25, 300_000, 1.15),
         ("cas://qinghe_1122/scan_courtyard_fern_v1",  3.25, -15.30, -1_200_000, 1.10),
         ("cas://qinghe_1122/scan_courtyard_fern_v1", -4.45, -13.95, 1_900_000, 1.25),
         ("cas://qinghe_1122/scan_courtyard_fern_v1",  4.55, -13.85, 650_000, 1.12),
@@ -1832,9 +1840,10 @@ fn append_m01_courtyard_dressing(
     }
 
     // 3. Curated ground PBR weathering decals (moss rings, mud ruts, rainwater stains, soot).
-    push_ground_weather_decal(snap, camera_origin, -2.35, -15.65, 2.6, 2.6, 0, [0.16, 0.24, 0.14, 0.62], 0.0);
+    push_ground_weather_decal(snap, camera_origin, -2.55, -15.90, 2.5, 2.5, 0, [0.16, 0.24, 0.14, 0.62], 0.0);
+    push_ground_weather_decal(snap, camera_origin, -3.80, -15.95, 2.1, 2.1, 180_000, [0.15, 0.23, 0.13, 0.56], 0.0);
     push_ground_weather_decal(snap, camera_origin,  2.35, -15.65, 2.6, 2.6, 400_000, [0.16, 0.24, 0.14, 0.62], 0.0);
-    push_ground_weather_decal(snap, camera_origin, -3.95, -14.80, 3.6, 3.2, 250_000, [0.14, 0.22, 0.12, 0.68], 0.0);
+    push_ground_weather_decal(snap, camera_origin, -5.55, -14.55, 3.6, 3.2, 250_000, [0.14, 0.22, 0.12, 0.68], 0.0);
     push_ground_weather_decal(snap, camera_origin,  4.25, -14.65, 3.2, 2.9, -450_000, [0.14, 0.22, 0.12, 0.68], 0.0);
     push_ground_weather_decal(snap, camera_origin, -2.90, -1.60, 2.5, 2.5, 0, [0.16, 0.23, 0.14, 0.58], 0.0);
     push_ground_weather_decal(snap, camera_origin, -8.5, -9.2, 6.2, 2.2, 280_000, [0.22, 0.16, 0.11, 0.54], 1.0);
@@ -1844,6 +1853,10 @@ fn append_m01_courtyard_dressing(
 
     // 4. GPU atmospheric rain streaks, puddle splash rings & rising lantern embers.
     append_night_rain_and_embers(snap, camera_origin, frame_counter);
+
+    // Soft warm courtyard side-key light sculpting the A1 photogrammetry statue & A2 guardian lion.
+    let statue_key_pos = WorldPos::from_micrometers(-3_350_000, 1_850_000, -13_950_000);
+    snap.push_point_light(statue_key_pos, camera_origin, 7.5, [1.0, 0.72, 0.38], 3.8 * flicker);
 
     // Soft warm foreground stone-lantern light & volumetric halo framing the scout silhouette.
     let stone_lpos = WorldPos::from_micrometers(-2_900_000, 1_320_000, -1_600_000);

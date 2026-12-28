@@ -3478,27 +3478,78 @@ fn run_capture_golden_shots(app: &mut PlayerApp, out_dir: &Path) -> Result<(), S
         "G6_cutaway_interior_closeup.png",
     )?;
 
-    // G7: Commercial Asset Showcase Closeup (AI Guardian Lion + CC0 Boulder + Alpha-Card Ferns + 2K Antique Jar)
+    // G7: Commercial Asset Showcase Closeup (1920x1080 FXAA + Near-CSM, tactical overlays hidden)
+    let (hi_w, hi_h) = (1920_u32, 1080_u32);
+    let mut surf_hi = WindowSurfaceBackend::new_offscreen(hi_w, hi_h).map_err(|e| e.to_string())?;
+    let save_raster_hi = |surf_h: &mut WindowSurfaceBackend,
+                          q: &QingheMode,
+                          shaders: &CompiledShaderPair,
+                          label: &str,
+                          fname: &str|
+     -> Result<(), String> {
+        let (snap, _) = q.build_snapshot(hi_w, hi_h);
+        let hud_canvas = render_hud_canvas(&q.build_hud_state(
+            60,
+            Some(label.to_owned()),
+            None,
+            false,
+            Some("RASTER"),
+        ));
+        let rendered = surf_h
+            .render_offscreen_with_hud(
+                shaders,
+                &snap,
+                Some((&hud_canvas.pixels, HUD_WIDTH, HUD_HEIGHT)),
+            )
+            .map_err(|e| e.to_string())?;
+        let path = out_dir.join(fname);
+        rendered.write_png(&path).map_err(|e| e.to_string())?;
+        println!(
+            "[golden-shots] saved {} | {}x{} | draws={} res={}",
+            path.display(),
+            hi_w,
+            hi_h,
+            snap.draws.len(),
+            snap.resident_draws.len()
+        );
+        Ok(())
+    };
+
     q.reset();
     q.roof_cutaway_active = false;
+    q.hide_tactical_overlays = true;
     q.visual_frame_counter = 28;
     q.switch_camera_rig(CameraRigMode::FreeFlight);
     q.camera.free_input.pivot =
-        nomos_core::WorldPos::from_micrometers(-1_150_000, 1_850_000, -10_450_000);
-    q.camera.free_input.yaw_micro_rad = 185_000;
-    q.camera.free_input.pitch_micro_rad = -120_000;
-    save_raster(
-        &mut surf,
+        nomos_core::WorldPos::from_micrometers(-1_650_000, 1_750_000, -10_650_000);
+    q.camera.free_input.yaw_micro_rad = 260_000;
+    q.camera.free_input.pitch_micro_rad = -115_000;
+    save_raster_hi(
+        &mut surf_hi,
         q,
         &app.shaders,
-        "GOLDEN G7: COMMERCIAL SCAN AND AI ASSETS",
+        "GOLDEN G7: COMMERCIAL SCAN A1 + AI A2 (1080P)",
         "G7_commercial_assets_closeup.png",
+    )?;
+
+    // G9: Tight side-by-side portrait framing A1 (left, CC0 photogrammetry statue) vs A2 (right, 2K baked AI lion)
+    q.camera.free_input.pivot =
+        nomos_core::WorldPos::from_micrometers(-3_120_000, 1_180_000, -12_950_000);
+    q.camera.free_input.yaw_micro_rad = 20_000;
+    q.camera.free_input.pitch_micro_rad = -80_000;
+    save_raster_hi(
+        &mut surf_hi,
+        q,
+        &app.shaders,
+        "GOLDEN G9: A1 PHOTOGRAMMETRY VS A2 2K BAKED LION",
+        "G9_a1_vs_a2_statue_closeup.png",
     )?;
 
     // G5: Apple Metal 4 Hardware RT + MetalFX Temporal Denoiser (firefly-free)
     #[cfg(target_os = "macos")]
     {
         q.roof_cutaway_active = false;
+        q.hide_tactical_overlays = false;
         q.switch_camera_rig(CameraRigMode::Tactical);
         let mut rt = MetalRayTracingBackend::new_headless().map_err(|e| e.to_string())?;
         let (rt_w, rt_h) = (640_u32, 360_u32);
@@ -3546,49 +3597,83 @@ fn run_capture_golden_shots(app: &mut PlayerApp, out_dir: &Path) -> Result<(), S
             rt_frame.tlas_instance_count
         );
 
-        // G8: Commercial Assets Closeup in Apple Metal 4 HW RT (per-asset Texture2DArray + alpha-cutout ferns + HDRI)
+        let (rt_hi_w, rt_hi_h) = (1280_u32, 720_u32);
+        let save_rt_hi = |rt_b: &mut MetalRayTracingBackend,
+                          surf_out: &mut WindowSurfaceBackend,
+                          q: &QingheMode,
+                          label: &str,
+                          fname: &str|
+         -> Result<(), String> {
+            let mut last_f = None;
+            for f in 0..16_u32 {
+                let (snap, cam) = q.build_snapshot(rt_hi_w, rt_hi_h);
+                let cfg = MetalRtFrameConfig {
+                    frame_index: f,
+                    reset_history: f == 0,
+                    enable_metalfx_denoiser: true,
+                    capture_noisy_comparison: false,
+                    cutaway_roof_boxes: q.build_cutaway_roof_boxes(cam.origin),
+                    ..MetalRtFrameConfig::default()
+                };
+                last_f = Some(rt_b.render_scene(&app.rt_shader, &snap, &cfg).map_err(|e| e.to_string())?);
+            }
+            let frame = last_f.expect("16 hi-res RT frames");
+            let hud = render_hud_canvas(&q.build_hud_state(
+                60,
+                Some(label.to_owned()),
+                None,
+                true,
+                Some("RT:METAL-HW+FX"),
+            ));
+            let comp = surf_out
+                .composite_rgba8_with_hud_offscreen(
+                    &frame.frame.rgba8,
+                    rt_hi_w,
+                    rt_hi_h,
+                    Some((&hud.pixels, HUD_WIDTH, HUD_HEIGHT)),
+                )
+                .map_err(|e| e.to_string())?;
+            let path = out_dir.join(fname);
+            comp.write_png(&path).map_err(|e| e.to_string())?;
+            println!(
+                "[golden-shots] saved {} | {}x{} | blas={} inst={}",
+                path.display(),
+                rt_hi_w,
+                rt_hi_h,
+                frame.blas_count,
+                frame.tlas_instance_count
+            );
+            Ok(())
+        };
+
+        // G8: Commercial Assets Showcase Closeup in Metal 4 HW RT (1280x720)
+        q.hide_tactical_overlays = true;
+        q.visual_frame_counter = 28;
         q.switch_camera_rig(CameraRigMode::FreeFlight);
         q.camera.free_input.pivot =
-            nomos_core::WorldPos::from_micrometers(-1_150_000, 1_850_000, -10_450_000);
-        q.camera.free_input.yaw_micro_rad = 185_000;
-        q.camera.free_input.pitch_micro_rad = -120_000;
-        let mut last_g8 = None;
-        for f in 0..12_u32 {
-            let (snap, cam) = q.build_snapshot(rt_w, rt_h);
-            let cfg = MetalRtFrameConfig {
-                frame_index: f,
-                reset_history: f == 0,
-                enable_metalfx_denoiser: true,
-                capture_noisy_comparison: false,
-                cutaway_roof_boxes: q.build_cutaway_roof_boxes(cam.origin),
-                ..MetalRtFrameConfig::default()
-            };
-            last_g8 = Some(rt.render_scene(&app.rt_shader, &snap, &cfg).map_err(|e| e.to_string())?);
-        }
-        let g8_frame = last_g8.expect("12 G8 RT frames");
-        let g8_hud = render_hud_canvas(&q.build_hud_state(
-            60,
-            Some("GOLDEN G8: COMMERCIAL ASSETS (METAL 4 RT)".to_owned()),
-            None,
-            true,
-            Some("RT:METAL-HW+FX"),
-        ));
-        let g8_comp = surf
-            .composite_rgba8_with_hud_offscreen(
-                &g8_frame.frame.rgba8,
-                rt_w,
-                rt_h,
-                Some((&g8_hud.pixels, HUD_WIDTH, HUD_HEIGHT)),
-            )
-            .map_err(|e| e.to_string())?;
-        let g8_path = out_dir.join("G8_commercial_assets_rt.png");
-        g8_comp.write_png(&g8_path).map_err(|e| e.to_string())?;
-        println!(
-            "[golden-shots] saved {} | blas={} inst={}",
-            g8_path.display(),
-            g8_frame.blas_count,
-            g8_frame.tlas_instance_count
-        );
+            nomos_core::WorldPos::from_micrometers(-1_650_000, 1_750_000, -10_650_000);
+        q.camera.free_input.yaw_micro_rad = 260_000;
+        q.camera.free_input.pitch_micro_rad = -115_000;
+        save_rt_hi(
+            &mut rt,
+            &mut surf,
+            q,
+            "GOLDEN G8: COMMERCIAL ASSETS METAL 4 RT (720P)",
+            "G8_commercial_assets_rt.png",
+        )?;
+
+        // G10: Tight A1 vs A2 hero portrait in Metal 4 HW RT (1280x720)
+        q.camera.free_input.pivot =
+            nomos_core::WorldPos::from_micrometers(-3_120_000, 1_180_000, -12_950_000);
+        q.camera.free_input.yaw_micro_rad = 20_000;
+        q.camera.free_input.pitch_micro_rad = -80_000;
+        save_rt_hi(
+            &mut rt,
+            &mut surf,
+            q,
+            "GOLDEN G10: A1 VS A2 METAL 4 RT (720P)",
+            "G10_a1_vs_a2_statue_rt.png",
+        )?;
     }
     Ok(())
 }
