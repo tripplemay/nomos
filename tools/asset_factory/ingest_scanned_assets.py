@@ -607,7 +607,205 @@ def _bake_selected_to_active(hp: bpy.types.Object, lp: bpy.types.Object, lp_tex_
     bpy.ops.object.bake(**kwargs)
 
 
-def ingest_ai_lion(lion_glb: Path) -> None:
+def _find_linked_tex_image(sock) -> bpy.types.Image | None:
+    """Walks upstream shader links from a BSDF socket to locate a packed/loaded TEX_IMAGE."""
+    if not sock or not sock.is_linked:
+        return None
+    visited = set()
+    stack = [sock.links[0].from_node]
+    while stack:
+        node = stack.pop()
+        if node in visited:
+            continue
+        visited.add(node)
+        if node.type == "TEX_IMAGE" and node.image is not None:
+            return node.image
+        for inp in node.inputs:
+            if inp.is_linked:
+                stack.append(inp.links[0].from_node)
+    return None
+
+
+def _dump_blender_image(img: bpy.types.Image, out_stem: Path) -> Path:
+    if img.packed_file is not None and img.packed_file.data:
+        ext = ".jpg" if img.file_format == "JPEG" or img.packed_file.data[:3] == b"\xff\xd8\xff" else ".png"
+        out_p = out_stem.with_suffix(ext)
+        out_p.write_bytes(bytes(img.packed_file.data))
+        return out_p
+    out_p = out_stem.with_suffix(".png")
+    img.filepath_raw = str(out_p)
+    img.file_format = "PNG"
+    img.save()
+    return out_p
+
+
+def _set_constant_linear_color0(obj: bpy.types.Object, rgba: tuple[float, float, float, float]) -> None:
+    while obj.data.color_attributes:
+        obj.data.color_attributes.remove(obj.data.color_attributes[0])
+    bm = bmesh.new()
+    bm.from_mesh(obj.data)
+    cl = bm.loops.layers.float_color.new("Col")
+    for f in bm.faces:
+        for loop in f.loops:
+            loop[cl] = rgba
+    bm.to_mesh(obj.data)
+    bm.free()
+    if obj.data.color_attributes:
+        obj.data.color_attributes.active_color_index = 0
+        obj.data.color_attributes.render_color_index = 0
+    obj.data.update()
+
+
+def _ingest_native_pbr_lion(obj: bpy.types.Object, lion_glb: Path, stone_roughness_floor: float) -> None:
+    """Ingests a native PBR-textured GLB (e.g. Hunyuan3D 3.6 `hy-3d-3.6`) preserving UV0 & maps."""
+    import subprocess
+
+    mat_src = next((m for m in obj.data.materials if m and m.use_nodes), None)
+    bsdf = next((n for n in mat_src.node_tree.nodes if n.type == "BSDF_PRINCIPLED"), None) if mat_src else None
+    diff_img = _find_linked_tex_image(bsdf.inputs["Base Color"]) if bsdf else None
+    nor_img = _find_linked_tex_image(bsdf.inputs["Normal"]) if bsdf else None
+    orm_img = _find_linked_tex_image(bsdf.inputs["Roughness"]) if bsdf else None
+    occ_img = None
+    if mat_src:
+        for n in mat_src.node_tree.nodes:
+            if n.type == "GROUP" and "glTF Material Output" in n.name and "Occlusion" in n.inputs:
+                occ_img = _find_linked_tex_image(n.inputs["Occlusion"])
+                break
+
+    print(f"  [lion-v36] native PBR detected ({lion_glb.name}) -> preserving UV0 & textures (rough_floor={stone_roughness_floor:.2f})")
+    _decimate_obj(obj, 38000)
+    _clean_degenerate_tris(obj)
+    _ground_and_center([obj], target_height=1.52, sink_z=0.01)
+
+    native_dir = RAW_DIR / "lion_v36_native"
+    native_dir.mkdir(parents=True, exist_ok=True)
+    assert diff_img is not None
+    diff_raw = _dump_blender_image(diff_img, native_dir / "native_diff")
+    nor_raw = _dump_blender_image(nor_img, native_dir / "native_nor") if nor_img else None
+    orm_raw = _dump_blender_image(orm_img, native_dir / "native_orm") if orm_img else None
+    occ_raw = _dump_blender_image(occ_img, native_dir / "native_occ") if occ_img else None
+
+    if occ_raw is None:
+        print("  [lion-v36] no native occlusionTexture -> baking fast 1024px Cycles 0.55m AO on UV0 ...")
+        scene = bpy.context.scene
+        scene.render.engine = "CYCLES"
+        scene.cycles.device = "CPU"
+        scene.cycles.use_denoising = False
+        scene.cycles.samples = 2
+        scene.render.bake.use_selected_to_active = False
+        scene.render.bake.margin = 12
+        scene.render.bake.margin_type = "EXTEND"
+        scene.render.bake.use_clear = True
+        bake_mat = bpy.data.materials.new("_tmp_v36_ao_bake")
+        bake_mat.use_nodes = True
+        nt = bake_mat.node_tree
+        nt.nodes.clear()
+        out = nt.nodes.new("ShaderNodeOutputMaterial")
+        emit = nt.nodes.new("ShaderNodeEmission")
+        ao = nt.nodes.new("ShaderNodeAmbientOcclusion")
+        ao.samples = 16
+        ao.inputs["Distance"].default_value = 0.55
+        nt.links.new(ao.outputs["AO"], emit.inputs["Color"])
+        nt.links.new(emit.outputs["Emission"], out.inputs["Surface"])
+        tex = nt.nodes.new("ShaderNodeTexImage")
+        img_ao = _make_bake_target_image("lion_v36_ao_1k", 1024)
+        tex.image = img_ao
+        nt.nodes.active = tex
+        obj.data.materials.clear()
+        obj.data.materials.append(bake_mat)
+        bpy.ops.object.select_all(action="DESELECT")
+        obj.select_set(True)
+        bpy.context.view_layer.objects.active = obj
+        bpy.ops.object.bake(type="EMIT", margin=12, use_clear=True)
+        occ_raw = native_dir / "native_ao_1k.png"
+        _save_raw_png16(img_ao, occ_raw, scene)
+
+    # Preprocess maps to <= 1536px q88/q90 and enforce matte stone floor + zero metallic when enabled.
+    diff_out = native_dir / "lion_v36_diff_1536.jpg"
+    arm_out = native_dir / "lion_v36_arm_1536.jpg"
+    nor_out = native_dir / "lion_v36_nor_1536.jpg"
+    prep_code = r"""
+import sys
+from pathlib import Path
+import numpy as np
+from PIL import Image
+
+diff_in, orm_in, occ_in, nor_in, diff_out, arm_out, nor_out, r_floor = sys.argv[1:]
+r_floor = float(r_floor)
+def load_resize(p, sz):
+    im = Image.open(p).convert("RGB")
+    if max(im.size) > sz:
+        s = sz / float(max(im.size))
+        im = im.resize((max(1, int(round(im.size[0]*s))), max(1, int(round(im.size[1]*s)))), Image.Resampling.LANCZOS)
+    return im
+
+d_im = load_resize(diff_in, 1536)
+d_im.save(diff_out, quality=88, optimize=True)
+w, h = d_im.size
+
+if orm_in != "-":
+    orm = np.asarray(Image.open(orm_in).convert("RGB").resize((w, h), Image.Resampling.LANCZOS), dtype=np.float32) / 255.0
+    rough = orm[..., 1]
+    metal = orm[..., 2]
+else:
+    rough = np.full((h, w), 0.85, dtype=np.float32)
+    metal = np.zeros((h, w), dtype=np.float32)
+if r_floor > 0.0:
+    rough = np.clip(rough, r_floor, 0.98)
+    metal = np.zeros_like(rough)
+
+if occ_in != "-":
+    occ_arr = np.asarray(Image.open(occ_in))
+    if occ_arr.dtype == np.uint16:
+        occ_f = occ_arr.astype(np.float32) / 65535.0
+    else:
+        occ_f = occ_arr.astype(np.float32) / 255.0
+    if occ_f.ndim == 3:
+        occ_f = occ_f[..., 0]
+    ao = np.asarray(Image.fromarray((np.clip(occ_f, 0, 1)*255).astype(np.uint8)).resize((w, h), Image.Resampling.LANCZOS), dtype=np.float32) / 255.0
+elif orm_in != "-":
+    ao = orm[..., 0]
+else:
+    ao = np.ones((h, w), dtype=np.float32)
+ao = np.clip(ao, 0.14, 1.0)
+arm = np.stack([ao, np.clip(rough, 0.04, 1.0), np.clip(metal, 0.0, 1.0)], axis=-1)
+Image.fromarray(np.clip(arm * 255.0 + 0.5, 0, 255).astype(np.uint8)).save(arm_out, quality=90, optimize=True)
+
+if nor_in != "-":
+    n_im = load_resize(nor_in, 1536)
+else:
+    n_im = Image.new("RGB", (w, h), (128, 128, 255))
+n_im.save(nor_out, quality=90, optimize=True)
+print(f"  [lion-v36] prepped {w}x{h} rough=[{rough.min():.2f},{rough.mean():.2f},{rough.max():.2f}] metal_mean={metal.mean():.3f}")
+"""
+    subprocess.run(
+        [
+            "python3", "-c", prep_code,
+            str(diff_raw),
+            str(orm_raw) if orm_raw else "-",
+            str(occ_raw) if occ_raw else "-",
+            str(nor_raw) if nor_raw else "-",
+            str(diff_out), str(arm_out), str(nor_out),
+            str(stone_roughness_floor),
+        ],
+        check=True,
+    )
+
+    # Set linear COLOR_0=(1,0,0,1) so 1.5K native ARM.R owns AO without double-darkening.
+    _set_constant_linear_color0(obj, (1.0, 0.0, 0.0, 1.0))
+    mat = bpy.data.materials.new("ai_song_guardian_lion_v36_mat")
+    _wire_pbr_textures(
+        mat, diff_out, arm_out, nor_out,
+        double_sided=False,
+        zero_metallic=(stone_roughness_floor > 0.0),
+        normal_strength=1.0,
+    )
+    obj.data.materials.clear()
+    obj.data.materials.append(mat)
+    _export_glb_with_vc("ai_song_guardian_lion_v1.glb", jpeg_quality=88)
+
+
+def ingest_ai_lion(lion_glb: Path, force_retexture: bool = False, stone_roughness_floor: float = 0.76) -> None:
     import json, subprocess
     _reset_scene()
     bpy.ops.import_scene.gltf(filepath=str(lion_glb))
@@ -624,10 +822,25 @@ def ingest_ai_lion(lion_glb: Path) -> None:
     hp.name = "ai_song_guardian_lion_hp"
     _apply_transforms([hp])
     _keep_largest_island(hp)
-    _ground_and_center([hp], target_height=1.52, sink_z=0.01)
     for p in hp.data.polygons:
         p.use_smooth = True
 
+    has_embedded_pbr = any(
+        (
+            m
+            and m.use_nodes
+            and any(
+                n.type == "BSDF_PRINCIPLED" and _find_linked_tex_image(n.inputs["Base Color"]) is not None
+                for n in m.node_tree.nodes
+            )
+        )
+        for m in hp.data.materials
+    )
+    if has_embedded_pbr and not force_retexture:
+        _ingest_native_pbr_lion(hp, lion_glb, stone_roughness_floor)
+        return
+
+    _ground_and_center([hp], target_height=1.52, sink_z=0.01)
     hp_tris = sum(max(0, len(p.vertices) - 2) for p in hp.data.polygons)
     print(f"  [lion-a2] high-poly sculpt kept intact: {hp_tris} tris ({lion_glb.name})")
 
@@ -742,20 +955,7 @@ def ingest_ai_lion(lion_glb: Path) -> None:
 
     # Set linear FLOAT_COLOR COLOR_0 = (1.0, 0.0, 0.0, 1.0): 2K ARM.R carries exact Cycles AO,
     # and 2K unique albedo/ARM carries pixel-level edge wear & basal moss (avoiding double-darkening).
-    while lp.data.color_attributes:
-        lp.data.color_attributes.remove(lp.data.color_attributes[0])
-    bm = bmesh.new()
-    bm.from_mesh(lp.data)
-    cl = bm.loops.layers.float_color.new("Col")
-    for f in bm.faces:
-        for loop in f.loops:
-            loop[cl] = (1.0, 0.0, 0.0, 1.0)
-    bm.to_mesh(lp.data)
-    bm.free()
-    if lp.data.color_attributes:
-        lp.data.color_attributes.active_color_index = 0
-        lp.data.color_attributes.render_color_index = 0
-    lp.data.update()
+    _set_constant_linear_color0(lp, (1.0, 0.0, 0.0, 1.0))
 
     mat = bpy.data.materials.new("ai_song_guardian_lion_granite_a2_mat")
     _wire_pbr_textures(
@@ -776,6 +976,11 @@ def main() -> None:
     args = sys.argv[sys.argv.index("--") + 1:] if "--" in sys.argv else []
     only_lion = "--only-lion" in args
     only_statue = "--only-statue" in args
+    force_retexture = "--force-retexture" in args
+    stone_roughness_floor = 0.76
+    if "--stone-roughness-floor" in args:
+        idx = args.index("--stone-roughness-floor")
+        stone_roughness_floor = float(args[idx + 1])
     if only_statue:
         print("Ingesting Poly Haven CC0 stone statue (concrete_cat_statue) -> assets/meshes/qinghe_1122/ ...")
         ingest_stone_statue()
@@ -786,7 +991,9 @@ def main() -> None:
         ingest_antique_jar()
         ingest_fern()
         ingest_stone_statue()
-    lion_path = RAW_DIR / "ai_lion_a2_raw.glb"
+    lion_path = RAW_DIR / "ai_lion_v36_raw.glb"
+    if not lion_path.exists():
+        lion_path = RAW_DIR / "ai_lion_a2_raw.glb"
     if not lion_path.exists():
         lion_path = RAW_DIR / "ai_lion_raw.glb"
     if "--lion" in args:
@@ -794,7 +1001,7 @@ def main() -> None:
         lion_path = Path(args[idx + 1]).resolve()
     if lion_path.exists():
         print(f"Ingesting AI-generated guardian lion ({lion_path.name}) ...")
-        ingest_ai_lion(lion_path)
+        ingest_ai_lion(lion_path, force_retexture=force_retexture, stone_roughness_floor=stone_roughness_floor)
 
 
 if __name__ == "__main__":

@@ -20,3 +20,9 @@ target/
 *~
 .idea/
 .vscode/
+
+# Local secrets & Python bytecode
+.env
+.env.*
+**/__pycache__/
+*.pyc
