@@ -68,6 +68,8 @@ def _get_secret(name: str, dotenv_paths: list[Path] | None = None) -> str | None
     val = os.environ.get(name, "").strip()
     if val:
         return val
+    if os.environ.get("NOMOS_NO_DOTENV") == "1":
+        return None
     paths = dotenv_paths if dotenv_paths is not None else [Path(".env"), Path(__file__).resolve().parents[2] / ".env"]
     for p in paths:
         vals = _load_dotenv(p)
@@ -175,7 +177,7 @@ def _extract_status(payload: dict[str, Any]) -> str:
 
 def _extract_job_id(payload: dict[str, Any]) -> str | None:
     for node in (payload, payload.get("data") if isinstance(payload.get("data"), dict) else {}):
-        for k in ("id", "job_id", "task_id", "request_id"):
+        for k in ("id", "job_id", "task_id"):
             val = node.get(k)
             if val is not None and str(val).strip():
                 return str(val).strip()
@@ -247,7 +249,7 @@ def _build_tokenhub_submit(args: argparse.Namespace) -> tuple[str, dict[str, Any
     url = f"{base}/v1/api/3d/submit"
     payload: dict[str, Any] = {
         "model": args.model,
-        "result_format": "glb",
+        "result_format": "GLB",
         "generate_type": args.generate_type,
     }
     if args.generate_type == "Normal":
@@ -278,10 +280,13 @@ def _run_tokenhub(args: argparse.Namespace, api_key: str) -> tuple[str, dict[str
         submit_url, payload = _build_tokenhub_submit(args)
         print(f"[hy3d-3.6] POST {submit_url} model={payload['model']} pbr={payload.get('enable_pbr', False)}", flush=True)
         sub_resp = _http_json("POST", submit_url, headers, payload, timeout=120)
+        sub_st = _extract_status(sub_resp)
+        if sub_st in FAILURE_STATES:
+            raise RuntimeError(f"TokenHub submit failed ({sub_st}): {json.dumps(sub_resp, ensure_ascii=False)[:800]}")
         job_id = _extract_job_id(sub_resp)
         if not job_id:
-            raise RuntimeError(f"TokenHub submit returned no job id: {json.dumps(sub_resp)[:600]}")
-        print(f"[hy3d-3.6] submitted job_id={job_id} status={_extract_status(sub_resp) or 'queued'}", flush=True)
+            raise RuntimeError(f"TokenHub submit returned no job id: {json.dumps(sub_resp, ensure_ascii=False)[:600]}")
+        print(f"[hy3d-3.6] submitted job_id={job_id} status={sub_st or 'queued'}", flush=True)
 
     query_url = f"{base}/v1/api/3d/query"
     deadline = time.monotonic() + args.timeout
@@ -480,8 +485,9 @@ def _run_self_test() -> int:
             out_glb = td_p / "out.glb"
             script = str(Path(__file__).resolve())
 
-            # 1. Verify missing API key fails fast with exit code 2.
+            # 1. Verify missing API key fails fast with exit code 2 (isolated from repo .env).
             env_clean = {k: v for k, v in os.environ.items() if k not in ("TOKENHUB_API_KEY", "FAL_KEY", "REPLICATE_API_TOKEN")}
+            env_clean["NOMOS_NO_DOTENV"] = "1"
             r_miss = subprocess.run(
                 [sys.executable, script, "--image", str(fake_img), "--out", str(out_glb)],
                 cwd=td, env=env_clean, capture_output=True, text=True,
@@ -514,7 +520,7 @@ def _run_self_test() -> int:
             sb = state["submit_body"]
             assert sb["model"] == "hy-3d-3.6", sb
             assert sb["enable_pbr"] is True, sb
-            assert sb["result_format"] == "glb", sb
+            assert sb["result_format"] == "GLB", sb
             assert len(sb["image_base64"]) > 0, sb
             assert state["polls"] == 3, state["polls"]
             stats = validate_glb_bytes(out_glb.read_bytes())

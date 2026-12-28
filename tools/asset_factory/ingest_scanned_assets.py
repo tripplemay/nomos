@@ -85,7 +85,7 @@ def _decimate_obj(obj: bpy.types.Object, target_tris: int) -> None:
     bpy.ops.object.modifier_apply(modifier=mod.name)
 
 
-def _clean_degenerate_tris(obj: bpy.types.Object) -> None:
+def _clean_degenerate_tris(obj: bpy.types.Object, recalc_normals: bool = True) -> None:
     bm = bmesh.new()
     bm.from_mesh(obj.data)
     bmesh.ops.triangulate(bm, faces=bm.faces[:])
@@ -94,7 +94,8 @@ def _clean_degenerate_tris(obj: bpy.types.Object) -> None:
     bad_faces = [f for f in bm.faces if f.calc_area() < 1e-7]
     if bad_faces:
         bmesh.ops.delete(bm, geom=bad_faces, context="FACES")
-    bmesh.ops.recalc_face_normals(bm, faces=bm.faces[:])
+    if recalc_normals:
+        bmesh.ops.recalc_face_normals(bm, faces=bm.faces[:])
     bm.to_mesh(obj.data)
     bm.free()
     if obj.data.color_attributes:
@@ -674,7 +675,9 @@ def _ingest_native_pbr_lion(obj: bpy.types.Object, lion_glb: Path, stone_roughne
 
     print(f"  [lion-v36] native PBR detected ({lion_glb.name}) -> preserving UV0 & textures (rough_floor={stone_roughness_floor:.2f})")
     _decimate_obj(obj, 38000)
-    _clean_degenerate_tris(obj)
+    # Preserve upstream outward winding on UV-split multi-island glTFs (recalc_face_normals
+    # misorients open disconnected islands, causing back-face culling holes in Raster).
+    _clean_degenerate_tris(obj, recalc_normals=False)
     _ground_and_center([obj], target_height=1.52, sink_z=0.01)
 
     native_dir = RAW_DIR / "lion_v36_native"
@@ -821,7 +824,6 @@ def ingest_ai_lion(lion_glb: Path, force_retexture: bool = False, stone_roughnes
     hp = _mesh_objs()[0]
     hp.name = "ai_song_guardian_lion_hp"
     _apply_transforms([hp])
-    _keep_largest_island(hp)
     for p in hp.data.polygons:
         p.use_smooth = True
 
@@ -837,8 +839,12 @@ def ingest_ai_lion(lion_glb: Path, force_retexture: bool = False, stone_roughnes
         for m in hp.data.materials
     )
     if has_embedded_pbr and not force_retexture:
+        # Skip `_keep_largest_island` on UV-unwrapped commercial GLBs: UV seams split
+        # vertices into disconnected mesh islands, so deleting non-largest islands strips 95%+ of the model.
         _ingest_native_pbr_lion(hp, lion_glb, stone_roughness_floor)
         return
+
+    _keep_largest_island(hp)
 
     _ground_and_center([hp], target_height=1.52, sink_z=0.01)
     hp_tris = sum(max(0, len(p.vertices) - 2) for p in hp.data.polygons)
